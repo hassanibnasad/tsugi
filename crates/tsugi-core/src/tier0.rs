@@ -608,16 +608,9 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
         ));
     }
 
-    // Delete merged branches
+    // Delete merged branches (cross-platform without shell pipes)
     if intent_matches_any(&intent, &["delete merged", "clean merged branches", "prune merged branches", "remove merged"]) {
-        return Some(plan(
-            "Cleaning up local branches that have already been merged into main",
-            RiskTier::MutatingSafe,
-            vec![
-                step("git branch --merged main | grep -v '^[ *]*main$' | xargs -r git branch -d", "Safely delete merged local branches", true),
-            ],
-            "git reflog",
-        ));
+        return Some(resolve_delete_merged_branches(state, current_branch));
     }
 
     // ─── 10. STASH OPERATIONS ─────────────────────────────────────────────────
@@ -765,9 +758,9 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
     // Garbage collection & optimization
     if intent_matches_any(&intent, &["optimize repo", "shrink repo", "compress git", "gc", "garbage collect"]) {
         return Some(plan(
-            "Running aggressive garbage collection and pack optimization",
+            "Running safe automatic garbage collection and pack optimization (preserving reflog recovery objects)",
             RiskTier::MutatingSafe,
-            vec![step("git gc --prune=now --aggressive", "Prune unreferenced objects and repack loose objects", false)],
+            vec![step("git gc --auto", "Optimize loose objects and packs without prematurely pruning recovery targets", false)],
             "git status",
         ));
     }
@@ -781,7 +774,7 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                 step("git add --renormalize .", "Re-evaluate line endings for all tracked files", false),
                 step("git status", "Inspect files with normalized line endings", false),
             ],
-            "git checkout -- .",
+            "git status",
         ));
     }
 
@@ -829,6 +822,77 @@ fn resolve_merge_abort(_state: &RepoState) -> ResolutionPlan {
         RiskTier::MutatingSafe,
         vec![step("git merge --abort", "Abort the merge and restore the branch to its pre-merge state", false)],
         "No rollback needed — merge abort itself is the rollback operation",
+    )
+}
+
+fn resolve_delete_merged_branches(state: &RepoState, current_branch: &str) -> ResolutionPlan {
+    let mut merged_branches = Vec::new();
+    let mut base_name = "main".to_string();
+
+    if let Ok(repo) = git2::Repository::discover(&state.repo_root) {
+        let base_branch = if repo.find_branch("main", git2::BranchType::Local).is_ok() {
+            Some("main")
+        } else if repo.find_branch("master", git2::BranchType::Local).is_ok() {
+            base_name = "master".to_string();
+            Some("master")
+        } else {
+            None
+        };
+
+        if let Some(base) = base_branch {
+            if let Ok(Some(base_oid)) = repo
+                .find_branch(base, git2::BranchType::Local)
+                .map(|b| b.get().target())
+            {
+                if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+                    for item in branches.flatten() {
+                        if let Ok(Some(name)) = item.0.name() {
+                            if name == "main" || name == "master" || name == current_branch {
+                                continue;
+                            }
+                            if let Some(tip) = item.0.get().target() {
+                                if tip == base_oid
+                                    || repo.graph_descendant_of(base_oid, tip).unwrap_or(false)
+                                {
+                                    merged_branches.push(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if merged_branches.is_empty() {
+        return plan(
+            &format!("Listing local branches already merged into {base_name}"),
+            RiskTier::ReadOnly,
+            vec![step(
+                &format!("git branch --merged {base_name}"),
+                "Show local branches that are already merged",
+                false,
+            )],
+            "git status",
+        );
+    }
+
+    let steps = merged_branches
+        .into_iter()
+        .map(|b| {
+            step(
+                &format!("git branch -d {b}"),
+                &format!("Safely delete local branch '{b}' already merged into {base_name}"),
+                true,
+            )
+        })
+        .collect();
+
+    plan(
+        &format!("Cleaning up local branches already merged into {base_name}"),
+        RiskTier::MutatingSafe,
+        steps,
+        "git reflog",
     )
 }
 
@@ -988,6 +1052,7 @@ mod tests {
             path: "src/auth.ts".to_string(),
             conflict_type: ConflictType::BothModified,
             primary_hunk: None,
+            hunks: vec![],
         }];
 
         // When conflicts are present, Tier-0 must NOT hijack; it defers to the LLM

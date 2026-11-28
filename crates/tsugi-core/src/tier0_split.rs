@@ -35,6 +35,7 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
     let mut doc_files = Vec::new();
     let mut dep_files = Vec::new();
     let mut test_files = Vec::new();
+    let mut ci_files = Vec::new();
     let mut core_files = Vec::new();
     let mut cli_files = Vec::new();
     let mut training_files = Vec::new();
@@ -49,6 +50,8 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             dep_files.push(f.path.clone());
         } else if is_test_file(&p) {
             test_files.push(f.path.clone());
+        } else if is_ci_or_infra_file(&p) {
+            ci_files.push(f.path.clone());
         } else if p.starts_with("crates/tsugi-core/") {
             core_files.push(f.path.clone());
         } else if p.starts_with("crates/tsugi-cli/") {
@@ -62,7 +65,7 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         }
     }
 
-    // If there are unclassifiable "other" files, we cannot guarantee clean partitioning
+    // If there are unclassifiable "other" files, defer to semantic SLM clustering
     if !other_files.is_empty() {
         return None;
     }
@@ -106,6 +109,16 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             message: "feat(training): update training pipeline and evaluation benchmarks".to_string(),
             explanation: format!("Training and evaluation assets ({} files)", training_files.len()),
             files: training_files,
+        });
+    }
+
+    if !ci_files.is_empty() {
+        commits.push(ProposedCommit {
+            commit_type: "ci".to_string(),
+            scope: None,
+            message: "ci: update build, container, and pipeline workflows".to_string(),
+            explanation: format!("CI/CD and build automation files ({} files)", ci_files.len()),
+            files: ci_files,
         });
     }
 
@@ -190,6 +203,17 @@ fn is_dep_or_build_file(p: &str) -> bool {
         || p.ends_with("pyproject.toml")
         || p.ends_with("go.mod")
         || p.ends_with("go.sum")
+}
+
+fn is_ci_or_infra_file(p: &str) -> bool {
+    let lower = p.to_lowercase();
+    lower.starts_with(".github/workflows/")
+        || lower.starts_with(".gitlab-ci")
+        || lower == "dockerfile"
+        || lower.ends_with("/dockerfile")
+        || lower == "docker-compose.yml"
+        || lower == "docker-compose.yaml"
+        || lower == "makefile"
 }
 
 fn is_test_file(p: &str) -> bool {
