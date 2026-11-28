@@ -274,28 +274,107 @@ fn probe_conflicts(repo: &Repository) -> Vec<ConflictEntry> {
                 (None, None) => ConflictType::Unknown,
             };
 
-            let primary_hunk = extract_conflict_hunk(repo.workdir(), &path_str);
+            let hunks = extract_all_conflict_hunks(repo.workdir(), &path_str);
+            let primary_hunk = hunks.first().cloned();
 
             Some(ConflictEntry {
                 path: path_str,
                 conflict_type,
                 primary_hunk,
+                hunks,
             })
         })
         .collect()
 }
 
-/// Helper to parse the first conflict block (up to 15 lines of markers) from a conflicting file.
-fn extract_conflict_hunk(workdir: Option<&Path>, rel_path: &str) -> Option<ConflictHunk> {
-    let base = workdir?;
-    let full_path = base.join(rel_path);
-    let content = std::fs::read_to_string(&full_path).ok()?;
+/// Three-way blob contents extracted from Git index stages (:1: base, :2: ours, :3: theirs)
+/// and the conflicted working tree file.
+#[derive(Debug, Clone)]
+pub struct ConflictStageBlobs {
+    pub path: String,
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    pub working: Option<String>,
+}
 
-    let mut in_ours = false;
-    let mut in_theirs = false;
-    let mut in_hunk = false;
+/// Read stage 1 (ancestor), stage 2 (ours), stage 3 (theirs) blobs and working tree text
+/// for a conflicted file path.
+pub fn read_conflict_stage_blobs(
+    repo_path: &Path,
+    rel_path: &str,
+) -> Result<ConflictStageBlobs, TsugiError> {
+    let repo = Repository::discover(repo_path).map_err(|_| TsugiError::RepoNotFound {
+        path: repo_path.to_path_buf(),
+    })?;
+    let index = repo.index()?;
+    let conflicts = index.conflicts()?;
+
+    let norm_target = rel_path.replace('\\', "/");
+    let mut base = None;
+    let mut ours = None;
+    let mut theirs = None;
+
+    for entry in conflicts.flatten() {
+        let entry_path = entry
+            .our
+            .as_ref()
+            .or(entry.their.as_ref())
+            .or(entry.ancestor.as_ref())
+            .map(|e| String::from_utf8_lossy(&e.path).replace('\\', "/"));
+
+        if entry_path.as_deref() == Some(norm_target.as_str()) {
+            base = read_blob_str(&repo, entry.ancestor.as_ref());
+            ours = read_blob_str(&repo, entry.our.as_ref());
+            theirs = read_blob_str(&repo, entry.their.as_ref());
+            break;
+        }
+    }
+
+    let working = repo
+        .workdir()
+        .map(|w| w.join(rel_path))
+        .and_then(|p| std::fs::read_to_string(p).ok());
+
+    Ok(ConflictStageBlobs {
+        path: rel_path.to_string(),
+        base,
+        ours,
+        theirs,
+        working,
+    })
+}
+
+fn read_blob_str(repo: &Repository, entry: Option<&git2::IndexEntry>) -> Option<String> {
+    let e = entry?;
+    let blob = repo.find_blob(e.id).ok()?;
+    if blob.is_binary() {
+        return None;
+    }
+    String::from_utf8(blob.content().to_vec()).ok()
+}
+
+/// Parse all conflict blocks (supporting both 2-way and diff3 `|||||||` markers) from a file.
+pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec<ConflictHunk> {
+    let Some(base) = workdir else {
+        return Vec::new();
+    };
+    let full_path = base.join(rel_path);
+    let Ok(content) = std::fs::read_to_string(&full_path) else {
+        return Vec::new();
+    };
+
+    #[derive(PartialEq, Eq)]
+    enum Section {
+        None,
+        Ours,
+        Base,
+        Theirs,
+    }
+
+    let mut hunks = Vec::new();
+    let mut section = Section::None;
     let mut ours_branch = "HEAD".to_string();
-    let mut theirs_branch = "incoming".to_string();
     let mut ours_content = Vec::new();
     let mut theirs_content = Vec::new();
     let mut raw_lines = Vec::new();
@@ -303,58 +382,72 @@ fn extract_conflict_hunk(workdir: Option<&Path>, rel_path: &str) -> Option<Confl
 
     for line in content.lines() {
         if line.starts_with("<<<<<<< ") {
-            in_hunk = true;
-            in_ours = true;
+            section = Section::Ours;
             ours_branch = line.trim_start_matches("<<<<<<< ").trim().to_string();
-            if raw_lines.len() < 15 {
+            ours_content.clear();
+            theirs_content.clear();
+            raw_lines.clear();
+            total_lines = 0;
+            raw_lines.push(line.to_string());
+            continue;
+        }
+
+        if section == Section::Ours && line.starts_with("|||||||") {
+            section = Section::Base;
+            if raw_lines.len() < 20 {
                 raw_lines.push(line.to_string());
             }
             continue;
         }
-        if in_ours && line.starts_with("=======") {
-            in_ours = false;
-            in_theirs = true;
-            if raw_lines.len() < 15 {
+
+        if (section == Section::Ours || section == Section::Base) && line.starts_with("=======") {
+            section = Section::Theirs;
+            if raw_lines.len() < 20 {
                 raw_lines.push(line.to_string());
             }
             continue;
         }
-        if in_theirs && line.starts_with(">>>>>>> ") {
-            theirs_branch = line.trim_start_matches(">>>>>>> ").trim().to_string();
-            if raw_lines.len() < 15 {
+
+        if section == Section::Theirs && line.starts_with(">>>>>>> ") {
+            let theirs_branch = line.trim_start_matches(">>>>>>> ").trim().to_string();
+            if raw_lines.len() < 20 {
                 raw_lines.push(line.to_string());
             }
-            break;
+            hunks.push(ConflictHunk {
+                file_path: rel_path.to_string(),
+                ours_branch: ours_branch.clone(),
+                theirs_branch,
+                ours_content: std::mem::take(&mut ours_content),
+                theirs_content: std::mem::take(&mut theirs_content),
+                raw_lines: std::mem::take(&mut raw_lines),
+                total_lines,
+            });
+            section = Section::None;
+            continue;
         }
-        if in_hunk && raw_lines.len() < 15 {
+
+        if section != Section::None && raw_lines.len() < 20 {
             raw_lines.push(line.to_string());
         }
-        if in_ours {
-            if ours_content.len() < 20 {
-                ours_content.push(line.to_string());
+
+        match section {
+            Section::Ours => {
+                if ours_content.len() < 20 {
+                    ours_content.push(line.to_string());
+                }
+                total_lines += 1;
             }
-            total_lines += 1;
-        } else if in_theirs {
-            if theirs_content.len() < 20 {
-                theirs_content.push(line.to_string());
+            Section::Theirs => {
+                if theirs_content.len() < 20 {
+                    theirs_content.push(line.to_string());
+                }
+                total_lines += 1;
             }
-            total_lines += 1;
+            Section::Base | Section::None => {}
         }
     }
 
-    if !ours_content.is_empty() || !theirs_content.is_empty() || !raw_lines.is_empty() {
-        Some(ConflictHunk {
-            file_path: rel_path.to_string(),
-            ours_branch,
-            theirs_branch,
-            ours_content,
-            theirs_content,
-            raw_lines,
-            total_lines,
-        })
-    } else {
-        None
-    }
+    hunks
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1148,6 +1241,7 @@ mod tests {
                 raw_lines: vec![],
                 total_lines: 2,
             }),
+            hunks: vec![],
         }];
 
         let fact_sheet = state.to_fact_sheet();
