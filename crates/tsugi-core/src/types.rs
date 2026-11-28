@@ -146,6 +146,48 @@ pub struct SessionTurn {
     pub user_prompt: String,
     pub assistant_response: String,
     pub executed: bool,
+    #[serde(default)]
+    pub commands_executed: Vec<String>,
+    #[serde(default)]
+    pub outcome_note: Option<String>,
+}
+
+/// Output captured from a read-only agent inspection step.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentObservation {
+    pub cmd: String,
+    pub output: String,
+}
+
+/// Structured decision emitted by an agentic reasoning step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AgentDecision {
+    /// Gather additional read-only Git context before choosing mutations.
+    Inspect {
+        thought: String,
+        cmds: Vec<String>,
+    },
+    /// Delegate specific conflicted paths to the 3-way semantic conflict synthesizer.
+    ResolveConflict {
+        thought: String,
+        files: Vec<String>,
+    },
+    /// Ask the developer a clarifying question before making an ambiguous choice.
+    AskClarification {
+        thought: String,
+        question: String,
+    },
+    /// Execute a concrete Git resolution plan.
+    Plan(ResolutionPlan),
+}
+
+/// Output from the 3-way semantic conflict synthesizer for a single conflicted file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeSynthesis {
+    pub file_path: String,
+    pub resolved_content: String,
+    pub rationale: String,
+    pub confidence: f64,
 }
 
 /// HEAD can be attached to a branch, detached at a commit, or unborn (empty repo).
@@ -214,6 +256,8 @@ pub struct ConflictEntry {
     pub conflict_type: ConflictType,
     #[serde(default)]
     pub primary_hunk: Option<ConflictHunk>,
+    #[serde(default)]
+    pub hunks: Vec<ConflictHunk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +542,40 @@ pub struct TsugiConfig {
     /// Explicit path to llama-cli executable.
     #[serde(default)]
     pub llama_cli_path: Option<PathBuf>,
+
+    /// Whether to inject few-shot examples in the system prompt (enabled for stock base models,
+    /// disabled for fine-tuned tsugi checkpoints so runtime matches training SYSTEM_PROMPT).
+    #[serde(default)]
+    pub use_few_shot_examples: bool,
+
+    /// Optional OpenAI-compatible API base URL (e.g., Ollama / vLLM / enterprise gateway)
+    /// used as an optional reasoning or semantic conflict-synthesis backend.
+    #[serde(default)]
+    pub openai_api_base: Option<String>,
+
+    /// Model name to send to `openai_api_base` (e.g., "qwen2.5-coder:7b").
+    #[serde(default)]
+    pub openai_model: Option<String>,
+
+    /// Environment variable name holding the bearer API key for `openai_api_base`.
+    #[serde(default)]
+    pub openai_api_key_env: Option<String>,
+
+    /// Optional post-merge verification command run after AI conflict synthesis (e.g. "cargo check").
+    #[serde(default)]
+    pub conflict_verify_cmd: Option<String>,
+
+    /// Enable the multi-step `tsugi_agent_step.gbnf` schema for INSPECT / RESOLVE_CONFLICT / PLAN actions.
+    #[serde(default)]
+    pub agentic_step_mode: bool,
+
+    /// Maximum agentic reasoning/inspection iterations per user request.
+    #[serde(default = "default_max_agent_steps")]
+    pub max_agent_steps: usize,
+}
+
+fn default_max_agent_steps() -> usize {
+    4
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -796,6 +874,32 @@ impl RepoState {
 
         lines.join("\n")
     }
+
+    /// Render the fact sheet within an approximate character budget so oversized enterprise
+    /// repositories never overflow the local model context window.
+    pub fn to_fact_sheet_bounded(&self, max_chars: usize) -> String {
+        let full = self.to_fact_sheet();
+        if full.len() <= max_chars {
+            return full;
+        }
+        // Progressively trim optional/high-volume lists rather than slicing mid-token
+        let mut trimmed = self.clone();
+        trimmed.branches.truncate(8);
+        trimmed.recent_commits.truncate(3);
+        trimmed.incoming_commits.truncate(3);
+        let pass1 = trimmed.to_fact_sheet();
+        if pass1.len() <= max_chars {
+            return pass1;
+        }
+        trimmed.working_tree.staged_files.truncate(8);
+        trimmed.working_tree.unstaged_files.truncate(8);
+        trimmed.working_tree.untracked_files.truncate(8);
+        let pass2 = trimmed.to_fact_sheet();
+        if pass2.len() <= max_chars {
+            return pass2;
+        }
+        pass2.chars().take(max_chars).collect()
+    }
 }
 
 impl Default for TsugiConfig {
@@ -803,8 +907,8 @@ impl Default for TsugiConfig {
         Self {
             primary_model_path: None,
             fallback_model_path: None,
-            max_context_tokens: 1024,
-            max_generation_tokens: 256,
+            max_context_tokens: 2048,
+            max_generation_tokens: 512,
             // 1.2 GB in bytes
             fallback_memory_threshold_bytes: 1_200_000_000,
             require_confirmation_for_dangerous: true,
@@ -814,6 +918,13 @@ impl Default for TsugiConfig {
             prompt_lookup_decoding: true,
             llama_server_url: None,
             llama_cli_path: None,
+            use_few_shot_examples: false,
+            openai_api_base: None,
+            openai_model: None,
+            openai_api_key_env: None,
+            conflict_verify_cmd: None,
+            agentic_step_mode: false,
+            max_agent_steps: default_max_agent_steps(),
         }
     }
 }
