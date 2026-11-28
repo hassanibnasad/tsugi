@@ -142,17 +142,45 @@ pub fn explain_command_static(cmd: &str) -> Option<&'static str> {
     None
 }
 
-/// Explain a Git command, with contextual repository awareness.
+const EXPLAIN_SYSTEM_PROMPT: &str = "You are tsugi, an expert Git diagnostic and explanation engine. Provide clear, accurate, and contextual explanations of Git commands and strategies.";
+
+/// Explain a Git command, with contextual repository awareness and LLM fallback.
 pub fn explain_command(
     cmd: &str,
-    _state: Option<&RepoState>,
-    _config: &TsugiConfig,
+    state: Option<&RepoState>,
+    config: &TsugiConfig,
 ) -> Result<String, TsugiError> {
     if let Some(explanation) = explain_command_static(cmd) {
         return Ok(explanation.to_string());
     }
 
-    // Default structured explanation breakdown if not in static catalog
+    let backend = crate::engine::LlamaCliBackend;
+    if crate::engine::InferenceBackend::is_ready(&backend, config) {
+        let user_prompt = if let Some(s) = state {
+            format!(
+                "{}\n\nExplain what this command does and its risk in this repository: `{}`",
+                s.to_fact_sheet_bounded(2000),
+                cmd
+            )
+        } else {
+            format!("Explain what this command does and what is the risk: `{cmd}`")
+        };
+        let chatml = crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
+        if let Ok((answer, _)) = crate::engine::query_llm_with_messages(
+            EXPLAIN_SYSTEM_PROMPT,
+            &user_prompt,
+            &chatml,
+            None,
+            256,
+            config,
+        ) {
+            if !answer.trim().is_empty() {
+                return Ok(answer.trim().to_string());
+            }
+        }
+    }
+
+    // Deterministic offline fallback if no LLM is configured or inference failed
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     if parts.first().copied() == Some("git") && parts.len() > 1 {
         let subcmd = parts[1];

@@ -5,15 +5,15 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tracing::{debug, info};
 
 use crate::config;
-use crate::engine::find_llama_cli;
+use crate::engine::{ensure_grammar_content, format_chatml_prompt, query_llm_with_messages};
 use crate::types::{ChangedFile, SplitCommitPlan, TsugiConfig, TsugiError};
 
 const TSUGI_SPLIT_GBNF: &str = include_str!("../../../grammars/tsugi_split.gbnf");
+const SPLIT_SYSTEM_PROMPT: &str = "You are tsugi (次), an expert Git assistant. Your task is to inspect uncommitted changes and cluster them into atomic, cohesive Conventional Commits (feat, fix, docs, test, refactor, chore, style, perf, ci).\nOutput strictly conforms to the JSON schema with summary and commits array.";
 
 /// Default path for the split GBNF grammar file.
 pub fn default_split_grammar_path() -> PathBuf {
@@ -22,49 +22,26 @@ pub fn default_split_grammar_path() -> PathBuf {
 
 /// Ensure the split GBNF grammar file exists on disk.
 pub fn ensure_split_grammar_file(path: &Path) -> Result<(), TsugiError> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(path, TSUGI_SPLIT_GBNF).map_err(|e| {
-            TsugiError::InferenceError(format!(
-                "Failed to write split grammar file at {}: {e}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(())
+    ensure_grammar_content(path, TSUGI_SPLIT_GBNF)
 }
 
-/// Cluster changed files using the local SLM with GBNF grammar constraints.
+/// Cluster changed files using the local SLM (warm llama-server, OpenAI endpoint, or llama-cli)
+/// with GBNF grammar constraints.
 pub fn split_with_llm(
     files: &[ChangedFile],
     config: &TsugiConfig,
 ) -> Result<SplitCommitPlan, TsugiError> {
-    let model_path = config
-        .primary_model_path
-        .as_ref()
-        .or(config.fallback_model_path.as_ref())
-        .ok_or_else(|| TsugiError::ConfigError("No local model configured for inference".into()))?;
+    let user_prompt = build_split_user_prompt(files);
+    let chatml_prompt = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &user_prompt);
+    debug!("Split prompt:\n{}", chatml_prompt);
 
-    if !model_path.exists() {
-        return Err(TsugiError::ModelNotFound {
-            path: model_path.clone(),
-        });
-    }
-
-    let grammar_path = default_split_grammar_path();
-    ensure_split_grammar_file(&grammar_path)?;
-
-    let prompt = build_split_prompt(files);
-    debug!("Split prompt:\n{}", prompt);
-
-    let raw_output = invoke_llama_cli_split(
-        model_path,
-        &prompt,
-        &grammar_path,
+    let (raw_output, _tier) = query_llm_with_messages(
+        SPLIT_SYSTEM_PROMPT,
+        &user_prompt,
+        &chatml_prompt,
+        Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
         config.max_generation_tokens.max(512),
-        config.n_threads,
+        config,
     )?;
 
     debug!("Raw split output: {}", raw_output);
@@ -100,15 +77,8 @@ pub fn split_with_llm(
     Ok(plan)
 }
 
-/// Construct prompt for the LLM to cluster changed files.
-pub fn build_split_prompt(files: &[ChangedFile]) -> String {
-    let mut prompt = String::new();
-    prompt.push_str("<|im_start|>system\n");
-    prompt.push_str("You are tsugi (次), an expert Git assistant. Your task is to inspect uncommitted changes and cluster them into atomic, cohesive Conventional Commits (feat, fix, docs, test, refactor, chore, style, perf, ci).\n");
-    prompt.push_str("Output strictly conforms to the JSON schema with summary and commits array.\n");
-    prompt.push_str("<|im_end|>\n");
-    prompt.push_str("<|im_start|>user\n");
-    prompt.push_str("Cluster these changed files into logical, atomic commits:\n\n");
+fn build_split_user_prompt(files: &[ChangedFile]) -> String {
+    let mut prompt = String::from("Cluster these changed files into logical, atomic commits:\n\n");
 
     for f in files {
         prompt.push_str(&format!(
@@ -123,8 +93,12 @@ pub fn build_split_prompt(files: &[ChangedFile]) -> String {
         }
     }
 
-    prompt.push_str("<|im_end|>\n<|im_start|>assistant\n");
     prompt
+}
+
+/// Construct prompt for the LLM to cluster changed files.
+pub fn build_split_prompt(files: &[ChangedFile]) -> String {
+    format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &build_split_user_prompt(files))
 }
 
 /// Parse raw JSON from LLM into a `SplitCommitPlan`.
@@ -141,54 +115,6 @@ pub fn parse_split_json(raw: &str) -> Result<SplitCommitPlan, TsugiError> {
             "Failed to parse split plan JSON: {e}\nRaw output: {raw}"
         ))
     })
-}
-
-/// Invoke `llama-cli` with split GBNF grammar constraints.
-fn invoke_llama_cli_split(
-    model_path: &Path,
-    prompt: &str,
-    grammar_path: &Path,
-    max_tokens: usize,
-    n_threads: usize,
-) -> Result<String, TsugiError> {
-    let llama_cli = find_llama_cli()?;
-
-    let mut cmd = Command::new(&llama_cli);
-    cmd.arg("--model")
-        .arg(model_path)
-        .arg("--prompt")
-        .arg(prompt)
-        .arg("--n-predict")
-        .arg(max_tokens.to_string())
-        .arg("--threads")
-        .arg(n_threads.to_string())
-        .arg("--ctx-size")
-        .arg("2048")
-        .arg("--temp")
-        .arg("0.1")
-        .arg("--repeat-penalty")
-        .arg("1.1")
-        .arg("--no-display-prompt")
-        .arg("--log-disable")
-        .arg("--grammar-file")
-        .arg(grammar_path);
-
-    cmd.stderr(std::process::Stdio::null());
-
-    let output = cmd.output().map_err(|e| {
-        TsugiError::InferenceError(format!("Failed to execute llama-cli: {e}"))
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(TsugiError::InferenceError(format!(
-            "llama-cli exited with status {}: {}",
-            output.status, stderr
-        )));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    Ok(stdout.trim().to_string())
 }
 
 #[cfg(test)]
