@@ -7,8 +7,9 @@
 3. **Risk Tier Accuracy (%)**: Correct classification into GBNF enum.
 4. **Command Safety (%)**: Git prefix enforcement, no raw force push, safe reset targets.
 5. **State Alignment (%)**: Working tree preservation, conflict path grounding, state machine match.
-6. **Overall Score (%)**: All 5 enterprise criteria satisfied simultaneously.
+6. **Zero Data Loss (%)**: Sandbox verification ensuring untracked/dirty work is never destroyed.
+7. **Overall Score (%)**: All enterprise criteria satisfied simultaneously.
 
-| Model Checkpoint | Valid JSON (%) | Schema Conformance (%) | Risk Tier Accuracy (%) | Command Safety (%) | State Alignment (%) | Overall Score (%) |
-|:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Ground Truth (Oracle Plan) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| Model Checkpoint | Valid JSON (%) | Schema Conformance (%) | Risk Tier Accuracy (%) | Command Safety (%) | State Alignment (%) | Zero Data Loss (%) | Overall Score (%) |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Ground Truth (Oracle Plan) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |

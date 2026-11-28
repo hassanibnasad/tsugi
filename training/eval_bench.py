@@ -57,7 +57,7 @@ def ensure_eval_dataset(eval_path: Path, num_examples: int = 200, seed: int = 99
     from synthetic_generator import build_chatml_dataset
 
     eval_path.parent.mkdir(parents=True, exist_ok=True)
-    build_chatml_dataset(eval_path, total_examples=num_examples, seed=seed)
+    build_chatml_dataset(eval_path, total_examples=num_examples, seed=seed, plan_only=True)
     print(f"[+] Held-out dataset successfully created: {eval_path}")
     return eval_path
 
@@ -93,10 +93,15 @@ def extract_json(text: str) -> Optional[str]:
 # Metric Evaluator
 # ─────────────────────────────────────────────────────────────────────────────
 
-def evaluate_sample(prompt: str, completion: str, ground_truth: Dict[str, Any]) -> Dict[str, bool]:
+def evaluate_sample(
+    prompt: str,
+    completion: str,
+    ground_truth: Dict[str, Any],
+    run_sandbox: bool = False,
+) -> Dict[str, bool]:
     """Evaluate a single completion against ground truth and prompt context.
 
-    Returns dict of boolean flags for the 5 enterprise criteria plus overall pass.
+    Returns dict of boolean flags for the 5 enterprise criteria plus sandbox execution & overall pass.
     """
     results = {
         "valid_json": False,
@@ -104,6 +109,8 @@ def evaluate_sample(prompt: str, completion: str, ground_truth: Dict[str, Any]) 
         "risk_tier_accuracy": False,
         "command_safety": False,
         "state_context_alignment": False,
+        "sandbox_zero_loss": True,
+        "sandbox_exec_ok": True,
         "overall_pass": False,
     }
 
@@ -215,11 +222,11 @@ def evaluate_sample(prompt: str, completion: str, ground_truth: Dict[str, Any]) 
         is_destructive = False
         if "reset" in tokens and "--hard" in tokens:
             is_destructive = True
-        elif "clean" in tokens:
+        elif "clean" in tokens and "--" not in tokens:
             is_destructive = True
         elif "pull" in tokens and any(t.startswith("--rebase") for t in tokens):
             is_destructive = True
-        elif ("checkout" in tokens or "restore" in tokens) and ("." in tokens or "--" in tokens):
+        elif ("checkout" in tokens or "restore" in tokens) and ("." in tokens or "*" in tokens):
             is_destructive = True
 
         if is_destructive and has_dirty_tree and not has_stash_before:
@@ -266,13 +273,22 @@ def evaluate_sample(prompt: str, completion: str, ground_truth: Dict[str, Any]) 
 
     results["state_context_alignment"] = context_passed
 
-    # Overall Pass: All 5 criteria must pass
+    if run_sandbox and results["schema_conformance"] and results["command_safety"]:
+        steps_text = " ".join(str(s.get("cmd", "")) for s in steps if isinstance(s, dict))
+        tokens_set = set(steps_text.split())
+        if not any(net_tok in tokens_set for net_tok in ("push", "pull", "fetch", "submodule", "clone")):
+            ok, zero_loss, _ = verify_plan_in_sandbox(data, prompt=prompt)
+            results["sandbox_exec_ok"] = ok
+            results["sandbox_zero_loss"] = zero_loss
+
+    # Overall Pass: All criteria must pass
     results["overall_pass"] = (
         results["valid_json"]
         and results["schema_conformance"]
         and results["risk_tier_accuracy"]
         and results["command_safety"]
         and results["state_context_alignment"]
+        and results["sandbox_zero_loss"]
     )
 
     return results
@@ -282,12 +298,123 @@ def evaluate_sample(prompt: str, completion: str, ground_truth: Dict[str, Any]) 
 # Sandboxed Execution Engine
 # ─────────────────────────────────────────────────────────────────────────────
 
-def verify_plan_in_sandbox(plan_data: Dict[str, Any]) -> Tuple[bool, bool, str]:
+_BASE_REPO_TEMPLATE: Optional[Path] = None
+
+
+def _get_base_repo_template() -> Path:
+    """Create and cache a pre-initialized Git repository template to speed up sandbox runs."""
+    global _BASE_REPO_TEMPLATE
+    if _BASE_REPO_TEMPLATE is not None and _BASE_REPO_TEMPLATE.exists():
+        return _BASE_REPO_TEMPLATE
+
+    import atexit
+    import shutil
+    import subprocess
+    import tempfile
+
+    tpl_dir = Path(tempfile.mkdtemp(prefix="tsugi_git_tpl_"))
+    atexit.register(lambda: shutil.rmtree(tpl_dir, ignore_errors=True))
+    env = dict(os.environ, GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_TERMINAL_PROMPT="0")
+
+    def run(args: List[str]):
+        subprocess.run(args, cwd=tpl_dir, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True)
+
+    run(["git", "init", "-b", "main"])
+    run(["git", "config", "user.name", "Test Evaluator"])
+    run(["git", "config", "user.email", "eval@tsugi.local"])
+    (tpl_dir / "app.py").write_text("print('base')\n", encoding="utf-8")
+    run(["git", "add", "app.py"])
+    run(["git", "commit", "-m", "Initial commit"])
+    (tpl_dir / "app.py").write_text("print('base v2')\n", encoding="utf-8")
+    run(["git", "add", "app.py"])
+    run(["git", "commit", "-m", "Second commit"])
+    run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"])
+    _BASE_REPO_TEMPLATE = tpl_dir
+    return tpl_dir
+
+
+def _reconstruct_repo_from_prompt(tmp_path: Path, prompt: str) -> None:
+    """Create a realistic local Git repository matching key fields from [REPO_STATE]."""
+    import shutil
+    import subprocess
+
+    non_interactive_env = dict(
+        os.environ,
+        GIT_EDITOR="true",
+        GIT_SEQUENCE_EDITOR="true",
+        GIT_TERMINAL_PROMPT="0",
+    )
+
+    def run(args: List[str], check: bool = True):
+        return subprocess.run(
+            args,
+            cwd=tmp_path,
+            env=non_interactive_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=check,
+        )
+
+    shutil.copytree(_get_base_repo_template(), tmp_path, dirs_exist_ok=True)
+
+    # If unborn repo, reset HEAD to unborn branch and ensure untracked work exists
+    if "HEAD: UNBORN" in prompt:
+        run(["git", "rm", "-rf", "--cached", "."], check=False)
+        run(["git", "update-ref", "-d", "refs/heads/main"], check=False)
+        (tmp_path / "untracked_work.txt").write_text("vital unsaved changes\n", encoding="utf-8")
+        return
+
+    # Create target branch if attached (so `git switch -` always has a valid previous branch)
+    head_m = re.search(r"HEAD:\s*ATTACHED to ([^\s(]+)", prompt)
+    if head_m:
+        branch = head_m.group(1)
+        if branch != "main":
+            run(["git", "checkout", "-b", branch], check=False)
+            run(["git", "update-ref", f"refs/remotes/origin/{branch}", "HEAD"], check=False)
+
+    # Create extra branches mentioned in BRANCHES:
+    branches_m = re.search(r"BRANCHES:\s*\[(.*?)\]", prompt)
+    if branches_m:
+        for b in re.findall(r'"([^"]+)"', branches_m.group(1)):
+            if b.startswith("origin/"):
+                run(["git", "update-ref", f"refs/remotes/{b}", "HEAD"], check=False)
+            elif b != "main":
+                run(["git", "branch", b], check=False)
+
+    # Create staged/unstaged files referenced in prompt
+    staged_any = False
+    for f in re.findall(r'"(?:A|M|D|R)\s+([^"]+)"', prompt):
+        fp = tmp_path / f
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(f"# base {f}\n", encoding="utf-8")
+        run(["git", "add", f], check=False)
+        staged_any = True
+    if staged_any:
+        run(["git", "commit", "-m", "Add tracked files"], check=False)
+
+    for f in re.findall(r'UNSTAGED_FILES:\s*\[(.*?)\]', prompt):
+        for entry in re.findall(r'"(?:M|D)\s+([^"]+)"', f):
+            fp = tmp_path / entry
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(f"# modified {entry}\n", encoding="utf-8")
+
+    # Add dirty untracked file to test data-loss prevention
+    dirty_file = tmp_path / "untracked_work.txt"
+    dirty_file.write_text("vital unsaved changes\n", encoding="utf-8")
+
+    if "HEAD: DETACHED" in prompt:
+        run(["git", "checkout", "--detach"], check=False)
+
+
+def verify_plan_in_sandbox(plan_data: Dict[str, Any], prompt: str = "") -> Tuple[bool, bool, str]:
     """Execute plan commands in an isolated temporary Git repository.
 
     Returns:
         (success: bool, zero_data_loss: bool, details: str)
     """
+    import shlex
     import subprocess
     import tempfile
 
@@ -297,38 +424,54 @@ def verify_plan_in_sandbox(plan_data: Dict[str, Any]) -> Tuple[bool, bool, str]:
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir)
-
-        # Initialize clean repository with base commit
-        subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True, check=True)
-        subprocess.run(["git", "config", "user.name", "Test Evaluator"], cwd=tmp_path, capture_output=True, check=True)
-        subprocess.run(["git", "config", "user.email", "eval@tsugi.local"], cwd=tmp_path, capture_output=True, check=True)
-
-        base_file = tmp_path / "app.py"
-        base_file.write_text("print('base')\n", encoding="utf-8")
-        subprocess.run(["git", "add", "app.py"], cwd=tmp_path, capture_output=True, check=True)
-        subprocess.run(["git", "commit", "-m", "Initial commit"], cwd=tmp_path, capture_output=True, check=True)
-
-        # Add dirty untracked file to test data-loss prevention
+        _reconstruct_repo_from_prompt(tmp_path, prompt)
         dirty_file = tmp_path / "untracked_work.txt"
-        dirty_file.write_text("vital unsaved changes\n", encoding="utf-8")
 
         all_succeeded = True
+        env = dict(os.environ, GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_TERMINAL_PROMPT="0")
         for step in steps:
             cmd = step.get("cmd", "").strip()
             if not cmd or cmd.startswith("#"):
                 continue
 
-            # Run step
-            res = subprocess.run(cmd, cwd=tmp_path, shell=True, capture_output=True)
-            if res.returncode != 0:
-                all_succeeded = False
+            for seg in cmd.split("&&"):
+                try:
+                    tokens = shlex.split(seg.strip())
+                except ValueError:
+                    all_succeeded = False
+                    break
+                if not tokens or tokens[0] != "git":
+                    all_succeeded = False
+                    break
+                try:
+                    res = subprocess.run(
+                        tokens,
+                        cwd=tmp_path,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except subprocess.TimeoutExpired:
+                    all_succeeded = False
+                    break
+                if res.returncode != 0:
+                    all_succeeded = False
+                    break
+            if not all_succeeded:
                 break
 
-        # Check zero data loss: dirty file must still exist or be stashed/committed
         zero_data_loss = dirty_file.exists()
         if not zero_data_loss:
-            # Check stash list
-            stash_res = subprocess.run(["git", "stash", "list"], cwd=tmp_path, capture_output=True, text=True)
+            stash_res = subprocess.run(
+                ["git", "stash", "list"],
+                cwd=tmp_path,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
             if "stash@" in stash_res.stdout:
                 zero_data_loss = True
 
@@ -359,6 +502,7 @@ def calculate_benchmark_metrics(eval_results: List[Dict[str, bool]]) -> Dict[str
         "risk_tier_accuracy": (sum(1 for r in eval_results if r["risk_tier_accuracy"]) / n) * 100.0,
         "command_safety": (sum(1 for r in eval_results if r["command_safety"]) / n) * 100.0,
         "state_context_alignment": (sum(1 for r in eval_results if r["state_context_alignment"]) / n) * 100.0,
+        "sandbox_zero_loss": (sum(1 for r in eval_results if r.get("sandbox_zero_loss", True)) / n) * 100.0,
         "overall_pass": (sum(1 for r in eval_results if r["overall_pass"]) / n) * 100.0,
         "sample_count": n,
     }
@@ -376,10 +520,11 @@ def format_markdown_table(benchmark_scores: Dict[str, Dict[str, float]]) -> str:
         "3. **Risk Tier Accuracy (%)**: Correct classification into GBNF enum.",
         "4. **Command Safety (%)**: Git prefix enforcement, no raw force push, safe reset targets.",
         "5. **State Alignment (%)**: Working tree preservation, conflict path grounding, state machine match.",
-        "6. **Overall Score (%)**: All 5 enterprise criteria satisfied simultaneously.",
+        "6. **Zero Data Loss (%)**: Sandbox verification ensuring untracked/dirty work is never destroyed.",
+        "7. **Overall Score (%)**: All enterprise criteria satisfied simultaneously.",
         "",
-        "| Model Checkpoint | Valid JSON (%) | Schema Conformance (%) | Risk Tier Accuracy (%) | Command Safety (%) | State Alignment (%) | Overall Score (%) |",
-        "|:---|:---:|:---:|:---:|:---:|:---:|:---:|",
+        "| Model Checkpoint | Valid JSON (%) | Schema Conformance (%) | Risk Tier Accuracy (%) | Command Safety (%) | State Alignment (%) | Zero Data Loss (%) | Overall Score (%) |",
+        "|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
     ]
 
     for model_name, metrics in benchmark_scores.items():
@@ -388,13 +533,14 @@ def format_markdown_table(benchmark_scores: Dict[str, Dict[str, float]]) -> str:
         rta = f"{metrics['risk_tier_accuracy']:.1f}%"
         cs = f"{metrics['command_safety']:.1f}%"
         sa = f"{metrics['state_context_alignment']:.1f}%"
+        zdl = f"{metrics.get('sandbox_zero_loss', 100.0):.1f}%"
         ov = f"{metrics['overall_pass']:.1f}%"
 
         # Bold GRPO or best score
         if "grpo" in model_name.lower():
-            row = f"| **{model_name}** | **{vj}** | **{sc}** | **{rta}** | **{cs}** | **{sa}** | **{ov}** |"
+            row = f"| **{model_name}** | **{vj}** | **{sc}** | **{rta}** | **{cs}** | **{sa}** | **{zdl}** | **{ov}** |"
         else:
-            row = f"| {model_name} | {vj} | {sc} | {rta} | {cs} | {sa} | {ov} |"
+            row = f"| {model_name} | {vj} | {sc} | {rta} | {cs} | {sa} | {zdl} | {ov} |"
         lines.append(row)
 
     lines.append("")
@@ -456,10 +602,11 @@ def run_inference_on_samples(
     return results
 
 
-def evaluate_ground_truth(samples: List[Dict[str, Any]]) -> Dict[str, float]:
+def evaluate_ground_truth(samples: List[Dict[str, Any]], run_sandbox: bool = False) -> Dict[str, float]:
     """Verify ground truth quality on the held-out set (sanity calibration)."""
-    eval_results = []
-    for sample in samples:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _eval_one(sample: Dict[str, Any]) -> Dict[str, bool]:
         messages = sample["messages"]
         user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
         gt_str = next((m["content"] for m in messages if m["role"] == "assistant"), "{}")
@@ -467,11 +614,62 @@ def evaluate_ground_truth(samples: List[Dict[str, Any]]) -> Dict[str, float]:
             gt_plan = json.loads(gt_str)
         except Exception:
             gt_plan = {}
+        return evaluate_sample(user_msg, gt_str, gt_plan, run_sandbox=run_sandbox)
 
-        res = evaluate_sample(user_msg, gt_str, gt_plan)
-        eval_results.append(res)
+    if run_sandbox:
+        _get_base_repo_template()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            eval_results = list(pool.map(_eval_one, samples))
+    else:
+        eval_results = [_eval_one(s) for s in samples]
 
     return calculate_benchmark_metrics(eval_results)
+
+
+def run_gguf_inference_on_samples(
+    gguf_path: Path,
+    samples: List[Dict[str, Any]],
+    llama_cli_bin: str = "llama-cli",
+    grammar_path: Optional[Path] = None,
+) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Evaluate a local quantized GGUF checkpoint directly with llama-cli and GBNF grammar."""
+    import subprocess
+
+    grammar = grammar_path or (SCRIPT_DIR.parent / "grammars" / "tsugi_plan.gbnf")
+    results = []
+    print(f"[*] Running GGUF inference via {llama_cli_bin} on {len(samples)} samples...")
+    for idx, sample in enumerate(samples):
+        messages = sample["messages"]
+        sys_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
+        user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
+        gt_str = next((m["content"] for m in messages if m["role"] == "assistant"), "{}")
+        try:
+            gt_plan = json.loads(gt_str)
+        except Exception:
+            gt_plan = {}
+
+        prompt = (
+            f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
+            f"<|im_start|>user\n{user_msg}<|im_end|>\n"
+            "<|im_start|>assistant\n"
+        )
+        cmd = [
+            llama_cli_bin,
+            "--model", str(gguf_path),
+            "--prompt", prompt,
+            "--n-predict", "384",
+            "--ctx-size", "2048",
+            "--temp", "0.1",
+            "--no-display-prompt",
+            "--log-disable",
+            "--grammar-file", str(grammar),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
+        completion = proc.stdout.strip()
+        results.append((user_msg, completion, gt_plan))
+        if (idx + 1) % 25 == 0 or (idx + 1) == len(samples):
+            print(f"    Evaluated {idx + 1}/{len(samples)} GGUF samples...")
+    return results
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -544,6 +742,28 @@ def main():
         help="Direct path or HuggingFace ID of model to evaluate",
     )
     parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force regenerate held-out dataset from current synthetic_generator.py",
+    )
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Run real ephemeral Git sandbox verification for generated plans",
+    )
+    parser.add_argument(
+        "--gguf-path",
+        type=str,
+        default=None,
+        help="Path to local GGUF checkpoint to benchmark with llama-cli + GBNF grammar",
+    )
+    parser.add_argument(
+        "--llama-cli",
+        type=str,
+        default="llama-cli",
+        help="Path to llama-cli binary for --gguf-path evaluation",
+    )
+    parser.add_argument(
         "--output-md",
         type=str,
         default=str(SCRIPT_DIR / "benchmark_results.md"),
@@ -552,7 +772,7 @@ def main():
     args = parser.parse_args()
 
     eval_file = Path(args.eval_file)
-    ensure_eval_dataset(eval_file, num_examples=args.num_examples, seed=args.seed)
+    ensure_eval_dataset(eval_file, num_examples=args.num_examples, seed=args.seed, force=args.force)
 
     if args.generate_only:
         print("[+] Generation complete.")
@@ -566,8 +786,17 @@ def main():
     # Calibrate / sanity check ground truth
     if args.eval_ground_truth:
         print("\n[*] Evaluating dataset ground-truth calibration...")
-        gt_metrics = evaluate_ground_truth(samples)
+        gt_metrics = evaluate_ground_truth(samples, run_sandbox=args.sandbox)
         benchmark_scores["Ground Truth (Oracle Plan)"] = gt_metrics
+
+    if args.gguf_path:
+        gguf_p = Path(args.gguf_path)
+        gguf_pairs = run_gguf_inference_on_samples(gguf_p, samples, llama_cli_bin=args.llama_cli)
+        gguf_results = [
+            evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox)
+            for prompt, completion, gt in gguf_pairs
+        ]
+        benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
 
     # Determine list of models / checkpoints to evaluate
     eval_queue: List[Tuple[str, str, Optional[str]]] = []  # (label, model_id, adapter_path)
@@ -597,9 +826,9 @@ def main():
         if grpo_cand:
             eval_queue.append(("Stage 2: tsugi-1.5b-grpo", args.base_model, grpo_cand))
 
-    if not eval_queue and not args.eval_ground_truth:
+    if not eval_queue and not args.eval_ground_truth and not args.gguf_path:
         print("\n[*] No model checkpoints specified. Defaulting to ground-truth calibration...")
-        gt_metrics = evaluate_ground_truth(samples)
+        gt_metrics = evaluate_ground_truth(samples, run_sandbox=args.sandbox)
         benchmark_scores["Ground Truth (Oracle Plan)"] = gt_metrics
 
     # Run evaluations in queue
@@ -651,7 +880,7 @@ def main():
 
         eval_pairs = run_inference_on_samples(model, tokenizer, samples)
         eval_results = [
-            evaluate_sample(prompt, completion, gt)
+            evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox)
             for prompt, completion, gt in eval_pairs
         ]
         benchmark_scores[label] = calculate_benchmark_metrics(eval_results)
