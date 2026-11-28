@@ -55,6 +55,9 @@ uuid = { version = "1", features = ["v4"] }
 # Shell lexical parsing for safe command execution
 shlex = "1"
 
+# HTTP client for downloads & optional OpenAI-compatible inference endpoints
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

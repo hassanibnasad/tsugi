@@ -1837,6 +1837,7 @@ dependencies = [
  "colored",
  "dirs",
  "git2",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
