@@ -34,9 +34,10 @@ pub mod tier0_split;
 pub mod split_inference;
 pub mod explain;
 pub mod log_analysis;
+pub mod merge_resolver;
 
 // Re-export primary deep types and seams
-pub use coordinator::{PlanOutcome, ResolutionOutcome, TsugiEngine};
+pub use coordinator::{AgentPlanOutcome, PlanOutcome, RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine};
 pub use safety_vault::SafetyVault;
 pub use executor::{ConfirmationResult, ExecutionObserver, TerminalObserver, CapturingObserver};
 pub use engine::{InferenceBackend, LlamaCliBackend, MockInferenceBackend};
