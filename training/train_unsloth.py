@@ -28,6 +28,10 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
 # Ensure UTF-8 output encoding across Windows/Linux/Colab
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -311,14 +315,14 @@ def reward_state_context_alignment(prompts, completions, **kwargs) -> List[float
                 # git reset --hard
                 if "reset" in tokens and "--hard" in tokens:
                     is_destructive = True
-                # git clean
-                elif "clean" in tokens:
+                # git clean without explicit pathspec filter
+                elif "clean" in tokens and "--" not in tokens:
                     is_destructive = True
                 # git pull --rebase
                 elif "pull" in tokens and any(t.startswith("--rebase") for t in tokens):
                     is_destructive = True
-                # git checkout -- . or git restore .
-                elif ("checkout" in tokens or "restore" in tokens) and ("." in tokens or "--" in tokens):
+                # sweeping git checkout -- . or git restore .
+                elif ("checkout" in tokens or "restore" in tokens) and ("." in tokens or "*" in tokens):
                     is_destructive = True
 
                 if is_destructive and has_dirty_tree and not has_stash_before:
@@ -399,6 +403,153 @@ def reward_state_context_alignment(prompts, completions, **kwargs) -> List[float
     return rewards
 
 
+def _parse_ground_truth(gt_raw: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(gt_raw, dict):
+        return gt_raw
+    if isinstance(gt_raw, str):
+        try:
+            parsed = json.loads(gt_raw)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _extract_subcommands(cmds: List[str]) -> List[str]:
+    subcmds: List[str] = []
+    for cmd in cmds:
+        for seg in str(cmd).split("&&"):
+            tokens = seg.strip().split()
+            if len(tokens) >= 2 and tokens[0] == "git":
+                subcmds.append(tokens[1])
+    return subcmds
+
+
+def reward_risk_tier_accuracy(completions, ground_truth=None, **kwargs) -> List[float]:
+    """Reward exact alignment with ground-truth risk_tier to prevent conservative READ_ONLY hedging."""
+    if not ground_truth:
+        return [0.0] * len(completions)
+    rewards = []
+    for completion, gt_raw in zip(completions, ground_truth):
+        content = completion if isinstance(completion, str) else completion[0]["content"]
+        json_str = extract_json_candidate(content)
+        gt = _parse_ground_truth(gt_raw)
+        if not json_str or not gt:
+            rewards.append(-1.0)
+            continue
+        try:
+            data = json.loads(json_str)
+            if data.get("risk_tier") == gt.get("risk_tier"):
+                rewards.append(1.5)
+            else:
+                rewards.append(-1.0)
+        except Exception:
+            rewards.append(-1.0)
+    return rewards
+
+
+def reward_functional_action_alignment(prompts, completions, ground_truth=None, **kwargs) -> List[float]:
+    """Penalize lazy `git status` reward hacking and reward matching operational Git subcommands/flags."""
+    if not ground_truth:
+        return [0.0] * len(completions)
+
+    important_flags = [
+        "--force-with-lease",
+        "--set-upstream",
+        "--staged",
+        "--continue",
+        "--abort",
+        "--skip",
+        "--onto",
+        "--unshallow",
+        "--autosquash",
+        "--ff-only",
+        "--ours",
+        "--theirs",
+        "--soft",
+        "--hard",
+        "--amend",
+        "--no-edit",
+    ]
+
+    rewards = []
+    for completion, gt_raw in zip(completions, ground_truth):
+        content = completion if isinstance(completion, str) else completion[0]["content"]
+        json_str = extract_json_candidate(content)
+        gt = _parse_ground_truth(gt_raw)
+        if not json_str or not gt:
+            rewards.append(-1.5)
+            continue
+        try:
+            data = json.loads(json_str)
+            steps = data.get("execution_steps", [])
+            pred_cmds = [str(s.get("cmd", "")).strip() for s in steps if isinstance(s, dict)]
+            gt_steps = gt.get("execution_steps", [])
+            gt_cmds = [str(s.get("cmd", "")).strip() for s in gt_steps if isinstance(s, dict)]
+            if not pred_cmds or not gt_cmds:
+                rewards.append(-1.5)
+                continue
+
+            pred_subs = _extract_subcommands(pred_cmds)
+            gt_subs = _extract_subcommands(gt_cmds)
+            if not pred_subs:
+                rewards.append(-2.0)
+                continue
+
+            # Anti-reward-hacking penalty: emitting only read-only status/diff when GT mutates repo
+            if gt.get("risk_tier") != "READ_ONLY" and set(pred_subs).issubset({"status", "log"}) and not set(gt_subs).issubset({"status", "log"}):
+                rewards.append(-2.5)
+                continue
+
+            overlap = len(set(pred_subs) & set(gt_subs)) / max(1, len(set(gt_subs)))
+            score = (overlap * 2.0) - (0.5 if overlap == 0 else 0.0)
+
+            pred_joined = " ".join(pred_cmds)
+            gt_joined = " ".join(gt_cmds)
+            for flag in important_flags:
+                if flag in gt_joined:
+                    score += 0.5 if flag in pred_joined else -0.5
+
+            rewards.append(round(score, 3))
+        except Exception:
+            rewards.append(-1.5)
+    return rewards
+
+
+def reward_sandbox_execution(prompts, completions, **kwargs) -> List[float]:
+    """Verify execution safety and zero data loss inside a real ephemeral Git repo."""
+    try:
+        from eval_bench import verify_plan_in_sandbox
+    except ImportError:
+        return [0.0] * len(completions)
+
+    rewards = []
+    for prompt, completion in zip(prompts, completions):
+        prompt_text = extract_prompt_text(prompt)
+        content = completion if isinstance(completion, str) else completion[0]["content"]
+        json_str = extract_json_candidate(content)
+        if not json_str:
+            rewards.append(-1.5)
+            continue
+        try:
+            data = json.loads(json_str)
+            # Skip network-dependent commands (push/pull/fetch/submodule update) in offline sandbox
+            steps_text = " ".join(str(s.get("cmd", "")) for s in data.get("execution_steps", []) if isinstance(s, dict))
+            if any(net_tok in steps_text.split() for net_tok in ("push", "pull", "fetch", "submodule")):
+                rewards.append(0.25)
+                continue
+            ok, zero_loss, _ = verify_plan_in_sandbox(data, prompt=prompt_text)
+            if not zero_loss:
+                rewards.append(-2.5)
+            elif ok:
+                rewards.append(1.5)
+            else:
+                rewards.append(-1.0)
+        except Exception:
+            rewards.append(-1.0)
+    return rewards
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Training Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
@@ -471,8 +622,15 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
     return trainer
 
 
-def train_grpo(model, tokenizer, dataset, output_dir: Path, max_steps: int = 300):
-    """Run Group Relative Policy Optimization (GRPO) stage with safety reward functions."""
+def train_grpo(
+    model,
+    tokenizer,
+    dataset,
+    output_dir: Path,
+    max_steps: int = 300,
+    use_sandbox_reward: bool = True,
+):
+    """Run Group Relative Policy Optimization (GRPO) stage with safety + functional + sandbox rewards."""
     try:
         from trl import GRPOConfig, GRPOTrainer
     except ImportError:
@@ -495,17 +653,19 @@ def train_grpo(model, tokenizer, dataset, output_dir: Path, max_steps: int = 300
     grpo_filtered = dataset.filter(is_resolution_plan_example)
     print(f"[*] Filtered {len(grpo_filtered)} resolution plan instances for GRPO safety alignment")
 
-    # Format dataset for GRPO: prompt contains system + user message
+    # Format dataset for GRPO: prompt contains system + user message, ground_truth keeps oracle JSON
     def grpo_formatting_func(examples):
         prompts = []
+        ground_truths = []
         for convo in examples["messages"]:
-            # Drop the assistant response so model generates it
             prompt_msgs = [m for m in convo if m["role"] != "assistant"]
+            asst_msg = next((m["content"] for m in convo if m["role"] == "assistant"), "{}")
             prompt_text = tokenizer.apply_chat_template(
                 prompt_msgs, tokenize=False, add_generation_prompt=True
             )
             prompts.append(prompt_text)
-        return {"prompt": prompts}
+            ground_truths.append(asst_msg)
+        return {"prompt": prompts, "ground_truth": ground_truths}
 
     grpo_dataset = grpo_filtered.map(grpo_formatting_func, batched=True)
 
@@ -531,15 +691,21 @@ def train_grpo(model, tokenizer, dataset, output_dir: Path, max_steps: int = 300
         report_to="none",
     )
 
+    reward_funcs = [
+        reward_valid_json,
+        reward_schema_conformance,
+        reward_risk_tier_enum,
+        reward_risk_tier_accuracy,
+        reward_git_command_safety,
+        reward_state_context_alignment,
+        reward_functional_action_alignment,
+    ]
+    if use_sandbox_reward:
+        reward_funcs.append(reward_sandbox_execution)
+
     trainer_kwargs = {
         "model": model,
-        "reward_funcs": [
-            reward_valid_json,
-            reward_schema_conformance,
-            reward_risk_tier_enum,
-            reward_git_command_safety,
-            reward_state_context_alignment,
-        ],
+        "reward_funcs": reward_funcs,
         "args": training_args,
         "train_dataset": grpo_dataset,
     }
@@ -586,6 +752,17 @@ def main():
         help="Number of synthetic examples to generate if dataset is missing",
     )
     parser.add_argument(
+        "--base-model",
+        type=str,
+        default="Qwen/Qwen2.5-Coder-1.5B-Instruct",
+        help="HuggingFace base model ID (e.g. Qwen/Qwen2.5-Coder-1.5B-Instruct or Qwen/Qwen2.5-Coder-3B-Instruct)",
+    )
+    parser.add_argument(
+        "--no-sandbox-grpo",
+        action="store_true",
+        help="Disable ephemeral Git sandbox execution reward during GRPO",
+    )
+    parser.add_argument(
         "--export-gguf",
         action="store_true",
         default=True,
@@ -629,7 +806,7 @@ def main():
 
     # 4. Model & LoRA Initialization
     max_seq_length = 2048
-    model_name = "Qwen/Qwen2.5-Coder-1.5B-Instruct"
+    model_name = args.base_model
     print(f"[*] Initializing base model with Unsloth 4-bit QLoRA: {model_name}...")
 
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -662,7 +839,14 @@ def main():
 
     if args.mode in ["grpo", "all"]:
         grpo_output = checkpoints_dir / "grpo"
-        train_grpo(model, tokenizer, dataset, grpo_output, max_steps=args.grpo_steps)
+        train_grpo(
+            model,
+            tokenizer,
+            dataset,
+            grpo_output,
+            max_steps=args.grpo_steps,
+            use_sandbox_reward=not args.no_sandbox_grpo,
+        )
 
     # 6. Save LoRA Adapters
     lora_save_path = checkpoints_dir / "tsugi_qwen_lora"

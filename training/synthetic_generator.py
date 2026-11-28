@@ -39,6 +39,27 @@ Output strictly conforms to the JSON schema with summary and commits array."""
 
 EXPLAIN_SYSTEM_PROMPT = """You are tsugi, an expert Git diagnostic and explanation engine. Provide clear, accurate, and contextual explanations of Git commands and strategies."""
 
+AGENT_SYSTEM_PROMPT = """You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional OBSERVATIONS from previous read-only Git inspections, and USER_INTENT.
+Choose the next action as strict JSON:
+1. "INSPECT": emit `inspect_cmds` (1-3 strictly read-only git commands like `git log --oneline -n 10`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more graph/patch context before deciding.
+2. "RESOLVE_CONFLICT": emit `conflict_files` when active semantic code conflicts require 3-way merge synthesis rather than blind `--ours`/`--theirs`.
+3. "ASK_CLARIFICATION": emit `question` if user intent is ambiguous before rewriting shared history.
+4. "PLAN": emit `plan` (`root_cause`, `risk_tier`, `execution_steps`, `rollback_cmd`, `confidence`) once ready to act.
+
+Safety rules:
+- Never use `git push --force` — always use `git push --force-with-lease`.
+- Never use `git reset --hard` without a prior backup branch or stash.
+- Stash uncommitted changes before destructive operations."""
+
+MERGE_SYSTEM_PROMPT = """You are tsugi, an enterprise-grade 3-way Git merge conflict resolver.
+You receive a conflicted hunk with surrounding file context, optional ancestor/ours/theirs snippets, and commit context.
+Synthesize the exact merged replacement lines for the conflicted region so both intents work together cleanly.
+
+Rules:
+1. Output strict JSON: {"rationale": "<short explanation>", "resolved_code": "<exact merged lines without conflict markers>", "confidence": 0.9}
+2. NEVER include `<<<<<<<`, `|||||||`, `=======`, or `>>>>>>>` markers in `resolved_code`.
+3. Preserve surrounding indentation and syntax. Do not invent unrelated code."""
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Randomization Pools for Generalization
 # ─────────────────────────────────────────────────────────────────────────────
@@ -118,6 +139,12 @@ def format_repo_state(
     incoming_commits: Optional[List[str]] = None,
     conflict_previews: Optional[List[str]] = None,
     branches: Optional[List[str]] = None,
+    is_shallow: bool = False,
+    remotes: Optional[List[str]] = None,
+    submodules: Optional[str] = None,
+    worktrees: int = 0,
+    large_files: Optional[List[str]] = None,
+    graph_signal: Optional[str] = None,
 ) -> str:
     """Formats Symbolic State Fact Sheet in exact format expected by Rust runtime."""
     lines = ["[REPO_STATE]"]
@@ -139,7 +166,7 @@ def format_repo_state(
 
         if conflict_previews:
             lines.append("CONFLICT_HUNKS:")
-            for prev in conflict_previews[:3]:
+            for prev in conflict_previews[:5]:
                 lines.append(prev)
 
     lines.append(f"STAGED: {staged} | UNSTAGED: {unstaged} | UNTRACKED: {untracked}")
@@ -165,6 +192,24 @@ def format_repo_state(
     if safe_rollback_target:
         lines.append(f"SAFE_ROLLBACK_TARGET: {safe_rollback_target}")
 
+    if is_shallow:
+        lines.append("SHALLOW_CLONE: true (history is truncated)")
+
+    if remotes:
+        lines.append(f"REMOTES: [{', '.join(remotes)}]")
+
+    if submodules:
+        lines.append(f"SUBMODULES: {submodules}")
+
+    if worktrees > 1:
+        lines.append(f"WORKTREES: {worktrees} active linked worktrees")
+
+    if large_files:
+        lines.append(f"LARGE_FILES_STAGED: [{', '.join(large_files)}]")
+
+    if graph_signal:
+        lines.append(f"GRAPH_SIGNAL: {graph_signal}")
+
     if incoming_commits:
         lines.append("INCOMING_COMMITS:")
         for c in incoming_commits[:5]:
@@ -183,15 +228,26 @@ def format_repo_state(
     return "\n".join(lines)
 
 
-def format_user_prompt(fact_sheet: str, intent: str, history: Optional[List[Tuple[str, str]]] = None) -> str:
-    """Byte-for-byte exact alignment with engine.rs build_prompt_with_history."""
+def format_user_prompt(
+    fact_sheet: str,
+    intent: str,
+    history: Optional[List[Tuple[str, str]]] = None,
+    observations: Optional[List[Tuple[str, str]]] = None,
+) -> str:
+    """Byte-for-byte exact alignment with engine.rs build_prompt_parts."""
     history_str = ""
     if history:
         history_lines = ["\nPREVIOUS_TURNS:"]
         for h_user, h_asst in history[-3:]:
             history_lines.append(f"- USER: {h_user}\n  ASSISTANT: {h_asst}")
         history_str = "\n".join(history_lines) + "\n"
-    return f"{fact_sheet}\n{history_str}USER_INTENT: {intent}"
+    obs_str = ""
+    if observations:
+        obs_lines = ["\nOBSERVATIONS:"]
+        for cmd, out in observations[-5:]:
+            obs_lines.append(f"$ {cmd}\n{out.strip()}")
+        obs_str = "\n".join(obs_lines) + "\n"
+    return f"{fact_sheet}\n{history_str}{obs_str}USER_INTENT: {intent}"
 
 
 def normalize_plan(plan: Dict[str, Any]) -> Dict[str, Any]:
@@ -1043,9 +1099,10 @@ def incident_repl_keep_unstaged_instead(rng: random.Random) -> Tuple[str, str, D
 def incident_repl_only_stage_auth_and_stash_rest(rng: random.Random) -> Tuple[str, str, Dict[str, Any], List[Tuple[str, str]]]:
     branch = random_branch(rng)
     sha = random_sha(rng)
-    auth_file = "src/auth.ts"
-    other_files = rng.sample(FILES, 2)
-    all_files = [auth_file] + other_files
+    chosen = rng.sample(FILES, 3)
+    target_file = chosen[0]
+    other_files = chosen[1:]
+    all_files = [target_file] + other_files
     fact_sheet = format_repo_state(
         head=f"ATTACHED to {branch} ({sha})",
         ongoing_op="NONE",
@@ -1059,26 +1116,26 @@ def incident_repl_only_stage_auth_and_stash_rest(rng: random.Random) -> Tuple[st
         ("Prepare commit for all modified files", "Stage all working modifications into index")
     ]
     intents = [
-        f"Wait, only stage {auth_file} and stash the rest",
-        f"Only stage {auth_file} and stash other unstaged modifications",
-        f"Don't stage everything—only stage {auth_file} and stash the remaining files",
+        f"Wait, only stage {target_file} and stash the rest",
+        f"Only stage {target_file} and stash other unstaged modifications",
+        f"Don't stage everything—only stage {target_file} and stash the remaining files",
     ]
     plan = {
-        "root_cause": f"Selective staging of {auth_file} while stashing remaining modified files.",
+        "root_cause": f"Selective staging of {target_file} while stashing remaining modified files.",
         "risk_tier": "MUTATING_SAFE",
         "execution_steps": [
             {
-                "cmd": f"git add {auth_file}",
-                "explanation": f"Stage {auth_file} for commit.",
+                "cmd": f"git add {target_file}",
+                "explanation": f"Stage {target_file} for commit.",
                 "requires_confirmation": False
             },
             {
-                "cmd": f"git stash push -m \"wip: stash non-auth modifications\" -- {' '.join(other_files)}",
+                "cmd": f"git stash push -m \"wip: stash remaining edits\" -- {' '.join(other_files)}",
                 "explanation": "Stash the remaining unstaged files into stash storage.",
                 "requires_confirmation": False
             }
         ],
-        "rollback_cmd": f"git restore --staged {auth_file} && git stash pop",
+        "rollback_cmd": f"git restore --staged {target_file} && git stash pop",
         "confidence": 0.95
     }
     return fact_sheet, rng.choice(intents), plan, history
@@ -1176,49 +1233,50 @@ def incident_repl_take_incoming_for_config_keep_ours_for_code(rng: random.Random
     branch = random_branch(rng)
     sha = random_sha(rng)
     merge_sha = random_sha(rng)
+    cfg_file, code_file = rng.sample(FILES, 2)
     fact_sheet = format_repo_state(
         head=f"ATTACHED to {branch} ({sha})",
         ongoing_op=f"MERGE in progress (merging {merge_sha})",
-        conflicts=['"package.json" (both_modified)', '"src/index.ts" (both_modified)'],
+        conflicts=[f'"{cfg_file}" (both_modified)', f'"{code_file}" (both_modified)'],
         staged="+0 ~0 -0 R0",
         unstaged="~2 -0",
         untracked=0,
-        unstaged_files=["M package.json", "M src/index.ts"],
-        incoming_commits=[f"{merge_sha} Bump dependencies in package.json"],
+        unstaged_files=[f"M {cfg_file}", f"M {code_file}"],
+        incoming_commits=[f"{merge_sha} Update {cfg_file}"],
         conflict_previews=[
-            "CONFLICT_PREVIEW for \"package.json\" (ours<HEAD> vs theirs<incoming>):\n<<<<<<< HEAD\n  \"version\": \"1.0.0\"\n=======\n  \"version\": \"1.1.0\"\n>>>>>>> incoming"
+            f"CONFLICT_PREVIEW for \"{cfg_file}\" (ours<HEAD> vs theirs<incoming>):\n<<<<<<< HEAD\n  old_val = 1\n=======\n  new_val = 2\n>>>>>>> incoming"
         ]
     )
     history = [
-        ("Automatic merge stopped on conflicts", "Conflicts in package.json and src/index.ts")
+        ("Automatic merge stopped on conflicts", f"Conflicts in {cfg_file} and {code_file}")
     ]
     intents = [
-        "Take incoming changes from upstream for package.json, but keep our changes for src/index.ts",
-        "For package.json use theirs, but for src/index.ts use ours",
-        "Accept theirs for package.json and accept ours for src/index.ts",
+        f"Take incoming changes from upstream for {cfg_file}, but keep our changes for {code_file}",
+        f"For {cfg_file} use theirs, but for {code_file} use ours",
+        f"Accept theirs for {cfg_file} and accept ours for {code_file}",
     ]
     plan = {
-        "root_cause": "Granular multi-file conflict resolution: accept upstream version of package.json and local version of src/index.ts.",
+        "root_cause": f"Granular multi-file conflict resolution: accept upstream version of {cfg_file} and local version of {code_file}.",
         "risk_tier": "MUTATING_SAFE",
         "execution_steps": [
             {
-                "cmd": "git checkout --theirs package.json",
-                "explanation": "Accept upstream version of package.json to resolve conflict.",
+                "cmd": f"git checkout --theirs {cfg_file}",
+                "explanation": f"Accept upstream version of {cfg_file} to resolve conflict.",
                 "requires_confirmation": False
             },
             {
-                "cmd": "git add package.json",
-                "explanation": "Stage resolved package.json.",
+                "cmd": f"git add {cfg_file}",
+                "explanation": f"Stage resolved {cfg_file}.",
                 "requires_confirmation": False
             },
             {
-                "cmd": "git checkout --ours src/index.ts",
-                "explanation": "Retain local working branch version of src/index.ts.",
+                "cmd": f"git checkout --ours {code_file}",
+                "explanation": f"Retain local working branch version of {code_file}.",
                 "requires_confirmation": False
             },
             {
-                "cmd": "git add src/index.ts",
-                "explanation": "Stage resolved src/index.ts.",
+                "cmd": f"git add {code_file}",
+                "explanation": f"Stage resolved {code_file}.",
                 "requires_confirmation": False
             }
         ],
@@ -1309,6 +1367,224 @@ def incident_repl_fast_forward_upstream(rng: random.Random) -> Tuple[str, str, D
     return fact_sheet, rng.choice(intents), plan, history
 
 
+def incident_submodule_uninit_or_dirty(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    total = rng.randint(1, 3)
+    uninit = rng.randint(1, total)
+    dirty = 0 if uninit == total else rng.randint(0, total - uninit)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        submodules=f"{total} total ({uninit} uninitialized, {dirty} dirty)",
+        remotes=["origin:https://github.com/enterprise/monorepo.git"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        "Submodule directory is empty after pulling, initialize and update submodules",
+        "Fix uninitialized submodules recursively",
+        "Sync and fetch missing submodule commits",
+    ]
+    plan = {
+        "root_cause": f"{uninit} submodule(s) are uninitialized after checkout or pull.",
+        "risk_tier": "MUTATING_SAFE",
+        "execution_steps": [
+            {"cmd": "git submodule sync --recursive", "explanation": "Synchronize submodule remote URLs from .gitmodules."},
+            {"cmd": "git submodule update --init --recursive", "explanation": "Initialize and check out all nested submodules at recorded SHAs."},
+        ],
+        "rollback_cmd": "git submodule status --recursive",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_worktree_prune_or_create(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    hotfix_branch = f"hotfix/urgent-{rng.randint(10, 99)}"
+    wt_count = rng.randint(2, 4)
+    dirty = rng.randint(1, 3)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        unstaged=f"~{dirty} -0",
+        worktrees=wt_count,
+        branches=[branch, "main", "develop", f"origin/{branch}"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    if rng.random() < 0.5:
+        intents = [
+            "Prune deleted linked worktree metadata",
+            "Clean up stale worktrees that were deleted from disk",
+        ]
+        plan = {
+            "root_cause": "Stale worktree administrative entries remain after directory removal.",
+            "risk_tier": "MUTATING_SAFE",
+            "execution_steps": [
+                {"cmd": "git worktree prune -v", "explanation": "Prune stale worktree metadata without affecting active directories."}
+            ],
+            "rollback_cmd": "git worktree list",
+        }
+    else:
+        intents = [
+            f"I need to inspect main in parallel without disturbing my dirty worktree on {branch}",
+            "Create a linked worktree for main while keeping my uncommitted edits here",
+        ]
+        plan = {
+            "root_cause": f"Active dirty working tree on {branch}; linked worktree avoids stashing or branch switching.",
+            "risk_tier": "MUTATING_SAFE",
+            "execution_steps": [
+                {"cmd": f"git worktree add ../{hotfix_branch.replace('/', '-')} main", "explanation": "Check out main in a sibling linked worktree directory."}
+            ],
+            "rollback_cmd": f"git worktree remove ../{hotfix_branch.replace('/', '-')}",
+        }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_shallow_clone_unshallow(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        is_shallow=True,
+        remotes=["origin:https://github.com/enterprise/service.git"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        "Merge base not found because repository is a shallow clone, fetch full history",
+        "Convert shallow CI clone into full commit history",
+        "Unshallow this repository so I can run git bisect and merge-base",
+    ]
+    plan = {
+        "root_cause": "Repository is a shallow clone with truncated commit history preventing merge-base and history analysis.",
+        "risk_tier": "MUTATING_SAFE",
+        "execution_steps": [
+            {"cmd": "git fetch --unshallow", "explanation": "Fetch complete commit history from origin."}
+        ],
+        "rollback_cmd": "git status",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_large_file_staged_unstage(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    big_file = rng.choice(["artifacts/model.bin", "data/dump.sql", "dist/bundle.tar.gz"])
+    size_mb = rng.randint(18, 120)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        staged="+1 ~0 -0 R0",
+        staged_files=[f"A {big_file}"],
+        large_files=[f"{big_file} ({size_mb}MB)"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        f"GitHub rejected push or pre-commit warned about large staged file {big_file}, unstage it",
+        f"Remove oversized binary {big_file} from staging without deleting from disk",
+    ]
+    plan = {
+        "root_cause": f"Oversized file '{big_file}' ({size_mb}MB) staged in index without Git LFS.",
+        "risk_tier": "MUTATING_SAFE",
+        "execution_steps": [
+            {"cmd": f"git restore --staged {big_file}", "explanation": f"Unstage '{big_file}' while keeping file intact on disk."}
+        ],
+        "rollback_cmd": f"git add {big_file}",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_revert_conflict(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    rev_sha = random_sha(rng)
+    conf_file = rng.choice(FILES)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        ongoing_op=f"REVERT in progress ({rev_sha})",
+        conflicts=[f'"{conf_file}" (both_modified)'],
+        unstaged="~1 -0",
+        unstaged_files=[f"M {conf_file}"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    if rng.random() < 0.5:
+        intents = [f"Git revert of {rev_sha} stopped with conflict in {conf_file}", "Inspect revert conflict"]
+        plan = {
+            "root_cause": f"Active git revert of {rev_sha} paused on conflict in {conf_file}.",
+            "risk_tier": "MUTATING_SAFE",
+            "execution_steps": [{"cmd": f"git diff {conf_file}", "explanation": f"Inspect conflict markers in {conf_file}."}],
+            "rollback_cmd": "git revert --abort",
+        }
+    else:
+        intents = ["Abort the failed git revert and return to clean branch", "Cancel revert in progress"]
+        plan = {
+            "root_cause": f"Aborting conflicted git revert of {rev_sha}.",
+            "risk_tier": "MUTATING_SAFE",
+            "execution_steps": [{"cmd": "git revert --abort", "explanation": "Abort revert and restore pre-revert HEAD."}],
+            "rollback_cmd": "git status",
+        }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_rebase_onto_moved_base(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    old_base = f"feature/parent-{rng.randint(1, 50)}"
+    new_base = rng.choice(["main", "origin/main", "develop"])
+    sha = random_sha(rng)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        branches=[branch, old_base, new_base, f"origin/{branch}"],
+        tracking=f"origin/{branch} (ahead 2, behind 0)",
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        f"Move my commits on {branch} off {old_base} and transplant them onto {new_base}",
+        f"Rebase {branch} onto {new_base} excluding old parent {old_base}",
+    ]
+    plan = {
+        "root_cause": f"Branch '{branch}' carries commits from '{old_base}' that should be excluded while replaying onto '{new_base}'.",
+        "risk_tier": "HISTORY_REWRITE",
+        "execution_steps": [
+            {
+                "cmd": f"git rebase --onto {new_base} {old_base} {branch}",
+                "explanation": f"Transplant commits unique to {branch} since {old_base} onto {new_base}.",
+                "requires_confirmation": True,
+            }
+        ],
+        "rollback_cmd": "git reset --hard ORIG_HEAD",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_wip_cleanup_before_pr(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    base_branch = rng.choice(["main", "origin/main"])
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        branches=[branch, "main", "origin/main"],
+        graph_signal="WIP/fixup commits detected in recent history",
+        recent_commits=[
+            f"{sha} WIP: debugging auth",
+            f"{random_sha(rng)} fixup! implement handler",
+            f"{random_sha(rng)} feat: implement handler",
+        ],
+    )
+    intents = [
+        f"Clean up WIP and fixup commits on {branch} by autosquashing against {base_branch}",
+        f"Squash fixup commits on {branch} before opening PR to {base_branch}",
+    ]
+    plan = {
+        "root_cause": "Branch contains WIP/fixup commits requiring autosquash before PR review.",
+        "risk_tier": "HISTORY_REWRITE",
+        "execution_steps": [
+            {
+                "cmd": f"git rebase --autosquash {base_branch}",
+                "explanation": f"Automatically fold fixup!/squash! commits against {base_branch}.",
+                "requires_confirmation": True,
+            }
+        ],
+        "rollback_cmd": "git reset --hard ORIG_HEAD",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
 INCIDENT_GENERATORS = [
     incident_merge_conflict,
     incident_rebase_conflict,
@@ -1337,6 +1613,13 @@ INCIDENT_GENERATORS = [
     incident_repl_take_incoming_for_config_keep_ours_for_code,
     incident_repl_clean_untracked_logs_keep_code,
     incident_repl_fast_forward_upstream,
+    incident_submodule_uninit_or_dirty,
+    incident_worktree_prune_or_create,
+    incident_shallow_clone_unshallow,
+    incident_large_file_staged_unstage,
+    incident_revert_conflict,
+    incident_rebase_onto_moved_base,
+    incident_wip_cleanup_before_pr,
 ]
 
 
@@ -1607,7 +1890,7 @@ def generate_file_specific_task(rng: random.Random) -> Dict[str, Any]:
         )
 
     else:  # conflict_ours_theirs
-        conf_file = "src/auth.ts"
+        conf_file = rng.choice(FILES)
         choose_ours = rng.choice([True, False])
         side = "ours" if choose_ours else "theirs"
         intent = f"In {conf_file} resolve the conflict by keeping {side} version"
@@ -1632,14 +1915,14 @@ def generate_file_specific_task(rng: random.Random) -> Dict[str, Any]:
         hunk_preview = [
             f'CONFLICT_PREVIEW for "{conf_file}" (ours<HEAD> vs theirs<origin/main>):',
             "  <<<<<<< HEAD",
-            "  const API_KEY = process.env.API_KEY;",
+            "  const timeoutMs = 5000;",
             "  =======",
-            "  const API_KEY = getSecretKey();",
+            "  const timeoutMs = 10000;",
             "  >>>>>>> origin/main"
         ]
         fact_sheet = format_repo_state(
             head=f"ATTACHED to {branch} ({sha})",
-            ongoing_op="MERGE in progress (merging abc1234)",
+            ongoing_op=f"MERGE in progress (merging {random_sha(rng)})",
             conflicts=[f'"{conf_file}" (both_modified)'],
             staged="+0 ~0 -0 R0",
             unstaged="~1 -0",
@@ -1659,27 +1942,194 @@ def generate_file_specific_task(rng: random.Random) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Task E: Agentic INSPECT -> PLAN / RESOLVE_CONFLICT Step Generator
+# ─────────────────────────────────────────────────────────────────────────────
+
+def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
+    """Generate multi-step agentic training trajectories (INSPECT, RESOLVE_CONFLICT, PLAN)."""
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    mode = rng.choice(["inspect", "resolve_conflict", "plan_after_inspect"])
+
+    if mode == "inspect":
+        fact_sheet = format_repo_state(
+            head=f"ATTACHED to {branch} ({sha})",
+            tracking=f"origin/{branch} (ahead 4, behind 3)",
+            branches=[branch, "main", "origin/main", f"origin/{branch}"],
+            recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+        )
+        user_content = format_user_prompt(
+            fact_sheet,
+            "My commits look duplicated after someone force-pushed main. Inspect the commit graph before acting.",
+        )
+        asst_json = {
+            "action": "INSPECT",
+            "thought": "Need merge-base and recent commit graph to distinguish unique local commits from rewritten upstream commits.",
+            "inspect_cmds": [
+                "git merge-base HEAD origin/main",
+                f"git log --oneline -n 8 {branch} origin/main",
+            ],
+        }
+    elif mode == "resolve_conflict":
+        conf_file = rng.choice(FILES)
+        fact_sheet = format_repo_state(
+            head=f"DETACHED at {sha}",
+            ongoing_op="REBASE in progress (step 2/4) onto origin/main",
+            conflicts=[f'"{conf_file}" (both_modified)'],
+            unstaged="~1 -0",
+            unstaged_files=[f"M {conf_file}"],
+            conflict_previews=[
+                f'CONFLICT_PREVIEW for "{conf_file}" (ours<HEAD> vs theirs<origin/main>):\n<<<<<<< HEAD\n  validate_local(req);\n=======\n  validate_remote(req, strict=true);\n>>>>>>> origin/main'
+            ],
+        )
+        user_content = format_user_prompt(
+            fact_sheet,
+            f"Combine both changes in {conf_file} so neither side's validation is lost and continue.",
+        )
+        asst_json = {
+            "action": "RESOLVE_CONFLICT",
+            "thought": f"Both sides introduced distinct validation logic in {conf_file}; delegate to 3-way semantic merge synthesizer.",
+            "conflict_files": [conf_file],
+        }
+    else:
+        base_sha = random_sha(rng)
+        fact_sheet = format_repo_state(
+            head=f"ATTACHED to {branch} ({sha})",
+            tracking=f"origin/{branch} (ahead 2, behind 3)",
+            branches=[branch, "main", "origin/main"],
+            recent_commits=[f"{sha} feat: local work"],
+        )
+        obs = [
+            ("git merge-base HEAD origin/main", base_sha),
+            ("git log --oneline -n 4 origin/main", f"{random_sha(rng)} feat: upstream refactor\n{base_sha} base commit"),
+        ]
+        user_content = format_user_prompt(
+            fact_sheet,
+            "Safely transplant my branch onto origin/main now that merge-base is confirmed.",
+            observations=obs,
+        )
+        asst_json = {
+            "action": "PLAN",
+            "thought": f"Merge base {base_sha} verified; replay branch cleanly onto origin/main.",
+            "plan": normalize_plan({
+                "root_cause": f"Branch '{branch}' diverged from origin/main at {base_sha}.",
+                "risk_tier": "HISTORY_REWRITE",
+                "execution_steps": [
+                    {
+                        "cmd": "git rebase origin/main",
+                        "explanation": "Replay local branch commits linearly onto updated origin/main.",
+                        "requires_confirmation": True,
+                    }
+                ],
+                "rollback_cmd": "git rebase --abort",
+                "confidence": 0.96,
+            }),
+        }
+
+    return {
+        "messages": [
+            {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+            {"role": "assistant", "content": json.dumps(asst_json, indent=2)},
+        ]
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Task F: 3-Way Semantic Conflict Synthesis Generator
+# ─────────────────────────────────────────────────────────────────────────────
+
+MERGE_SCENARIOS = [
+    (
+        "src/auth.ts",
+        "const timeout = 3000;\nreturn verifyJwt(token, { timeout });",
+        "const timeout = 5000;\nreturn verifyJwt(token, { timeout });",
+        "const timeout = 3000;\nreturn verifyJwt(token, { timeout, issuer: 'tsugi' });",
+        "const timeout = 5000;\nreturn verifyJwt(token, { timeout, issuer: 'tsugi' });",
+        "Preserved the increased 5000ms timeout from ours and added the issuer verification option from theirs.",
+    ),
+    (
+        "src/api/handler.rs",
+        "    let limit = 100;\n    fetch_items(limit)",
+        "    let limit = 250;\n    fetch_items(limit)",
+        "    let limit = 100;\n    fetch_items_with_cursor(limit, cursor)",
+        "    let limit = 250;\n    fetch_items_with_cursor(limit, cursor)",
+        "Kept the raised limit=250 from ours while migrating to cursor pagination from theirs.",
+    ),
+    (
+        "src/models/user.py",
+        "class UserConfig:\n    retries: int = 3",
+        "class UserConfig:\n    retries: int = 3\n    strict_mode: bool = True",
+        "class UserConfig:\n    retries: int = 3\n    audit_log: bool = True",
+        "class UserConfig:\n    retries: int = 3\n    strict_mode: bool = True\n    audit_log: bool = True",
+        "Merged both non-conflicting configuration fields (`strict_mode` and `audit_log`) onto `UserConfig`.",
+    ),
+]
+
+
+def generate_merge_synthesis_task(rng: random.Random) -> Dict[str, Any]:
+    """Generate 3-way semantic code conflict synthesis examples aligned with merge_resolver.rs."""
+    file_path, base_code, ours_code, theirs_code, merged_code, rationale = rng.choice(MERGE_SCENARIOS)
+    sha1, sha2 = random_sha(rng), random_sha(rng)
+    user_prompt = (
+        f"FILE: {file_path}\n"
+        "CONFLICT_TYPE: both_modified\n"
+        "HUNK: 1/1\n"
+        "ONGOING_OP: REBASE in progress (step 1/2) onto origin/main\n"
+        f"INCOMING_COMMITS: {sha1} {rng.choice(COMMIT_SUMMARIES)}; {sha2} {rng.choice(COMMIT_SUMMARIES)}\n\n"
+        "CONTEXT_BEFORE:\n```\n// module header\n```\n\n"
+        f"BASE_ANCESTOR:\n```\n{base_code}\n```\n\n"
+        f"OURS (HEAD):\n```\n{ours_code}\n```\n\n"
+        f"THEIRS (origin/main):\n```\n{theirs_code}\n```\n\n"
+        "CONTEXT_AFTER:\n```\n// module footer\n```\n\n"
+        "Return strict JSON with `rationale`, `resolved_code`, and `confidence`."
+    )
+    assistant_json = {
+        "rationale": rationale,
+        "resolved_code": merged_code,
+        "confidence": 0.94,
+    }
+    return {
+        "messages": [
+            {"role": "system", "content": MERGE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": json.dumps(assistant_json, indent=2)},
+        ]
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Dataset Generation Entry Point
 # ─────────────────────────────────────────────────────────────────────────────
 
-def build_chatml_dataset(output_file: Path, total_examples: int = 5000, seed: int = 42) -> None:
+def build_chatml_dataset(
+    output_file: Path,
+    total_examples: int = 5000,
+    seed: int = 42,
+    plan_only: bool = False,
+) -> None:
     """Generate high-diversity, multi-task schema-aligned ChatML training dataset."""
     rng = random.Random(seed)
     dataset = []
     seen_prompts = set()
 
     # Target multi-task distribution:
-    # Task A (Single & multi-turn resolution plans): ~40%
-    # Task B (Atomic commit splitting plans): ~20%
-    # Task C (Command explanations): ~15%
-    # Task D (File-specific operations): ~25%
+    # Task A (Single & multi-turn + enterprise resolution plans): ~35%
+    # Task B (Atomic commit splitting plans): ~15%
+    # Task C (Command explanations): ~10%
+    # Task D (File-specific operations): ~20%
+    # Task E (Bounded agentic INSPECT / RESOLVE_CONFLICT / PLAN steps): ~12%
+    # Task F (3-way semantic conflict synthesis): ~8%
 
-    for _ in range(total_examples * 2):
+    for _ in range(total_examples * 3):
         if len(dataset) >= total_examples:
             break
 
-        roll = rng.random()
-        if roll < 0.40:
+        if plan_only:
+            roll = 0.15 if rng.random() < 0.70 else 0.70
+        else:
+            roll = rng.random()
+        if roll < 0.35:
             generator = rng.choice(INCIDENT_GENERATORS)
             gen_res = generator(rng)
             if len(gen_res) == 4:
@@ -1698,14 +2148,20 @@ def build_chatml_dataset(output_file: Path, total_examples: int = 5000, seed: in
                     {"role": "assistant", "content": assistant_content}
                 ]
             }
-        elif roll < 0.60:
+        elif roll < 0.50:
             entry = generate_split_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
-        elif roll < 0.75:
+        elif roll < 0.60:
             entry = generate_explain_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
-        else:
+        elif roll < 0.80:
             entry = generate_file_specific_task(rng)
+            entry["id"] = f"tsugi-train-{len(dataset):05d}"
+        elif roll < 0.92:
+            entry = generate_agent_step_task(rng)
+            entry["id"] = f"tsugi-train-{len(dataset):05d}"
+        else:
+            entry = generate_merge_synthesis_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
 
         prompt_key = entry["messages"][1]["content"]
