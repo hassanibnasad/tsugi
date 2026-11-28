@@ -41,6 +41,9 @@ pub const DEFAULT_STOCK_MODEL_SHA256: &str =
 pub const CUSTOM_FINETUNE_MODEL_URL: &str =
     "https://huggingface.co/hassanibnasad/tsugi-model/resolve/main/tsugi-1.5b-q4_k_m.gguf";
 
+/// Default fine-tuned model filename.
+pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "tsugi-1.5b-q4_k_m.gguf";
+
 /// Pinned stable release tag for llama.cpp pre-built binaries.
 pub const LLAMA_CPP_RELEASE_TAG: &str = "b4800";
 
@@ -136,6 +139,8 @@ pub fn save_config(config: &TsugiConfig) -> Result<(), TsugiError> {
 /// Check if a local llama-server instance is actively listening.
 /// Returns false immediately if no URL is explicitly configured.
 pub fn is_llama_server_running(url: Option<&str>) -> bool {
+    use std::net::ToSocketAddrs;
+
     let url_str = match url {
         Some(u) if !u.trim().is_empty() => u.trim(),
         _ => return false,
@@ -145,11 +150,14 @@ pub fn is_llama_server_running(url: Option<&str>) -> bool {
         Some(hp) if !hp.is_empty() => hp,
         _ => return false,
     };
-    if let Ok(addr) = host_port.parse() {
-        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
-    } else {
-        false
+    if let Ok(addrs) = host_port.to_socket_addrs() {
+        for addr in addrs {
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok() {
+                return true;
+            }
+        }
     }
+    false
 }
 
 /// Check if the required model files exist and the tool is ready to use.
@@ -159,7 +167,14 @@ pub fn check_setup() -> SetupStatus {
         Err(_) => return SetupStatus::NoConfig,
     };
 
-    let server_active = is_llama_server_running(config.llama_server_url.as_deref());
+    let server_active = is_llama_server_running(config.llama_server_url.as_deref())
+        || is_llama_server_running(Some("http://127.0.0.1:8089"));
+
+    let has_openai_endpoint = config
+        .openai_api_base
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
 
     let has_primary = config
         .primary_model_path
@@ -173,19 +188,22 @@ pub fn check_setup() -> SetupStatus {
         .map(|p| p.exists())
         .unwrap_or(false);
 
-    let has_llama_cli = crate::engine::find_llama_cli().is_ok();
+    let has_llama_cli = crate::engine::find_llama_cli_with_config(Some(&config)).is_ok();
 
     let has_any_model = has_primary || has_fallback;
 
-    if server_active || (has_any_model && has_llama_cli) {
+    if server_active || has_openai_endpoint || (has_any_model && has_llama_cli) {
         SetupStatus::Ready {
             primary_model: config.primary_model_path.clone(),
             fallback_model: config.fallback_model_path.clone(),
             has_llama_cli,
             server_endpoint: if server_active {
-                config.llama_server_url.clone()
+                config
+                    .llama_server_url
+                    .clone()
+                    .or_else(|| Some("http://127.0.0.1:8089".to_string()))
             } else {
-                None
+                config.openai_api_base.clone()
             },
         }
     } else if has_any_model && !has_llama_cli {
