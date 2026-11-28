@@ -100,10 +100,10 @@ static POLICIES: &[PolicyRule] = &[
     },
 ];
 
-/// Check if a space-separated pattern appears as a contiguous token sequence in the command.
-fn matches_command_pattern(cmd: &str, pattern: &str) -> bool {
-    let cmd_tokens = shlex::split(cmd).unwrap_or_else(|| cmd.split_whitespace().map(|s| s.to_string()).collect());
-    let pat_tokens = shlex::split(pattern).unwrap_or_else(|| pattern.split_whitespace().map(|s| s.to_string()).collect());
+/// Check if a space-separated pattern appears as a contiguous token sequence in the normalized command.
+fn matches_command_pattern(cmd_tokens: &[String], pattern: &str) -> bool {
+    let pat_tokens = shlex::split(pattern)
+        .unwrap_or_else(|| pattern.split_whitespace().map(|s| s.to_string()).collect());
     if pat_tokens.is_empty() || cmd_tokens.is_empty() || pat_tokens.len() > cmd_tokens.len() {
         return false;
     }
@@ -112,37 +112,221 @@ fn matches_command_pattern(cmd: &str, pattern: &str) -> bool {
         .any(|window| window == pat_tokens.as_slice())
 }
 
+/// Split a command string on unquoted `&&` operators while rejecting shell metacharacters.
+///
+/// Guarantees that every returned segment parses cleanly via `shlex::split` and starts with `git`.
+pub fn split_git_command_chain(cmd: &str) -> Result<Vec<Vec<String>>, TsugiError> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err(TsugiError::PolicyViolation(
+            "Empty command step encountered".to_string(),
+        ));
+    }
+
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+            continue;
+        }
+
+        if c == '\\' && !in_single {
+            current.push(c);
+            escaped = true;
+            continue;
+        }
+
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(c);
+            continue;
+        }
+
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            current.push(c);
+            continue;
+        }
+
+        // Forbid command substitution / backticks even in double quotes
+        if !in_single && (c == '`' || (c == '$' && chars.peek() == Some(&'('))) {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Command '{}' contains forbidden shell substitution syntax",
+                cmd
+            )));
+        }
+
+        if !in_single && !in_double {
+            if matches!(c, ';' | '|' | '\n' | '\r' | '>' | '<') {
+                return Err(TsugiError::PolicyViolation(format!(
+                    "Command '{}' contains forbidden shell operator '{}'",
+                    cmd, c
+                )));
+            }
+            if c == '&' {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    segments.push(current.trim().to_string());
+                    current.clear();
+                    continue;
+                } else {
+                    return Err(TsugiError::PolicyViolation(format!(
+                        "Command '{}' contains unsupported background operator '&'",
+                        cmd
+                    )));
+                }
+            }
+        }
+
+        current.push(c);
+    }
+
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    } else if !segments.is_empty() {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Command '{}' has trailing '&&' with no following git command",
+            cmd
+        )));
+    }
+
+    let mut parsed_segments = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let tokens = shlex::split(&seg).ok_or_else(|| {
+            TsugiError::PolicyViolation(format!(
+                "Command '{}' contains invalid quoting or escaping",
+                cmd
+            ))
+        })?;
+        if tokens.is_empty() {
+            return Err(TsugiError::PolicyViolation(
+                "Empty command segment encountered".to_string(),
+            ));
+        }
+        if tokens[0] != "git" {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Command '{}' was blocked (non-git command): only 'git' commands are permitted (found '{}')",
+                cmd, tokens[0]
+            )));
+        }
+        parsed_segments.push(tokens);
+    }
+
+    Ok(parsed_segments)
+}
+
+/// Skip global `git` flags (such as `-C <dir>`, `-c k=v`, `--git-dir <dir>`) and return
+/// `(subcommand, remaining_args)`.
+pub fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+    if tokens.is_empty() || tokens[0] != "git" {
+        return None;
+    }
+
+    const FLAGS_WITH_VALUE: &[&str] = &[
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--exec-path",
+        "--config-env",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--bare",
+        "--no-pager",
+        "-p",
+        "--paginate",
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "--no-optional-locks",
+    ];
+
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if FLAGS_WITH_VALUE.contains(&tok) {
+            idx += 2;
+            continue;
+        }
+        if BOOL_FLAGS.contains(&tok)
+            || tok.starts_with("--git-dir=")
+            || tok.starts_with("--work-tree=")
+            || tok.starts_with("--namespace=")
+            || tok.starts_with("--exec-path=")
+            || tok.starts_with("--config-env=")
+        {
+            idx += 1;
+            continue;
+        }
+        if tok.starts_with("-C") && tok.len() > 2 {
+            idx += 1;
+            continue;
+        }
+        return Some((tok, &tokens[idx + 1..]));
+    }
+
+    None
+}
+
+/// Reconstruct a normalized token sequence `[git, subcommand, args...]` without leading global flags
+/// so static policy patterns match even when global flags like `-C` are present.
+fn normalize_subcommand_tokens(tokens: &[String]) -> Vec<String> {
+    match extract_git_subcommand(tokens) {
+        Some((subcmd, rest)) => {
+            let mut norm = Vec::with_capacity(2 + rest.len());
+            norm.push("git".to_string());
+            norm.push(subcmd.to_string());
+            norm.extend(rest.iter().cloned());
+            norm
+        }
+        None => tokens.to_vec(),
+    }
+}
+
 /// Deterministically derive the risk tier and confirmation requirement from parsed command tokens.
 pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<String>) {
-    if cmd_tokens.is_empty() || cmd_tokens[0] != "git" {
+    let Some((subcmd, args)) = extract_git_subcommand(cmd_tokens) else {
         return (RiskTier::ReadOnly, false, None);
-    }
-
-    if cmd_tokens.len() == 1 {
-        return (RiskTier::ReadOnly, false, None);
-    }
-
-    let subcmd = cmd_tokens[1].as_str();
+    };
 
     match subcmd {
         // Read-only inspection commands
-        "status" | "diff" | "log" | "show" | "rev-parse" | "cat-file" | "ls-files" => {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "cat-file" | "ls-files" | "merge-base" => {
             (RiskTier::ReadOnly, false, None)
         }
 
         // Branch operations
         "branch" => {
-            let is_force_delete = cmd_tokens.iter().any(|t| t == "-D")
-                || (cmd_tokens.iter().any(|t| t == "-d" || t == "--delete")
-                    && cmd_tokens.iter().any(|t| t == "-f" || t == "--force"));
+            let is_force_delete = args.iter().any(|t| t == "-D")
+                || (args.iter().any(|t| t == "-d" || t == "--delete")
+                    && args.iter().any(|t| t == "-f" || t == "--force"));
+            let is_force_move_protected = args.iter().any(|t| t == "-f" || t == "--force")
+                && args.iter().any(|t| t == "main" || t == "master");
             if is_force_delete {
                 (
                     RiskTier::MutatingDangerous,
                     true,
                     Some("Force-deleting a branch can permanently lose unmerged commits".into()),
                 )
-            } else if cmd_tokens.len() == 2
-                || cmd_tokens.iter().any(|t| t == "--list" || t == "-a" || t == "-r")
+            } else if is_force_move_protected {
+                (
+                    RiskTier::MutatingDangerous,
+                    true,
+                    Some("Force-moving protected branch main/master can discard commits".into()),
+                )
+            } else if args.is_empty()
+                || args.iter().any(|t| t == "--list" || t == "-a" || t == "-r" || t == "--merged")
             {
                 (RiskTier::ReadOnly, false, None)
             } else {
@@ -152,11 +336,11 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Clean: any non-dry-run clean is dangerous
         "clean" => {
-            let is_dry_run = cmd_tokens.iter().any(|t| t == "-n" || t == "--dry-run");
+            let is_dry_run = args.iter().any(|t| t == "-n" || t == "--dry-run");
             if is_dry_run {
                 (RiskTier::ReadOnly, false, None)
             } else {
-                let deletes_ignored = cmd_tokens.iter().any(|t| {
+                let deletes_ignored = args.iter().any(|t| {
                     t == "-x" || t == "-X" || (t.starts_with('-') && (t.contains('x') || t.contains('X')))
                 });
                 let reason = if deletes_ignored {
@@ -170,7 +354,7 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Reset
         "reset" => {
-            let is_hard_or_merge = cmd_tokens.iter().any(|t| t == "--hard" || t == "--merge");
+            let is_hard_or_merge = args.iter().any(|t| t == "--hard" || t == "--merge");
             if is_hard_or_merge {
                 (
                     RiskTier::MutatingDangerous,
@@ -184,14 +368,14 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Push
         "push" => {
-            let is_force = cmd_tokens.iter().any(|t| {
+            let is_force = args.iter().any(|t| {
                 t == "--force"
                     || t == "-f"
                     || t == "--force-with-lease"
                     || (t.starts_with('+') && t.len() > 1 && !t.starts_with("++"))
             });
-            let is_delete = cmd_tokens.iter().any(|t| t == "--delete" || (t.starts_with(':') && t.len() > 1));
-            let targets_main = cmd_tokens.iter().any(|t| {
+            let is_delete = args.iter().any(|t| t == "--delete" || (t.starts_with(':') && t.len() > 1));
+            let targets_main = args.iter().any(|t| {
                 t == "main" || t == "master" || t.ends_with("/main") || t.ends_with("/master")
             });
 
@@ -207,15 +391,32 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
             }
         }
 
-        // Checkout & restore
+        // Checkout & switch & restore
         "checkout" => {
-            let is_force_discard = cmd_tokens.iter().any(|t| t == "-f" || t == "--force" || t == "--discard-changes")
-                || (cmd_tokens.iter().any(|t| t == "--") && cmd_tokens.iter().any(|t| t == "." || t == "*"));
-            if is_force_discard {
+            let is_force_discard = args.iter().any(|t| t == "-f" || t == "--force" || t == "--discard-changes")
+                || (args.iter().any(|t| t == "--") && args.iter().any(|t| t == "." || t == "*"));
+            let is_force_reset_protected = args.iter().any(|t| t == "-B")
+                && args.iter().any(|t| t == "main" || t == "master");
+            if is_force_discard || is_force_reset_protected {
                 (
                     RiskTier::MutatingDangerous,
                     true,
-                    Some("git checkout with force or discard flag will permanently overwrite working tree changes".into()),
+                    Some("git checkout with force or discard flag will permanently overwrite working tree or protected branch".into()),
+                )
+            } else {
+                (RiskTier::MutatingSafe, false, None)
+            }
+        }
+
+        "switch" => {
+            let is_force_protected = args.iter().any(|t| t == "-C" || t == "--force-create")
+                && args.iter().any(|t| t == "main" || t == "master");
+            let is_discard = args.iter().any(|t| t == "-f" || t == "--discard-changes");
+            if is_force_protected || is_discard {
+                (
+                    RiskTier::MutatingDangerous,
+                    true,
+                    Some("git switch with force/discard flag can overwrite uncommitted edits or protected branch".into()),
                 )
             } else {
                 (RiskTier::MutatingSafe, false, None)
@@ -223,12 +424,12 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
         }
 
         "restore" => {
-            let is_staged_only = cmd_tokens.iter().any(|t| t == "--staged" || t == "-S")
-                && !cmd_tokens.iter().any(|t| t == "--worktree" || t == "-W");
+            let is_staged_only = args.iter().any(|t| t == "--staged" || t == "-S")
+                && !args.iter().any(|t| t == "--worktree" || t == "-W");
             if is_staged_only {
                 (RiskTier::MutatingSafe, false, None)
             } else {
-                let is_all = cmd_tokens.iter().any(|t| t == "." || t == "*");
+                let is_all = args.iter().any(|t| t == "." || t == "*");
                 if is_all {
                     (
                         RiskTier::MutatingDangerous,
@@ -243,14 +444,43 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Stash
         "stash" => {
-            let is_drop_or_clear = cmd_tokens.iter().any(|t| t == "drop" || t == "clear");
+            let is_drop_or_clear = args.iter().any(|t| t == "drop" || t == "clear");
             if is_drop_or_clear {
                 (
                     RiskTier::MutatingDangerous,
                     true,
                     Some("Dropping or clearing stashes permanently deletes stashed changes".into()),
                 )
-            } else if cmd_tokens.len() == 2 && cmd_tokens.iter().any(|t| t == "list") {
+            } else if args.len() == 1 && args.iter().any(|t| t == "list") {
+                (RiskTier::ReadOnly, false, None)
+            } else {
+                (RiskTier::MutatingSafe, false, None)
+            }
+        }
+
+        // Submodule / Worktree forced destructive variants
+        "submodule" => {
+            if args.iter().any(|t| t == "deinit") && args.iter().any(|t| t == "-f" || t == "--force") {
+                (
+                    RiskTier::MutatingDangerous,
+                    true,
+                    Some("Force-deinitializing submodules can discard local submodule modifications".into()),
+                )
+            } else if args.first().map(|s| s.as_str()) == Some("status") {
+                (RiskTier::ReadOnly, false, None)
+            } else {
+                (RiskTier::MutatingSafe, false, None)
+            }
+        }
+
+        "worktree" => {
+            if args.iter().any(|t| t == "remove") && args.iter().any(|t| t == "-f" || t == "--force") {
+                (
+                    RiskTier::MutatingDangerous,
+                    true,
+                    Some("Force-removing a worktree deletes uncommitted changes inside that directory".into()),
+                )
+            } else if args.first().map(|s| s.as_str()) == Some("list") {
                 (RiskTier::ReadOnly, false, None)
             } else {
                 (RiskTier::MutatingSafe, false, None)
@@ -263,7 +493,7 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
         }
 
         // Default mutating commands
-        "add" | "commit" | "switch" | "merge" | "rebase" | "cherry-pick" | "revert" | "tag" | "fetch" | "pull" => {
+        "add" | "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "tag" | "fetch" | "pull" => {
             (RiskTier::MutatingSafe, false, None)
         }
 
@@ -271,151 +501,208 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
     }
 }
 
+/// Rewrite `--force` / `-f` / `+refspec` in a `git push` token slice into `--force-with-lease`.
+fn rewrite_push_force_tokens(tokens: &mut Vec<String>) -> bool {
+    let Some(("push", _)) = extract_git_subcommand(tokens) else {
+        return false;
+    };
+
+    let mut rewritten = false;
+    let mut has_lease = false;
+    let mut new_tokens = Vec::with_capacity(tokens.len() + 1);
+
+    for tok in tokens.iter() {
+        if tok == "--force" || tok == "-f" {
+            rewritten = true;
+        } else if tok == "--force-with-lease" {
+            has_lease = true;
+            new_tokens.push(tok.clone());
+        } else if tok.starts_with('+') && tok.len() > 1 && !tok.starts_with("++") {
+            rewritten = true;
+            new_tokens.push(tok.trim_start_matches('+').to_string());
+        } else {
+            new_tokens.push(tok.clone());
+        }
+    }
+
+    if rewritten {
+        if !has_lease {
+            if let Some(pos) = new_tokens.iter().position(|t| t == "push") {
+                new_tokens.insert(pos + 1, "--force-with-lease".to_string());
+            } else {
+                new_tokens.push("--force-with-lease".to_string());
+            }
+        }
+        *tokens = new_tokens;
+    }
+
+    rewritten
+}
+
+/// Guard and normalize a single command string (which may contain `&&`-chained `git` segments).
+fn validate_and_rewrite_command(
+    cmd: &str,
+    config: &TsugiConfig,
+) -> Result<(String, RiskTier, bool, Vec<String>), TsugiError> {
+    let mut segments = split_git_command_chain(cmd)?;
+    let mut highest_risk = RiskTier::ReadOnly;
+    let mut requires_confirmation = false;
+    let mut notes = Vec::new();
+    let mut rebuilt_segments = Vec::with_capacity(segments.len());
+
+    for seg_tokens in &mut segments {
+        if rewrite_push_force_tokens(seg_tokens) {
+            notes.push("[GUARDRAIL: Replaced force-push with --force-with-lease to protect shared history]".to_string());
+        }
+
+        let (derived_tier, req_confirm, reason) = derive_command_risk(seg_tokens);
+        if derived_tier.as_u8() > highest_risk.as_u8() {
+            highest_risk = derived_tier;
+        }
+        if req_confirm {
+            requires_confirmation = true;
+            if let Some(ref r) = reason {
+                if config.require_confirmation_for_dangerous {
+                    notes.push(format!("[⚠ REQUIRES CONFIRMATION: {r}]"));
+                }
+                warn!("Guardrail: flagged '{}' for confirmation. Reason: {}", cmd, r);
+            }
+        }
+
+        let norm_tokens = normalize_subcommand_tokens(seg_tokens);
+        for rule in POLICIES {
+            if matches_command_pattern(&norm_tokens, rule.pattern) {
+                match &rule.action {
+                    PolicyAction::Block => {
+                        return Err(TsugiError::PolicyViolation(format!(
+                            "Command '{}' was blocked by safety policy: {}",
+                            cmd, rule.reason
+                        )));
+                    }
+                    PolicyAction::RequireConfirmation => {
+                        requires_confirmation = true;
+                        if config.require_confirmation_for_dangerous {
+                            notes.push(format!("[⚠ REQUIRES CONFIRMATION: {}]", rule.reason));
+                        }
+                        warn!("Guardrail: flagged '{}' for confirmation. Reason: {}", cmd, rule.reason);
+                    }
+                    PolicyAction::EscalateRisk(tier) => {
+                        if tier.as_u8() > highest_risk.as_u8() {
+                            highest_risk = *tier;
+                        }
+                        requires_confirmation = true;
+                        notes.push(format!("[⚠ RISK ESCALATED to {}: {}]", tier, rule.reason));
+                        warn!("Guardrail: escalated risk for '{}'. Reason: {}", cmd, rule.reason);
+                    }
+                }
+            }
+        }
+
+        let joined = shlex::try_join(seg_tokens.iter().map(|s| s.as_str()))
+            .unwrap_or_else(|_| seg_tokens.join(" "));
+        rebuilt_segments.push(joined);
+    }
+
+    Ok((
+        rebuilt_segments.join(" && "),
+        highest_risk,
+        requires_confirmation,
+        notes,
+    ))
+}
+
+/// Return `true` iff `cmd` is a single, shell-free, strictly read-only Git inspection command
+/// safe for autonomous agent `INSPECT` steps without user confirmation.
+pub fn is_read_only_inspection(cmd: &str) -> bool {
+    let Ok(segments) = split_git_command_chain(cmd) else {
+        return false;
+    };
+    if segments.len() != 1 {
+        return false;
+    }
+    let Some((subcmd, args)) = extract_git_subcommand(&segments[0]) else {
+        return false;
+    };
+
+    match subcmd {
+        "status" | "diff" | "log" | "show" | "merge-base" | "rev-parse" | "cat-file" | "ls-files" => {
+            true
+        }
+        "reflog" => !args.iter().any(|a| a == "expire" || a == "delete"),
+        "rerere" => matches!(args.first().map(|s| s.as_str()), Some("status") | Some("diff")),
+        "worktree" => matches!(args.first().map(|s| s.as_str()), Some("list")),
+        "submodule" => matches!(args.first().map(|s| s.as_str()), Some("status")),
+        "branch" => {
+            args.is_empty()
+                || args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--list" | "-a" | "--all" | "-r" | "--remotes" | "--merged" | "--no-merged" | "--contains"
+                    )
+                })
+        }
+        "tag" => args.is_empty() || args.iter().any(|a| a == "-l" || a == "--list"),
+        _ => false,
+    }
+}
+
 /// Apply all safety policies to a resolution plan.
 ///
 /// This function:
-/// 1. Scans every command against the policy rule set and command risk analyzer.
-/// 2. Rewrites unsafe commands (including --force, -f, and +refspec) to --force-with-lease.
+/// 1. Scans every command (including `&&` chains and `rollback_cmd`) against the policy rule set.
+/// 2. Rewrites unsafe commands (including `--force`, `-f`, and `+refspec`) to `--force-with-lease`.
 /// 3. Marks dangerous commands as requiring confirmation.
 /// 4. Blocks commands that should never be auto-executed.
 /// 5. Deterministically derives and escalates the risk tier based on actual commands.
-///
-/// Returns the modified plan, or an error if a command is blocked.
 pub fn apply_guardrails(
     mut plan: ResolutionPlan,
     config: &TsugiConfig,
 ) -> Result<ResolutionPlan, TsugiError> {
-    // Derive plan risk tier deterministically from parsed commands rather than trusting model output
     let mut highest_risk = RiskTier::ReadOnly;
     let mut modified_steps = Vec::with_capacity(plan.execution_steps.len());
 
     for mut step in plan.execution_steps {
-        // Skip comment steps
         if step.cmd.trim_start().starts_with('#') {
             modified_steps.push(step);
             continue;
         }
 
-        // Validate that the command is a git command using shlex
-        let mut cmd_tokens = match shlex::split(&step.cmd) {
-            Some(tokens) if !tokens.is_empty() => tokens,
-            Some(_) => {
-                return Err(TsugiError::PolicyViolation(
-                    "Empty command step encountered".to_string(),
-                ));
-            }
-            None => {
-                return Err(TsugiError::PolicyViolation(format!(
-                    "Command '{}' contains invalid quoting or escaping",
-                    step.cmd
-                )));
-            }
-        };
+        let original_cmd = step.cmd.clone();
+        let (rebuilt_cmd, step_risk, step_confirm, notes) =
+            validate_and_rewrite_command(&step.cmd, config)?;
 
-        if cmd_tokens[0] != "git" {
-            return Err(TsugiError::PolicyViolation(format!(
-                "Command '{}' was blocked: only 'git' commands are permitted",
-                step.cmd
-            )));
+        if rebuilt_cmd != original_cmd && notes.iter().any(|n| n.contains("force-push")) {
+            info!(
+                "Guardrail: rewrote '{}' → '{}'. Reason: Replaced force-push with --force-with-lease to protect shared history",
+                original_cmd, rebuilt_cmd
+            );
         }
+        step.cmd = rebuilt_cmd;
 
-        // Handle force-push rewriting on token level (flags and +refspec)
-        if cmd_tokens.len() >= 2 && cmd_tokens[0] == "git" && cmd_tokens[1] == "push" {
-            let mut rewritten = false;
-            let mut has_lease = false;
-            let mut new_tokens = Vec::with_capacity(cmd_tokens.len() + 1);
-
-            for tok in &cmd_tokens {
-                if tok == "--force" || tok == "-f" {
-                    rewritten = true;
-                } else if tok == "--force-with-lease" {
-                    has_lease = true;
-                    new_tokens.push(tok.clone());
-                } else if tok.starts_with('+') && tok.len() > 1 && !tok.starts_with("++") {
-                    rewritten = true;
-                    new_tokens.push(tok.trim_start_matches('+').to_string());
-                } else {
-                    new_tokens.push(tok.clone());
-                }
-            }
-
-            if rewritten {
-                if !has_lease {
-                    if let Some(pos) = new_tokens.iter().position(|t| t == "push") {
-                        new_tokens.insert(pos + 1, "--force-with-lease".to_string());
-                    } else {
-                        new_tokens.push("--force-with-lease".to_string());
-                    }
-                }
-                let original = step.cmd.clone();
-                step.cmd = shlex::try_join(new_tokens.iter().map(|s| s.as_str()))
-                    .unwrap_or_else(|_| new_tokens.join(" "));
-                info!(
-                    "Guardrail: rewrote '{}' → '{}'. Reason: Replaced force-push with --force-with-lease to protect shared history",
-                    original, step.cmd
-                );
-                step.explanation = format!(
-                    "{} [GUARDRAIL: Replaced force-push with --force-with-lease to protect shared history]",
-                    step.explanation
-                );
-                cmd_tokens = new_tokens;
-            }
+        if step_risk.as_u8() > highest_risk.as_u8() {
+            highest_risk = step_risk;
         }
-
-        // Derive risk tier and confirmation requirements deterministically from command tokens
-        let (derived_tier, requires_confirm, reason) = derive_command_risk(&cmd_tokens);
-        if derived_tier.as_u8() > highest_risk.as_u8() {
-            highest_risk = derived_tier;
-        }
-
-        if requires_confirm {
+        if step_confirm {
             step.requires_confirmation = true;
-            if let Some(ref r) = reason {
-                if config.require_confirmation_for_dangerous {
-                    step.explanation = format!("{} [⚠ REQUIRES CONFIRMATION: {}]", step.explanation, r);
-                }
-                warn!("Guardrail: flagged '{}' for confirmation. Reason: {}", step.cmd, r);
-            }
         }
-
-        // Check against static policies for blocked commands
-        for rule in POLICIES {
-            if matches_command_pattern(&step.cmd, rule.pattern) {
-                match &rule.action {
-                    PolicyAction::Block => {
-                        return Err(TsugiError::PolicyViolation(format!(
-                            "Command '{}' was blocked by safety policy: {}",
-                            step.cmd, rule.reason
-                        )));
-                    }
-
-                    PolicyAction::RequireConfirmation => {
-                        step.requires_confirmation = true;
-                        if config.require_confirmation_for_dangerous {
-                            step.explanation = format!(
-                                "{} [⚠ REQUIRES CONFIRMATION: {}]",
-                                step.explanation, rule.reason
-                            );
-                        }
-                        warn!("Guardrail: flagged '{}' for confirmation. Reason: {}", step.cmd, rule.reason);
-                    }
-
-                    PolicyAction::EscalateRisk(tier) => {
-                        if tier.as_u8() > highest_risk.as_u8() {
-                            highest_risk = *tier;
-                        }
-                        step.requires_confirmation = true;
-                        step.explanation = format!(
-                            "{} [⚠ RISK ESCALATED to {}: {}]",
-                            step.explanation, tier, rule.reason
-                        );
-                        warn!("Guardrail: escalated risk for '{}'. Reason: {}", step.cmd, rule.reason);
-                    }
-                }
+        for note in notes {
+            if !step.explanation.contains(&note) {
+                step.explanation = format!("{} {}", step.explanation, note);
             }
         }
 
         modified_steps.push(step);
+    }
+
+    // Validate executable rollback commands as well (while allowing descriptive non-command placeholders)
+    let rb_trimmed = plan.rollback_cmd.trim();
+    if !rb_trimmed.is_empty()
+        && !rb_trimmed.eq_ignore_ascii_case("none")
+        && !rb_trimmed.starts_with('#')
+        && !rb_trimmed.starts_with("No rollback needed")
+    {
+        let (rebuilt_rb, _, _, _) = validate_and_rewrite_command(rb_trimmed, config)?;
+        plan.rollback_cmd = rebuilt_rb;
     }
 
     plan.execution_steps = modified_steps;
@@ -561,5 +848,57 @@ mod tests {
         let result = apply_guardrails(plan, &config).unwrap();
         assert_eq!(result.risk_tier, RiskTier::MutatingDangerous);
         assert!(result.execution_steps[0].requires_confirmation);
+    }
+
+    #[test]
+    fn test_chained_git_commands_rewritten_and_validated() {
+        let plan = test_plan(vec![test_step(
+            "git switch - && git push --force origin feature/foo",
+        )]);
+        let config = TsugiConfig::default();
+        let result = apply_guardrails(plan, &config).unwrap();
+        assert!(result.execution_steps[0].cmd.contains("git switch - && git push --force-with-lease"));
+        assert_eq!(result.risk_tier, RiskTier::HistoryRewrite);
+    }
+
+    #[test]
+    fn test_chained_non_git_command_blocked() {
+        let plan = test_plan(vec![test_step("git status && rm -rf /")]);
+        let config = TsugiConfig::default();
+        assert!(matches!(
+            apply_guardrails(plan, &config).unwrap_err(),
+            TsugiError::PolicyViolation(_)
+        ));
+    }
+
+    #[test]
+    fn test_global_c_flag_cannot_bypass_guardrail() {
+        let mut plan = test_plan(vec![test_step("git -C /tmp reset --hard HEAD~1")]);
+        plan.risk_tier = RiskTier::ReadOnly;
+        let config = TsugiConfig::default();
+        let result = apply_guardrails(plan, &config).unwrap();
+        assert_eq!(result.risk_tier, RiskTier::MutatingDangerous);
+        assert!(result.execution_steps[0].requires_confirmation);
+    }
+
+    #[test]
+    fn test_rollback_cmd_blocks_non_git_injection() {
+        let mut plan = test_plan(vec![test_step("git status")]);
+        plan.rollback_cmd = "git status && bash -c evil".to_string();
+        let config = TsugiConfig::default();
+        assert!(matches!(
+            apply_guardrails(plan, &config).unwrap_err(),
+            TsugiError::PolicyViolation(_)
+        ));
+    }
+
+    #[test]
+    fn test_is_read_only_inspection_whitelist() {
+        assert!(is_read_only_inspection("git merge-base HEAD origin/main"));
+        assert!(is_read_only_inspection("git show :1:src/auth.ts"));
+        assert!(is_read_only_inspection("git log --graph --oneline -n 10"));
+        assert!(!is_read_only_inspection("git reset --hard HEAD~1"));
+        assert!(!is_read_only_inspection("git reflog expire --expire=now"));
+        assert!(!is_read_only_inspection("git status && git add ."));
     }
 }

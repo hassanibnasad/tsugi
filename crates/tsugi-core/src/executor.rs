@@ -233,63 +233,58 @@ pub fn execute_plan(
     execute_plan_with_observer(plan, repo_path, &observer)
 }
 
-/// Execute a single Git command and return its stdout.
-fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiError> {
+/// Execute a single Git command (or an `&&`-chained sequence of Git commands) and return stdout.
+pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiError> {
     debug!("Executing: {cmd} in {}", repo_path.display());
 
-    let parts = shlex::split(cmd).ok_or_else(|| TsugiError::ExecutionFailed {
-        cmd: cmd.to_string(),
-        reason: "Failed to parse command arguments: mismatched quotes or escapes".to_string(),
+    let segments = crate::guardrail::split_git_command_chain(cmd).map_err(|e| {
+        TsugiError::ExecutionFailed {
+            cmd: cmd.to_string(),
+            reason: e.to_string(),
+        }
     })?;
 
-    if parts.is_empty() {
-        return Err(TsugiError::ExecutionFailed {
-            cmd: cmd.to_string(),
-            reason: "Empty command".to_string(),
-        });
+    let mut combined_stdout = Vec::new();
+    for parts in segments {
+        let output = Command::new(&parts[0])
+            .args(&parts[1..])
+            .current_dir(repo_path)
+            .stdin(Stdio::null())
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .map_err(|e| TsugiError::ExecutionFailed {
+                cmd: cmd.to_string(),
+                reason: format!("Failed to spawn process: {e}"),
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+
+        if !output.status.success() {
+            let error_msg = if !stderr.is_empty() {
+                stderr.trim().to_string()
+            } else {
+                format!("Exit code: {}", output.status)
+            };
+
+            return Err(TsugiError::ExecutionFailed {
+                cmd: cmd.to_string(),
+                reason: error_msg,
+            });
+        }
+
+        if !stderr.is_empty() {
+            debug!("stderr (non-fatal): {}", stderr.trim());
+        }
+
+        if !stdout.is_empty() {
+            combined_stdout.push(stdout);
+        }
     }
 
-    if parts[0] != "git" {
-        return Err(TsugiError::ExecutionFailed {
-            cmd: cmd.to_string(),
-            reason: format!("Refusing to execute non-git command: '{}'", parts[0]),
-        });
-    }
-
-    let output = Command::new(&parts[0])
-        .args(&parts[1..])
-        .current_dir(repo_path)
-        .stdin(Stdio::null())
-        .env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| TsugiError::ExecutionFailed {
-            cmd: cmd.to_string(),
-            reason: format!("Failed to spawn process: {e}"),
-        })?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-    if !output.status.success() {
-        let error_msg = if !stderr.is_empty() {
-            stderr.trim().to_string()
-        } else {
-            format!("Exit code: {}", output.status)
-        };
-
-        return Err(TsugiError::ExecutionFailed {
-            cmd: cmd.to_string(),
-            reason: error_msg,
-        });
-    }
-
-    if !stderr.is_empty() {
-        debug!("stderr (non-fatal): {}", stderr.trim());
-    }
-
-    Ok(stdout)
+    Ok(combined_stdout.join("\n"))
 }
 
 #[cfg(test)]
@@ -426,5 +421,25 @@ mod tests {
         // Executing git commit without message should fail immediately via GIT_EDITOR=true rather than hanging
         let res = execute_git_command("git commit --allow-empty", tmp.path());
         assert!(res.is_err(), "git commit without message should fail rather than hang on interactive editor");
+    }
+
+    #[test]
+    fn test_execute_git_command_runs_chained_commands() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let test_file = tmp.path().join("chain.txt");
+        std::fs::write(&test_file, "v1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("chain.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let out = execute_git_command("git branch feat-chain && git switch feat-chain", tmp.path())
+            .expect("chained git commands should execute cleanly without shell");
+        let _ = out;
+        assert_eq!(repo.head().unwrap().shorthand().unwrap(), "feat-chain");
     }
 }
