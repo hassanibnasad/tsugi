@@ -13,8 +13,9 @@ use colored::Colorize;
 use tsugi_core::{
     config::{
         self, bin_dir, check_setup, get_llama_release_info, load_config, models_dir,
-        save_config, SetupStatus, DEFAULT_STOCK_MODEL_FILENAME, DEFAULT_STOCK_MODEL_SHA256,
-        DEFAULT_STOCK_MODEL_URL, LLAMA_CPP_RELEASE_TAG,
+        save_config, SetupStatus, CUSTOM_FINETUNE_MODEL_FILENAME, CUSTOM_FINETUNE_MODEL_URL,
+        DEFAULT_STOCK_MODEL_FILENAME, DEFAULT_STOCK_MODEL_SHA256, DEFAULT_STOCK_MODEL_URL,
+        LLAMA_CPP_RELEASE_TAG,
     },
     engine, formatter,
 };
@@ -27,6 +28,7 @@ pub struct SetupOptions {
     pub skip_download: bool,
     pub model_path: Option<PathBuf>,
     pub model_url: Option<String>,
+    pub use_finetuned: bool,
 }
 
 /// Execute the full automated setup wizard.
@@ -118,6 +120,34 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             custom_path.display().to_string().cyan()
         );
         config.primary_model_path = Some(custom_path);
+        config.use_few_shot_examples = false;
+    } else if options.use_finetuned {
+        let target_model_file = models_path.join(CUSTOM_FINETUNE_MODEL_FILENAME);
+        let download_url = options.model_url.as_deref().unwrap_or(CUSTOM_FINETUNE_MODEL_URL);
+        if target_model_file.exists() && fs::metadata(&target_model_file)?.len() > 10_000_000 {
+            println!(
+                "     {} Fine-tuned model already present: {}",
+                "✔".green(),
+                target_model_file.display().to_string().cyan()
+            );
+            config.primary_model_path = Some(target_model_file);
+        } else if options.skip_download {
+            println!(
+                "     {} Skipping fine-tuned model download (--skip-download specified)",
+                "ℹ".yellow()
+            );
+            config.primary_model_path = Some(target_model_file);
+        } else {
+            println!("     · Downloading fine-tuned tsugi model...");
+            download_file(
+                download_url,
+                &target_model_file,
+                None,
+                "tsugi Fine-Tuned GGUF",
+            )?;
+            config.primary_model_path = Some(target_model_file);
+        }
+        config.use_few_shot_examples = false;
     } else {
         let target_model_file = models_path.join(DEFAULT_STOCK_MODEL_FILENAME);
         if target_model_file.exists() && fs::metadata(&target_model_file)?.len() > 10_000_000 {
@@ -150,6 +180,8 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             )?;
             config.primary_model_path = Some(target_model_file);
         }
+        // Stock base model benefits from few-shot examples; custom URL assumes fine-tuned prompt alignment
+        config.use_few_shot_examples = options.model_url.is_none();
     }
 
     // 4. Grammar and configuration persistence

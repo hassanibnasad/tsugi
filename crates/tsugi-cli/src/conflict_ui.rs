@@ -12,7 +12,9 @@ use std::process::Command;
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use tsugi_core::types::ConflictEntry;
+use tsugi_core::merge_resolver;
+use tsugi_core::types::{ConflictEntry, ExecutionStep, PlanSource, RepoState, ResolutionPlan, RiskTier};
+use tsugi_core::TsugiEngine;
 
 /// User choice for conflict resolution.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +27,17 @@ pub enum ConflictChoice {
 
 /// Prompt the user with a quick-choice resolution menu for a conflicting file.
 pub fn prompt_conflict_resolution(conflict: &ConflictEntry) -> Result<ConflictChoice> {
-    println!("\n  {} {}", "Active Conflict Detected in:".yellow().bold(), conflict.path.white().bold());
+    let hunk_note = if conflict.hunks.len() > 1 {
+        format!(" ({} hunks)", conflict.hunks.len())
+    } else {
+        String::new()
+    };
+    println!(
+        "\n  {} {}{}",
+        "Active Conflict Detected in:".yellow().bold(),
+        conflict.path.white().bold(),
+        hunk_note.dimmed()
+    );
 
     if let Some(ref hunk) = conflict.primary_hunk {
         println!("  {}", "┌── Conflicting Changes ───────────────────────".dimmed());
@@ -101,6 +113,163 @@ pub fn resolve_with_checkout(repo_path: &Path, file_path: &str, keep_ours: bool)
     );
 
     Ok(())
+}
+
+/// Synthesize a 3-way AI conflict resolution for a single conflicted file, show diff preview,
+/// confirm with the user, apply (with optional verification command), and stage via `git add`.
+pub fn resolve_single_conflict_with_ai(
+    engine: &TsugiEngine,
+    repo_path: &Path,
+    state: &RepoState,
+    conflict: &ConflictEntry,
+    auto_confirm: bool,
+) -> Result<bool> {
+    println!(
+        "\n  {} Synthesizing 3-way semantic merge for {}...",
+        "🧠".cyan(),
+        conflict.path.white().bold()
+    );
+
+    let synthesis =
+        merge_resolver::synthesize_conflict_resolution(repo_path, state, conflict, engine.config())
+            .with_context(|| format!("AI 3-way synthesis failed for {}", conflict.path))?;
+
+    println!("  {} Rationale: {}", "·".dimmed(), synthesis.rationale.cyan());
+    println!(
+        "  {} Confidence: {:.0}% (0 conflict markers verified)",
+        "·".dimmed(),
+        synthesis.confidence * 100.0
+    );
+
+    let working_text = std::fs::read_to_string(repo_path.join(&conflict.path)).unwrap_or_default();
+    let preview = merge_resolver::format_conflict_diff_preview(&working_text, &synthesis.resolved_content);
+    if !preview.is_empty() {
+        println!("\n  {}", "┌── Synthesized Diff Preview ────────────────────".dimmed());
+        for line in preview {
+            if line.starts_with('-') {
+                println!("  {} {}", "│".dimmed(), line.red());
+            } else {
+                println!("  {} {}", "│".dimmed(), line.green());
+            }
+        }
+        println!("  {}", "└──".dimmed());
+    }
+
+    let approved = if auto_confirm {
+        true
+    } else {
+        print!(
+            "\n  {} ",
+            format!("Apply synthesized merge and stage {}? [y/N]:", conflict.path)
+                .yellow()
+                .bold()
+        );
+        io::stdout().flush().ok();
+        let mut ans = String::new();
+        io::stdin().read_line(&mut ans)?;
+        matches!(ans.trim().to_lowercase().as_str(), "y" | "yes")
+    };
+
+    if !approved {
+        println!("  {} Skipped AI merge for {}.", "·".dimmed(), conflict.path);
+        return Ok(false);
+    }
+
+    merge_resolver::apply_resolved_file(
+        repo_path,
+        &conflict.path,
+        &synthesis.resolved_content,
+        engine.config().conflict_verify_cmd.as_deref(),
+    )?;
+
+    println!(
+        "  {} Resolved {} with 3-way AI synthesis and staged.",
+        "✔".green().bold(),
+        conflict.path.white().bold()
+    );
+    Ok(true)
+}
+
+/// Resolve all active conflicts in `state` under `SafetyVault` checkpoint protection.
+/// Returns the number of files resolved and staged.
+pub fn resolve_all_conflicts_with_ai(
+    engine: &TsugiEngine,
+    repo_path: &Path,
+    state: &RepoState,
+    target_files: Option<&[String]>,
+    auto_confirm: bool,
+) -> Result<usize> {
+    if state.conflicts.is_empty() {
+        return Ok(0);
+    }
+
+    // Pin conflict state in SafetyVault before touching any file
+    if engine.config().auto_snapshot {
+        let checkpoint_plan = ResolutionPlan {
+            root_cause: "Pre-AI conflict resolution snapshot".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Capture conflict snapshot".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "tsugi undo".to_string(),
+            source: PlanSource::Tier0,
+            confidence: 1.0,
+        };
+        let _ = engine.vault().checkpoint(repo_path, &checkpoint_plan);
+    }
+
+    let mut resolved = 0usize;
+    for conflict in &state.conflicts {
+        if let Some(targets) = target_files {
+            if !targets.is_empty() && !targets.iter().any(|t| t == &conflict.path) {
+                continue;
+            }
+        }
+
+        match resolve_single_conflict_with_ai(engine, repo_path, state, conflict, auto_confirm) {
+            Ok(true) => resolved += 1,
+            Ok(false) => {
+                if !auto_confirm {
+                    match prompt_conflict_resolution(conflict)? {
+                        ConflictChoice::KeepOurs => {
+                            resolve_with_checkout(repo_path, &conflict.path, true)?;
+                            resolved += 1;
+                        }
+                        ConflictChoice::KeepTheirs => {
+                            resolve_with_checkout(repo_path, &conflict.path, false)?;
+                            resolved += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e) => {
+                println!(
+                    "  {} AI merge synthesis unavailable for {}: {}",
+                    "⚠".yellow(),
+                    conflict.path.white().bold(),
+                    e
+                );
+                if !auto_confirm {
+                    match prompt_conflict_resolution(conflict)? {
+                        ConflictChoice::KeepOurs => {
+                            resolve_with_checkout(repo_path, &conflict.path, true)?;
+                            resolved += 1;
+                        }
+                        ConflictChoice::KeepTheirs => {
+                            resolve_with_checkout(repo_path, &conflict.path, false)?;
+                            resolved += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 #[cfg(test)]

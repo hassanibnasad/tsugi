@@ -15,7 +15,7 @@ use tsugi_core::{
     explain::explain_command,
     formatter,
     types::{HeadState, SessionTurn, TsugiConfig},
-    PlanOutcome, TerminalObserver, TsugiEngine,
+    AgentPlanOutcome, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
 };
 
 const MAX_SESSION_TURNS: usize = 5;
@@ -238,13 +238,33 @@ impl ReplSession {
     }
 
     fn handle_turn(&mut self, query: &str) -> Result<()> {
-        let state = self.engine.probe(&self.repo_path)?;
-
+        let mut effective_query = query.to_string();
         let history: Vec<SessionTurn> = self.turns.iter().cloned().collect();
-        let plan_outcome = self.engine.plan_with_history(&state, query, &history)?;
+        let mut plan_outcome =
+            self.engine
+                .plan_agentic(&self.repo_path, &effective_query, &history)?;
+
+        if let AgentPlanOutcome::ClarificationNeeded { question, .. } = plan_outcome {
+            println!("\n  {} {}", "❓ Clarification needed:".yellow().bold(), question);
+            print!("  {} ", "Your answer:".cyan().bold());
+            io::stdout().flush().ok();
+            let mut clar_ans = String::new();
+            io::stdin().read_line(&mut clar_ans)?;
+            effective_query = format!("{} (Clarification: {})", effective_query, clar_ans.trim());
+            plan_outcome =
+                self.engine
+                    .plan_agentic(&self.repo_path, &effective_query, &history)?;
+        }
 
         match plan_outcome {
-            PlanOutcome::Ready(plan) => {
+            AgentPlanOutcome::Ready { plan, observations } => {
+                if !observations.is_empty() {
+                    println!(
+                        "  {} Agent gathered {} read-only inspection observation(s).",
+                        "🔎".cyan(),
+                        observations.len()
+                    );
+                }
                 println!();
                 formatter::print_plan(&plan);
 
@@ -256,9 +276,10 @@ impl ReplSession {
                 let ans = answer.trim().to_lowercase();
 
                 if ans == "explain" {
+                    let state = self.engine.probe(&self.repo_path).ok();
                     println!("\n  {} Detailed Plan Breakdown:", "📖".cyan());
                     for (i, step) in plan.execution_steps.iter().enumerate() {
-                        let exp = explain_command(&step.cmd, Some(&state), self.engine.config())?;
+                        let exp = explain_command(&step.cmd, state.as_ref(), self.engine.config())?;
                         println!("    [{}] `{}`\n        -> {}\n        -> {}", i + 1, step.cmd.green(), step.explanation.dimmed(), exp.cyan());
                     }
 
@@ -271,22 +292,74 @@ impl ReplSession {
                 if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
                     println!("\n{}", "─── Executing ─────────────────────────────".dimmed());
                     let observer = TerminalObserver::new(true);
-                    match self.engine.execute(&self.repo_path, &plan, query, &observer) {
-                        Ok(executed) => {
-                            println!("\n  {} Resolution complete ({} steps executed)!", "✔".green().bold(), executed.len());
-                            self.record_turn(query, &plan.root_cause, true);
+                    match self.engine.execute_with_recovery(&self.repo_path, &plan, &effective_query, &observer) {
+                        Ok(RecoveryExecutionOutcome::Completed { executed_commands, .. }) => {
+                            println!("\n  {} Resolution complete ({} steps executed)!", "✔".green().bold(), executed_commands.len());
+                            self.record_turn(&effective_query, &plan.root_cause, true, executed_commands, None);
+                        }
+                        Ok(RecoveryExecutionOutcome::Recovered { recovery_plan, recovery_commands, .. }) => {
+                            println!(
+                                "\n  {} Recovered via `{}` ({} steps)!",
+                                "✔".green().bold(),
+                                recovery_plan.root_cause.cyan(),
+                                recovery_commands.len()
+                            );
+                            self.record_turn(
+                                &effective_query,
+                                &recovery_plan.root_cause,
+                                true,
+                                recovery_commands,
+                                Some("auto-recovered after mid-plan error".to_string()),
+                            );
+                        }
+                        Ok(RecoveryExecutionOutcome::FailedWithSnapshot { executed_commands, failed_cmd, error, .. }) => {
+                            eprintln!("\n  {} Step `{failed_cmd}` failed: {error} (type `undo` to restore)", "✖".red().bold());
+                            self.record_turn(
+                                &effective_query,
+                                &plan.root_cause,
+                                false,
+                                executed_commands,
+                                Some(format!("failed at `{failed_cmd}`: {error}")),
+                            );
                         }
                         Err(e) => {
                             eprintln!("\n  {} Execution error: {}", "✖".red().bold(), e);
-                            self.record_turn(query, &plan.root_cause, false);
+                            self.record_turn(
+                                &effective_query,
+                                &plan.root_cause,
+                                false,
+                                Vec::new(),
+                                Some(e.to_string()),
+                            );
                         }
                     }
                 } else {
                     println!("  {} Execution skipped.", "✖".dimmed());
-                    self.record_turn(query, &plan.root_cause, false);
+                    self.record_turn(&effective_query, &plan.root_cause, false, Vec::new(), Some("skipped by user".to_string()));
                 }
             }
-            PlanOutcome::SetupNeeded => {
+            AgentPlanOutcome::ResolveConflicts { files, .. } => {
+                let state = self.engine.probe(&self.repo_path)?;
+                let target_opt = if files.is_empty() { None } else { Some(files.as_slice()) };
+                let resolved = crate::conflict_ui::resolve_all_conflicts_with_ai(
+                    &self.engine,
+                    &self.repo_path,
+                    &state,
+                    target_opt,
+                    false,
+                )?;
+                self.record_turn(
+                    &effective_query,
+                    &format!("Resolved {resolved} conflicted file(s)"),
+                    resolved > 0,
+                    vec!["3-way AI conflict synthesis".to_string()],
+                    None,
+                );
+            }
+            AgentPlanOutcome::ClarificationNeeded { .. } => {
+                println!("  {} Unable to finalize after clarification.", "✖".dimmed());
+            }
+            AgentPlanOutcome::SetupNeeded => {
                 formatter::print_setup_needed();
             }
         }
@@ -295,7 +368,14 @@ impl ReplSession {
         Ok(())
     }
 
-    fn record_turn(&mut self, query: &str, response_summary: &str, executed: bool) {
+    fn record_turn(
+        &mut self,
+        query: &str,
+        response_summary: &str,
+        executed: bool,
+        commands_executed: Vec<String>,
+        outcome_note: Option<String>,
+    ) {
         if self.turns.len() >= MAX_SESSION_TURNS {
             self.turns.pop_front();
         }
@@ -303,6 +383,8 @@ impl ReplSession {
             user_prompt: query.to_string(),
             assistant_response: response_summary.to_string(),
             executed,
+            commands_executed,
+            outcome_note,
         });
     }
 

@@ -45,7 +45,7 @@ use tsugi_core::{
     probe,
     tier0,
     types::RiskTier,
-    PlanOutcome, TerminalObserver, TsugiEngine,
+    AgentPlanOutcome, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
 };
 
 #[derive(Parser)]
@@ -122,6 +122,10 @@ enum Commands {
         /// Custom Hugging Face download URL for a GGUF model
         #[arg(long)]
         model_url: Option<String>,
+
+        /// Configure and download the fine-tuned tsugi model preset instead of stock Qwen2.5-Coder
+        #[arg(long)]
+        finetuned: bool,
     },
 
     /// Git Guard safety net: automatic pre-operation snapshots
@@ -240,11 +244,12 @@ pub fn run() {
         Some(Commands::Undo) => cmd_undo(&repo_path),
         Some(Commands::History { limit }) => cmd_history(&repo_path, limit),
         Some(Commands::Status) => cmd_status(),
-        Some(Commands::Setup { skip_download, model_path, model_url }) => {
+        Some(Commands::Setup { skip_download, model_path, model_url, finetuned }) => {
             setup::run_setup(setup::SetupOptions {
                 skip_download,
                 model_path,
                 model_url,
+                use_finetuned: finetuned,
             })
         }
         Some(Commands::Guard { action }) => match action {
@@ -289,7 +294,7 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
     let engine = TsugiEngine::new(config)?;
 
     // Layer 1: Probe repository state
-    let state = engine.probe(repo_path)
+    let mut state = engine.probe(repo_path)
         .context("Failed to probe repository state")?;
 
     if !json_output {
@@ -297,6 +302,7 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
     }
 
     // Interactive quick-choice conflict resolution menu
+    let mut resolved_conflicts_first = false;
     if !auto_confirm && !json_output && !state.conflicts.is_empty() {
         if let Some(conflict) = state.conflicts.iter().find(|c| c.primary_hunk.is_some()) {
             match conflict_ui::prompt_conflict_resolution(conflict)? {
@@ -311,7 +317,24 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
                     return Ok(());
                 }
                 conflict_ui::ConflictChoice::LetAiResolve => {
-                    println!("  {} Delegating conflict resolution to AI...", "▶".cyan());
+                    let resolved = conflict_ui::resolve_all_conflicts_with_ai(
+                        &engine,
+                        repo_path,
+                        &state,
+                        None,
+                        auto_confirm,
+                    )?;
+                    state = engine.probe(repo_path)?;
+                    if !state.conflicts.is_empty() {
+                        println!(
+                            "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
+                            "ℹ".cyan(),
+                            resolved,
+                            state.conflicts.len()
+                        );
+                        return Ok(());
+                    }
+                    resolved_conflicts_first = resolved > 0;
                 }
                 conflict_ui::ConflictChoice::Cancel => {
                     println!("  {} Conflict resolution cancelled.", "✖".red());
@@ -321,16 +344,68 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
         }
     }
 
-    // Layer 2 & 3: Produce a guardrail-checked plan
-    let plan = match engine.plan(&state, user_intent)? {
-        PlanOutcome::Ready(p) => p,
-        PlanOutcome::SetupNeeded => {
+    let effective_intent = if resolved_conflicts_first && user_intent.trim().is_empty() {
+        "All conflicts resolved and staged, continue operation"
+    } else {
+        user_intent
+    };
+
+    // Layer 2 & 3: Bounded agentic loop (Observe -> Inspect -> Plan)
+    let plan = match engine.plan_agentic(repo_path, effective_intent, &[])? {
+        AgentPlanOutcome::Ready { plan, observations } => {
+            if !json_output && !observations.is_empty() {
+                println!(
+                    "  {} Agent gathered {} read-only inspection observation(s).",
+                    "🔎".cyan(),
+                    observations.len()
+                );
+            }
+            plan
+        }
+        AgentPlanOutcome::ResolveConflicts { files, .. } => {
+            if json_output {
+                anyhow::bail!("Active conflicts require interactive or AI 3-way resolution in: {:?}", files);
+            }
+            let target_opt = if files.is_empty() { None } else { Some(files.as_slice()) };
+            let resolved = conflict_ui::resolve_all_conflicts_with_ai(
+                &engine,
+                repo_path,
+                &state,
+                target_opt,
+                auto_confirm,
+            )?;
+            println!(
+                "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
+                "✔".green().bold(),
+                resolved
+            );
+            return Ok(());
+        }
+        AgentPlanOutcome::ClarificationNeeded { question, .. } => {
+            println!("\n  {} {}", "❓ Clarification needed:".yellow().bold(), question);
+            if auto_confirm || json_output {
+                return Ok(());
+            }
+            print!("  {} ", "Your answer:".cyan().bold());
+            std::io::Write::flush(&mut std::io::stdout()).ok();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let combined_intent = format!("{effective_intent} (User clarification: {})", answer.trim());
+            match engine.plan_agentic(repo_path, &combined_intent, &[])? {
+                AgentPlanOutcome::Ready { plan, .. } => plan,
+                _ => {
+                    println!("  {} Could not finalize plan after clarification.", "✖".red());
+                    return Ok(());
+                }
+            }
+        }
+        AgentPlanOutcome::SetupNeeded => {
             if !json_output && setup::ensure_model_lazy()? {
                 let reloaded_config = load_config().context("Failed to reload configuration")?;
                 let reloaded_engine = TsugiEngine::new(reloaded_config)?;
-                match reloaded_engine.plan(&state, user_intent)? {
-                    PlanOutcome::Ready(p) => p,
-                    PlanOutcome::SetupNeeded => {
+                match reloaded_engine.plan_agentic(repo_path, effective_intent, &[])? {
+                    AgentPlanOutcome::Ready { plan, .. } => plan,
+                    _ => {
                         formatter::print_setup_needed();
                         return Ok(());
                     }
@@ -384,13 +459,25 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
         }
     }
 
-    // Execute the plan through the observer seam
+    // Execute the plan through the observer seam with automatic recovery support
     println!("\n{}", "─── Executing ─────────────────────────────".dimmed());
 
     let observer = TerminalObserver::new(auto_confirm);
-    let _executed = engine.execute(repo_path, &plan, user_intent, &observer)?;
-
-    println!("\n  {} {}", "✔".green().bold(), "Resolution complete!".green().bold());
+    match engine.execute_with_recovery(repo_path, &plan, effective_intent, &observer)? {
+        RecoveryExecutionOutcome::Completed { .. } => {
+            println!("\n  {} {}", "✔".green().bold(), "Resolution complete!".green().bold());
+        }
+        RecoveryExecutionOutcome::Recovered { recovery_plan, .. } => {
+            println!(
+                "\n  {} Recovered from mid-plan error using: {}",
+                "✔".green().bold(),
+                recovery_plan.root_cause.cyan()
+            );
+        }
+        RecoveryExecutionOutcome::FailedWithSnapshot { failed_cmd, error, .. } => {
+            anyhow::bail!("Step `{failed_cmd}` failed: {error} (run `tsugi undo` to restore pre-fix state)");
+        }
+    }
 
     Ok(())
 }
