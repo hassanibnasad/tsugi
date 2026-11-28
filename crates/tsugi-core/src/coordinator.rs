@@ -25,7 +25,7 @@ use std::path::Path;
 use tracing::info;
 
 use crate::engine::{default_backend, InferenceBackend};
-use crate::executor::{execute_plan_with_observer, ExecutionObserver};
+use crate::executor::{execute_git_command, execute_plan_with_observer, ExecutionObserver};
 use crate::guardrail;
 use crate::ledger::OperationRecord;
 use crate::probe;
@@ -34,7 +34,8 @@ use crate::split_inference;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
-    RepoState, ResolutionPlan, RiskTier, SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
+    AgentDecision, AgentObservation, RepoState, ResolutionPlan, RiskTier, SessionTurn,
+    SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
 };
 
 /// Outcome of the diagnostic planning phase.
@@ -44,6 +45,54 @@ pub enum PlanOutcome {
     Ready(ResolutionPlan),
     /// Local model setup is required before complex issues can be resolved.
     SetupNeeded,
+}
+
+/// Outcome of a bounded multi-step agentic planning cycle (`Observe -> Inspect -> Act`).
+#[derive(Debug, Clone)]
+pub enum AgentPlanOutcome {
+    /// A guardrail-verified resolution plan is ready to execute.
+    Ready {
+        plan: ResolutionPlan,
+        observations: Vec<AgentObservation>,
+    },
+    /// Conflicted files require 3-way semantic merge synthesis before Git execution continues.
+    ResolveConflicts {
+        thought: String,
+        files: Vec<String>,
+        observations: Vec<AgentObservation>,
+    },
+    /// Ambiguous intent requires clarification from the developer before mutation.
+    ClarificationNeeded {
+        thought: String,
+        question: String,
+        observations: Vec<AgentObservation>,
+    },
+    /// Local model setup is required.
+    SetupNeeded,
+}
+
+/// Outcome of executing a plan with automatic re-probe and recovery support.
+#[derive(Debug, Clone)]
+pub enum RecoveryExecutionOutcome {
+    /// All initial steps succeeded cleanly.
+    Completed {
+        executed_commands: Vec<String>,
+        snapshot: Option<SnapshotRecord>,
+    },
+    /// An error occurred mid-plan, but an agentic recovery plan succeeded.
+    Recovered {
+        initial_commands: Vec<String>,
+        recovery_plan: ResolutionPlan,
+        recovery_commands: Vec<String>,
+        snapshot: Option<SnapshotRecord>,
+    },
+    /// Execution failed and was left protected by a SafetyVault snapshot for `tsugi undo`.
+    FailedWithSnapshot {
+        executed_commands: Vec<String>,
+        failed_cmd: String,
+        error: String,
+        snapshot: Option<SnapshotRecord>,
+    },
 }
 
 /// Outcome of a full end-to-end resolution.
@@ -111,7 +160,7 @@ impl TsugiEngine {
         &self,
         state: &RepoState,
         user_intent: &str,
-        session_history: &[crate::types::SessionTurn],
+        session_history: &[SessionTurn],
     ) -> Result<PlanOutcome, TsugiError> {
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
@@ -164,6 +213,222 @@ impl TsugiEngine {
         }
 
         Ok(PlanOutcome::SetupNeeded)
+    }
+
+    /// Bounded multi-step agent loop (`Observe -> Inspect -> Act`): runs strictly read-only
+    /// inspection commands when requested by the backend before emitting a final plan,
+    /// delegating conflict resolution, or requesting clarification.
+    pub fn plan_agentic(
+        &self,
+        repo_path: &Path,
+        user_intent: &str,
+        session_history: &[SessionTurn],
+    ) -> Result<AgentPlanOutcome, TsugiError> {
+        let mut state = self.probe(repo_path)?;
+        let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
+        let is_ready = self.inference.is_ready(&self.config);
+
+        if !has_intent || !is_ready {
+            return match self.plan_with_history(&state, user_intent, session_history)? {
+                PlanOutcome::Ready(plan) => Ok(AgentPlanOutcome::Ready {
+                    plan,
+                    observations: Vec::new(),
+                }),
+                PlanOutcome::SetupNeeded => Ok(AgentPlanOutcome::SetupNeeded),
+            };
+        }
+
+        let max_steps = self.config.max_agent_steps.clamp(1, 6);
+        let mut observations: Vec<AgentObservation> = Vec::new();
+
+        for step_idx in 0..max_steps {
+            let decision = match self.inference.next_agent_step(
+                &state,
+                user_intent,
+                &observations,
+                session_history,
+                &self.config,
+            ) {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                        let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                        return Ok(AgentPlanOutcome::Ready {
+                            plan: guarded,
+                            observations,
+                        });
+                    }
+                    return Err(e);
+                }
+            };
+
+            match decision {
+                AgentDecision::Inspect { cmds, .. } => {
+                    info!("Agent step {}: running {} read-only inspect command(s)", step_idx + 1, cmds.len());
+                    if cmds.is_empty() {
+                        break;
+                    }
+                    for cmd in cmds.into_iter().take(3) {
+                        let obs_out = if guardrail::is_read_only_inspection(&cmd) {
+                            match execute_git_command(&cmd, repo_path) {
+                                Ok(out) => {
+                                    let trimmed = out.trim();
+                                    if trimmed.is_empty() {
+                                        "(command succeeded with empty output)".to_string()
+                                    } else {
+                                        trimmed.chars().take(1200).collect()
+                                    }
+                                }
+                                Err(e) => format!("(inspect command failed: {e})"),
+                            }
+                        } else {
+                            "(blocked by read-only inspection guardrail: only non-mutating git queries allowed during INSPECT)".to_string()
+                        };
+                        observations.push(AgentObservation {
+                            cmd,
+                            output: obs_out,
+                        });
+                    }
+                    state = self.probe(repo_path)?;
+                }
+                AgentDecision::ResolveConflict { thought, files } => {
+                    return Ok(AgentPlanOutcome::ResolveConflicts {
+                        thought,
+                        files,
+                        observations,
+                    });
+                }
+                AgentDecision::AskClarification { thought, question } => {
+                    return Ok(AgentPlanOutcome::ClarificationNeeded {
+                        thought,
+                        question,
+                        observations,
+                    });
+                }
+                AgentDecision::Plan(raw_plan) => {
+                    let guarded = guardrail::apply_guardrails(raw_plan, &self.config)?;
+                    return Ok(AgentPlanOutcome::Ready {
+                        plan: guarded,
+                        observations,
+                    });
+                }
+            }
+        }
+
+        // Final fallback if max inspection iterations elapsed without emitting a Plan
+        let final_plan = self.inference.generate_plan_with_history(
+            &state,
+            user_intent,
+            session_history,
+            &self.config,
+        )?;
+        let guarded = guardrail::apply_guardrails(final_plan, &self.config)?;
+        Ok(AgentPlanOutcome::Ready {
+            plan: guarded,
+            observations,
+        })
+    }
+
+    /// Execute a plan under `SafetyVault` protection and, on non-abort Git error, re-probe
+    /// state and attempt one guarded recovery plan.
+    pub fn execute_with_recovery(
+        &self,
+        repo_path: &Path,
+        plan: &ResolutionPlan,
+        user_intent: &str,
+        observer: &dyn ExecutionObserver,
+    ) -> Result<RecoveryExecutionOutcome, TsugiError> {
+        let plan = guardrail::apply_guardrails(plan.clone(), &self.config)?;
+        let snapshot = if self.config.auto_snapshot && plan.risk_tier != RiskTier::ReadOnly {
+            Some(self.vault.checkpoint(repo_path, &plan)?)
+        } else {
+            None
+        };
+
+        match execute_plan_with_observer(&plan, repo_path, observer) {
+            Ok(executed) => {
+                self.vault.record_execution(
+                    &repo_path.to_string_lossy(),
+                    user_intent,
+                    &plan,
+                    &executed,
+                    true,
+                    snapshot.as_ref().map(|s| s.id.as_str()),
+                )?;
+                Ok(RecoveryExecutionOutcome::Completed {
+                    executed_commands: executed,
+                    snapshot,
+                })
+            }
+            Err(TsugiError::ExecutionFailed { cmd: failed_cmd, reason }) if reason == "Aborted by user" => {
+                self.vault.record_execution(
+                    &repo_path.to_string_lossy(),
+                    user_intent,
+                    &plan,
+                    &[],
+                    false,
+                    snapshot.as_ref().map(|s| s.id.as_str()),
+                )?;
+                Err(TsugiError::ExecutionFailed {
+                    cmd: failed_cmd,
+                    reason,
+                })
+            }
+            Err(TsugiError::ExecutionFailed { cmd: failed_cmd, reason }) => {
+                if self.inference.is_ready(&self.config) {
+                    if let Ok(new_state) = self.probe(repo_path) {
+                        let err_obs = vec![AgentObservation {
+                            cmd: failed_cmd.clone(),
+                            output: format!("FAILED: {reason}"),
+                        }];
+                        if let Ok(AgentDecision::Plan(raw_recovery)) = self.inference.next_agent_step(
+                            &new_state,
+                            &format!("Recover from failed step `{failed_cmd}` while addressing: {user_intent}"),
+                            &err_obs,
+                            &[],
+                            &self.config,
+                        ) {
+                            if let Ok(guarded_recovery) = guardrail::apply_guardrails(raw_recovery, &self.config) {
+                                if let Ok(rec_cmds) = execute_plan_with_observer(&guarded_recovery, repo_path, observer) {
+                                    let mut all_cmds = Vec::new();
+                                    all_cmds.extend(rec_cmds.clone());
+                                    self.vault.record_execution(
+                                        &repo_path.to_string_lossy(),
+                                        user_intent,
+                                        &guarded_recovery,
+                                        &all_cmds,
+                                        true,
+                                        snapshot.as_ref().map(|s| s.id.as_str()),
+                                    )?;
+                                    return Ok(RecoveryExecutionOutcome::Recovered {
+                                        initial_commands: Vec::new(),
+                                        recovery_plan: guarded_recovery,
+                                        recovery_commands: rec_cmds,
+                                        snapshot,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                self.vault.record_execution(
+                    &repo_path.to_string_lossy(),
+                    user_intent,
+                    &plan,
+                    &[],
+                    false,
+                    snapshot.as_ref().map(|s| s.id.as_str()),
+                )?;
+                Ok(RecoveryExecutionOutcome::FailedWithSnapshot {
+                    executed_commands: Vec::new(),
+                    failed_cmd,
+                    error: reason,
+                    snapshot,
+                })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Layer 4: Execute a resolution plan with shadow snapshotting and audit logging.
@@ -553,5 +818,62 @@ mod tests {
         // 6. Test undo: should revert the split
         let undo_res = engine.undo(tmp.path()).expect("undo split");
         assert!(undo_res.is_some());
+    }
+
+    #[test]
+    fn test_plan_agentic_inspect_then_plan() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("hello.txt");
+        std::fs::write(&file_path, "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("hello.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let db_path = tmp.path().join("ledger.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+        let final_plan = ResolutionPlan {
+            root_cause: "Inspected history and confirmed clean branch".to_string(),
+            risk_tier: RiskTier::ReadOnly,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Verify clean state".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.95,
+        };
+        let inference = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::Inspect {
+                    thought: "Need commit log and status".to_string(),
+                    cmds: vec![
+                        "git log --oneline -n 5".to_string(),
+                        "git reset --hard HEAD".to_string(), // Must be blocked by read-only inspect guard
+                    ],
+                },
+                AgentDecision::Plan(final_plan),
+            ]),
+        );
+
+        let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
+        let outcome = engine
+            .plan_agentic(tmp.path(), "inspect recent history carefully", &[])
+            .expect("agentic planning should succeed");
+
+        match outcome {
+            AgentPlanOutcome::Ready { plan, observations } => {
+                assert_eq!(plan.root_cause, "Inspected history and confirmed clean branch");
+                assert_eq!(observations.len(), 2);
+                assert!(observations[0].output.contains("Initial"));
+                assert!(observations[1].output.contains("blocked by read-only"));
+            }
+            other => panic!("Expected Ready outcome, got {:?}", other),
+        }
     }
 }
