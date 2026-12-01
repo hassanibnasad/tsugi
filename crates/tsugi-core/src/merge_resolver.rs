@@ -165,7 +165,7 @@ pub fn synthesize_conflict_resolution(
             &sys,
             &usr,
             &chatml,
-            None,
+            Some(("tsugi_merge.gbnf", crate::engine::TSUGI_MERGE_GBNF)),
             config.max_generation_tokens.max(512),
             config,
         )?;
