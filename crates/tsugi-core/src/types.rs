@@ -543,6 +543,10 @@ pub struct TsugiConfig {
     #[serde(default)]
     pub llama_cli_path: Option<PathBuf>,
 
+    /// Explicit path to llama-server executable.
+    #[serde(default)]
+    pub llama_server_path: Option<PathBuf>,
+
     /// Whether to inject few-shot examples in the system prompt (enabled for stock base models,
     /// disabled for fine-tuned tsugi checkpoints so runtime matches training SYSTEM_PROMPT).
     #[serde(default)]
@@ -566,16 +570,44 @@ pub struct TsugiConfig {
     pub conflict_verify_cmd: Option<String>,
 
     /// Enable the multi-step `tsugi_agent_step.gbnf` schema for INSPECT / RESOLVE_CONFLICT / PLAN actions.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub agentic_step_mode: bool,
 
     /// Maximum agentic reasoning/inspection iterations per user request.
     #[serde(default = "default_max_agent_steps")]
     pub max_agent_steps: usize,
+
+    /// Allow force-pushing or force-deleting protected branches (main, master, release/*).
+    #[serde(default)]
+    pub allow_protected_branch_rewrite: bool,
+
+    /// Idle timeout (seconds) after which the auto-managed llama-server daemon exits cleanly.
+    #[serde(default = "default_daemon_idle_timeout_secs")]
+    pub daemon_idle_timeout_secs: u64,
+
+    /// Preferred localhost port for the auto-managed llama-server daemon.
+    #[serde(default = "default_daemon_port")]
+    pub daemon_port: u16,
+
+    /// Quantize llama-server KV cache (q8_0) to conserve RAM on 8 GB CPU-only laptops.
+    #[serde(default = "default_true")]
+    pub enable_kv_cache_quant: bool,
 }
 
 fn default_max_agent_steps() -> usize {
     4
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_daemon_idle_timeout_secs() -> u64 {
+    300
+}
+
+fn default_daemon_port() -> u16 {
+    8089
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -914,24 +946,31 @@ impl Default for TsugiConfig {
             require_confirmation_for_dangerous: true,
             auto_snapshot: true,
             grammar_path: None,
-            n_threads: num_cpus(),
+            n_threads: optimal_cpu_threads(),
             prompt_lookup_decoding: true,
             llama_server_url: None,
             llama_cli_path: None,
+            llama_server_path: None,
             use_few_shot_examples: false,
             openai_api_base: None,
             openai_model: None,
             openai_api_key_env: None,
             conflict_verify_cmd: None,
-            agentic_step_mode: false,
+            agentic_step_mode: true,
             max_agent_steps: default_max_agent_steps(),
+            allow_protected_branch_rewrite: false,
+            daemon_idle_timeout_secs: default_daemon_idle_timeout_secs(),
+            daemon_port: default_daemon_port(),
+            enable_kv_cache_quant: true,
         }
     }
 }
 
-/// Detect the number of physical CPU cores (capped at 4 for efficiency on low-end machines).
-fn num_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|p| p.get().min(4))
+/// Detect physical CPU cores for optimal CPU inference without hyperthread contention.
+pub fn optimal_cpu_threads() -> usize {
+    let sys = sysinfo::System::new();
+    sys.physical_core_count()
+        .filter(|&c| c > 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(|p| p.get()))
         .unwrap_or(2)
 }
