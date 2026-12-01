@@ -19,6 +19,8 @@ Features:
 """
 
 import argparse
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -852,27 +854,66 @@ def train_grpo(
 
     grpo_dataset = grpo_filtered.map(grpo_formatting_func, batched=True)
 
+    # Filter out prompts exceeding 1024 tokens explicitly because TRL >= 0.18 / 1.15.0 ignores
+    # `max_prompt_length` on GRPOConfig.
+    max_grpo_prompt_tokens = 1024
+    before_count = len(grpo_dataset)
+    grpo_dataset = grpo_dataset.filter(
+        lambda ex: len(tokenizer.encode(ex["prompt"], add_special_tokens=False)) <= max_grpo_prompt_tokens
+    )
+    if len(grpo_dataset) != before_count:
+        print(
+            f"[*] Filtered overlong GRPO prompts (>{max_grpo_prompt_tokens} tokens): "
+            f"{before_count} -> {len(grpo_dataset)} instances"
+        )
+
     bf16_available = is_bf16_supported()
 
-    training_args = GRPOConfig(
-        learning_rate=5e-6,
-        adam_beta1=0.9,
-        adam_beta2=0.99,
-        weight_decay=0.1,
-        warmup_ratio=0.1,
-        lr_scheduler_type="cosine",
-        logging_steps=5,
-        bf16=bf16_available,
-        fp16=not bf16_available,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=4,
-        num_generations=4,  # Group size for relative evaluation
-        max_prompt_length=1024,
-        max_completion_length=384,
-        max_steps=max_steps,
-        output_dir=str(output_dir),
-        report_to="none",
+    import trl
+    grpo_sig_params = inspect.signature(GRPOConfig.__init__).parameters
+    valid_grpo_params = set(grpo_sig_params.keys())
+    if hasattr(GRPOConfig, "__dataclass_fields__"):
+        valid_grpo_params.update(GRPOConfig.__dataclass_fields__.keys())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in grpo_sig_params.values())
+
+    warmup_steps = max(5, int(max_steps * 0.1)) if max_steps > 0 else 0
+    config_kwargs: Dict[str, Any] = {
+        "learning_rate": 5e-6,
+        "adam_beta1": 0.9,
+        "adam_beta2": 0.99,
+        "weight_decay": 0.1,
+        "warmup_steps": warmup_steps,
+        "lr_scheduler_type": "cosine",
+        "logging_steps": 5,
+        "bf16": bf16_available,
+        "fp16": not bf16_available,
+        "per_device_train_batch_size": 1,
+        "gradient_accumulation_steps": 4,
+        "num_generations": 4,  # Group size for relative evaluation
+        "max_completion_length": 384,
+        "max_steps": max_steps,
+        "output_dir": str(output_dir),
+        "report_to": "none",
+    }
+    # Encourage rollout diversity & non-degenerate KL penalty so GRPO avoids frac_reward_zero_std=1.0
+    if "temperature" in valid_grpo_params or has_var_kw:
+        config_kwargs["temperature"] = 0.9
+    if "top_p" in valid_grpo_params or has_var_kw:
+        config_kwargs["top_p"] = 0.95
+    if "beta" in valid_grpo_params or has_var_kw:
+        config_kwargs["beta"] = 0.001
+
+    # Only pass max_prompt_length for older TRL (< 0.18) that respects it without warning
+    trl_ver_parts = tuple(int(p) for p in str(getattr(trl, "__version__", "0")).split(".")[:2] if p.isdigit())
+    if ("max_prompt_length" in valid_grpo_params or has_var_kw) and trl_ver_parts < (0, 18):
+        config_kwargs["max_prompt_length"] = max_grpo_prompt_tokens
+
+    filtered_kwargs = (
+        config_kwargs
+        if has_var_kw and len(valid_grpo_params) <= 3
+        else {k: v for k, v in config_kwargs.items() if k in valid_grpo_params}
     )
+    training_args = GRPOConfig(**filtered_kwargs)
 
     reward_funcs = [
         reward_valid_json,
@@ -1075,27 +1116,29 @@ def main():
         if not produced_gguf_files:
             print(f"[!] Warning: No .gguf files found in {local_scratch_dir}")
         else:
-            import hashlib
             models_dir.mkdir(parents=True, exist_ok=True)
+            local_user_models = Path.home() / ".tsugi" / "models"
+            local_user_models.mkdir(parents=True, exist_ok=True)
+            copy_to_local = local_user_models.resolve() != models_dir.resolve()
             canonical_name = "tsugi-1.5b-q4_k_m.gguf"
+
             for gguf_file in produced_gguf_files:
                 file_mb = gguf_file.stat().st_size / (1024 * 1024)
-                sha = hashlib.sha256(gguf_file.read_bytes()).hexdigest()
+                hasher = hashlib.sha256()
+                with gguf_file.open("rb") as f:
+                    for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                        hasher.update(chunk)
+                sha = hasher.hexdigest()
                 print(f"[*] SHA-256 ({gguf_file.name}): {sha}")
                 for target_name in {gguf_file.name, canonical_name}:
                     dest = models_dir / target_name
                     print(f"[*] Copying final quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
                     shutil.copy2(gguf_file, dest)
                     print(f"[+] Persisted {dest.name} -> {models_dir}")
-
-            # Also copy to local ~/.tsugi/models if different from models_dir
-            local_user_models = Path.home() / ".tsugi" / "models"
-            if local_user_models.resolve() != models_dir.resolve():
-                local_user_models.mkdir(parents=True, exist_ok=True)
-                for target_name in {gguf_file.name, canonical_name}:
-                    dest = local_user_models / target_name
-                    shutil.copy2(gguf_file, dest)
-                    print(f"[+] Copied GGUF to local engine path: {dest}")
+                    if copy_to_local:
+                        local_dest = local_user_models / target_name
+                        shutil.copy2(gguf_file, local_dest)
+                        print(f"[+] Copied GGUF to local engine path: {local_dest}")
 
         print(f"\n[+] Training & GGUF export complete! Models saved in: {models_dir}")
         print("    Ready to test with: tsugi fix")
