@@ -44,15 +44,32 @@ pub const CUSTOM_FINETUNE_MODEL_URL: &str =
 /// Default fine-tuned model filename.
 pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "tsugi-1.5b-q4_k_m.gguf";
 
+/// Verified SHA-256 for the published fine-tuned GGUF (`None` until the retrained v1.0 GGUF
+/// passes `eval_bench.py --sandbox --gate` and is uploaded to Hugging Face).
+pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = None;
+
+/// Default low-memory fallback model URL (Qwen3-0.6B Q4_K_M, ~397 MB).
+pub const DEFAULT_FALLBACK_MODEL_URL: &str =
+    "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf";
+
+/// Default low-memory fallback model filename.
+pub const DEFAULT_FALLBACK_MODEL_FILENAME: &str = "Qwen3-0.6B-Q4_K_M.gguf";
+
+/// Optional pinned SHA-256 for the low-memory fallback model (`None` defers to HTTP ETag check
+/// unless pinned for air-gapped strict verification).
+pub const DEFAULT_FALLBACK_MODEL_SHA256: Option<&str> = None;
+
 /// Pinned stable release tag for llama.cpp pre-built binaries.
 pub const LLAMA_CPP_RELEASE_TAG: &str = "b4800";
 
-/// Information about the platform's llama-cli release archive.
+/// Information about the platform's llama.cpp release archive.
 pub struct LlamaReleaseInfo {
     pub url: String,
     pub archive_name: String,
     pub is_zip: bool,
     pub binary_name: &'static str,
+    pub server_binary_name: &'static str,
+    pub expected_sha256: Option<&'static str>,
 }
 
 /// Determine the download URL and archive type for the host platform.
@@ -65,6 +82,8 @@ pub fn get_llama_release_info(tag: &str) -> Option<LlamaReleaseInfo> {
             archive_name,
             is_zip: true,
             binary_name: "llama-cli.exe",
+            server_binary_name: "llama-server.exe",
+            expected_sha256: None,
         })
     } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
         let archive_name = format!("llama-{tag}-bin-ubuntu-x64.tar.gz");
@@ -74,6 +93,8 @@ pub fn get_llama_release_info(tag: &str) -> Option<LlamaReleaseInfo> {
             archive_name,
             is_zip: false,
             binary_name: "llama-cli",
+            server_binary_name: "llama-server",
+            expected_sha256: None,
         })
     } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         let archive_name = format!("llama-{tag}-bin-macos-arm64.tar.gz");
@@ -83,6 +104,8 @@ pub fn get_llama_release_info(tag: &str) -> Option<LlamaReleaseInfo> {
             archive_name,
             is_zip: false,
             binary_name: "llama-cli",
+            server_binary_name: "llama-server",
+            expected_sha256: None,
         })
     } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
         let archive_name = format!("llama-{tag}-bin-macos-x64.tar.gz");
@@ -92,6 +115,8 @@ pub fn get_llama_release_info(tag: &str) -> Option<LlamaReleaseInfo> {
             archive_name,
             is_zip: false,
             binary_name: "llama-cli",
+            server_binary_name: "llama-server",
+            expected_sha256: None,
         })
     } else {
         None
@@ -168,7 +193,8 @@ pub fn check_setup() -> SetupStatus {
     };
 
     let server_active = is_llama_server_running(config.llama_server_url.as_deref())
-        || is_llama_server_running(Some("http://127.0.0.1:8089"));
+        || crate::daemon::daemon_status(&config).healthy
+        || is_llama_server_running(Some(&format!("http://127.0.0.1:{}", config.daemon_port)));
 
     let has_openai_endpoint = config
         .openai_api_base
@@ -189,24 +215,27 @@ pub fn check_setup() -> SetupStatus {
         .unwrap_or(false);
 
     let has_llama_cli = crate::engine::find_llama_cli_with_config(Some(&config)).is_ok();
+    let has_llama_server = crate::engine::find_llama_server_with_config(Some(&config)).is_ok();
 
     let has_any_model = has_primary || has_fallback;
 
-    if server_active || has_openai_endpoint || (has_any_model && has_llama_cli) {
+    if server_active || has_openai_endpoint || (has_any_model && (has_llama_server || has_llama_cli)) {
         SetupStatus::Ready {
             primary_model: config.primary_model_path.clone(),
             fallback_model: config.fallback_model_path.clone(),
             has_llama_cli,
+            has_llama_server,
             server_endpoint: if server_active {
                 config
                     .llama_server_url
                     .clone()
-                    .or_else(|| Some("http://127.0.0.1:8089".to_string()))
+                    .or_else(|| crate::daemon::daemon_status(&config).endpoint)
+                    .or_else(|| Some(format!("http://127.0.0.1:{}", config.daemon_port)))
             } else {
                 config.openai_api_base.clone()
             },
         }
-    } else if has_any_model && !has_llama_cli {
+    } else if has_any_model && !has_llama_cli && !has_llama_server {
         SetupStatus::MissingLlamaCli
     } else {
         SetupStatus::MissingModel
@@ -221,6 +250,7 @@ pub enum SetupStatus {
         primary_model: Option<PathBuf>,
         fallback_model: Option<PathBuf>,
         has_llama_cli: bool,
+        has_llama_server: bool,
         server_endpoint: Option<String>,
     },
     /// No configuration file found.
