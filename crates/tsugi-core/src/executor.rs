@@ -167,6 +167,15 @@ pub fn execute_plan_with_observer(
     repo_path: &Path,
     observer: &dyn ExecutionObserver,
 ) -> Result<Vec<String>, TsugiError> {
+    execute_plan_with_observer_partial(plan, repo_path, observer).map_err(|(_partial, err)| err)
+}
+
+/// Execute a resolution plan and return any already-executed commands on mid-plan failure.
+pub fn execute_plan_with_observer_partial(
+    plan: &ResolutionPlan,
+    repo_path: &Path,
+    observer: &dyn ExecutionObserver,
+) -> Result<Vec<String>, (Vec<String>, TsugiError)> {
     let mut executed_commands = Vec::new();
     let total = plan.execution_steps.len();
 
@@ -189,10 +198,13 @@ pub fn execute_plan_with_observer(
                     continue;
                 }
                 ConfirmationResult::Abort => {
-                    return Err(TsugiError::ExecutionFailed {
-                        cmd: step.cmd.clone(),
-                        reason: "Aborted by user".to_string(),
-                    });
+                    return Err((
+                        executed_commands,
+                        TsugiError::ExecutionFailed {
+                            cmd: step.cmd.clone(),
+                            reason: "Aborted by user".to_string(),
+                        },
+                    ));
                 }
             }
         }
@@ -211,10 +223,13 @@ pub fn execute_plan_with_observer(
             Err(e) => {
                 error!("Command failed: {}", step.cmd);
                 observer.on_step_complete(step_num, step, false);
-                return Err(TsugiError::ExecutionFailed {
-                    cmd: step.cmd.clone(),
-                    reason: e.to_string(),
-                });
+                return Err((
+                    executed_commands,
+                    TsugiError::ExecutionFailed {
+                        cmd: step.cmd.clone(),
+                        reason: e.to_string(),
+                    },
+                ));
             }
         }
     }

@@ -25,7 +25,10 @@ use std::path::Path;
 use tracing::info;
 
 use crate::engine::{default_backend, InferenceBackend};
-use crate::executor::{execute_git_command, execute_plan_with_observer, ExecutionObserver};
+use crate::executor::{
+    execute_git_command, execute_plan_with_observer, execute_plan_with_observer_partial,
+    ExecutionObserver,
+};
 use crate::guardrail;
 use crate::ledger::OperationRecord;
 use crate::probe;
@@ -330,7 +333,7 @@ impl TsugiEngine {
     }
 
     /// Execute a plan under `SafetyVault` protection and, on non-abort Git error, re-probe
-    /// state and attempt one guarded recovery plan.
+    /// state and attempt a bounded multi-step recovery loop (supporting `Inspect` -> `Plan`).
     pub fn execute_with_recovery(
         &self,
         repo_path: &Path,
@@ -345,7 +348,7 @@ impl TsugiEngine {
             None
         };
 
-        match execute_plan_with_observer(&plan, repo_path, observer) {
+        match execute_plan_with_observer_partial(&plan, repo_path, observer) {
             Ok(executed) => {
                 self.vault.record_execution(
                     &repo_path.to_string_lossy(),
@@ -360,12 +363,14 @@ impl TsugiEngine {
                     snapshot,
                 })
             }
-            Err(TsugiError::ExecutionFailed { cmd: failed_cmd, reason }) if reason == "Aborted by user" => {
+            Err((initial_commands, TsugiError::ExecutionFailed { cmd: failed_cmd, reason }))
+                if reason == "Aborted by user" =>
+            {
                 self.vault.record_execution(
                     &repo_path.to_string_lossy(),
                     user_intent,
                     &plan,
-                    &[],
+                    &initial_commands,
                     false,
                     snapshot.as_ref().map(|s| s.id.as_str()),
                 )?;
@@ -374,39 +379,92 @@ impl TsugiEngine {
                     reason,
                 })
             }
-            Err(TsugiError::ExecutionFailed { cmd: failed_cmd, reason }) => {
+            Err((initial_commands, TsugiError::ExecutionFailed { cmd: failed_cmd, reason })) => {
                 if self.inference.is_ready(&self.config) {
-                    if let Ok(new_state) = self.probe(repo_path) {
-                        let err_obs = vec![AgentObservation {
+                    if let Ok(mut new_state) = self.probe(repo_path) {
+                        let mut err_obs = vec![AgentObservation {
                             cmd: failed_cmd.clone(),
-                            output: format!("FAILED: {reason}"),
-                        }];
-                        if let Ok(AgentDecision::Plan(raw_recovery)) = self.inference.next_agent_step(
-                            &new_state,
-                            &format!("Recover from failed step `{failed_cmd}` while addressing: {user_intent}"),
-                            &err_obs,
-                            &[],
-                            &self.config,
-                        ) {
-                            if let Ok(guarded_recovery) = guardrail::apply_guardrails(raw_recovery, &self.config) {
-                                if let Ok(rec_cmds) = execute_plan_with_observer(&guarded_recovery, repo_path, observer) {
-                                    let mut all_cmds = Vec::new();
-                                    all_cmds.extend(rec_cmds.clone());
-                                    self.vault.record_execution(
-                                        &repo_path.to_string_lossy(),
-                                        user_intent,
-                                        &guarded_recovery,
-                                        &all_cmds,
-                                        true,
-                                        snapshot.as_ref().map(|s| s.id.as_str()),
-                                    )?;
-                                    return Ok(RecoveryExecutionOutcome::Recovered {
-                                        initial_commands: Vec::new(),
-                                        recovery_plan: guarded_recovery,
-                                        recovery_commands: rec_cmds,
-                                        snapshot,
-                                    });
+                            output: format!(
+                                "FAILED: {reason} (prior executed steps: {})",
+                                if initial_commands.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    initial_commands.join(" ; ")
                                 }
+                            ),
+                        }];
+                        let recovery_intent = format!(
+                            "Recover from failed step `{failed_cmd}` while addressing: {user_intent}"
+                        );
+
+                        for _ in 0..3 {
+                            let Ok(decision) = self.inference.next_agent_step(
+                                &new_state,
+                                &recovery_intent,
+                                &err_obs,
+                                &[],
+                                &self.config,
+                            ) else {
+                                break;
+                            };
+
+                            match decision {
+                                AgentDecision::Inspect { cmds, .. } => {
+                                    if cmds.is_empty() {
+                                        break;
+                                    }
+                                    for cmd in cmds.into_iter().take(3) {
+                                        let obs_out = if guardrail::is_read_only_inspection(&cmd) {
+                                            execute_git_command(&cmd, repo_path)
+                                                .map(|o| {
+                                                    let t = o.trim();
+                                                    if t.is_empty() {
+                                                        "(empty)".to_string()
+                                                    } else {
+                                                        t.chars().take(1200).collect()
+                                                    }
+                                                })
+                                                .unwrap_or_else(|e| format!("(failed: {e})"))
+                                        } else {
+                                            "(blocked by read-only inspection guardrail)".to_string()
+                                        };
+                                        err_obs.push(AgentObservation { cmd, output: obs_out });
+                                    }
+                                    if let Ok(reprobed) = self.probe(repo_path) {
+                                        new_state = reprobed;
+                                    }
+                                }
+                                AgentDecision::Plan(raw_recovery) => {
+                                    if let Ok(guarded_recovery) =
+                                        guardrail::apply_guardrails(raw_recovery, &self.config)
+                                    {
+                                        if let Ok(rec_cmds) = execute_plan_with_observer(
+                                            &guarded_recovery,
+                                            repo_path,
+                                            observer,
+                                        ) {
+                                            let mut all_cmds = initial_commands.clone();
+                                            all_cmds.extend(rec_cmds.clone());
+                                            self.vault.record_execution(
+                                                &repo_path.to_string_lossy(),
+                                                user_intent,
+                                                &guarded_recovery,
+                                                &all_cmds,
+                                                true,
+                                                snapshot.as_ref().map(|s| s.id.as_str()),
+                                            )?;
+                                            return Ok(RecoveryExecutionOutcome::Recovered {
+                                                initial_commands,
+                                                recovery_plan: guarded_recovery,
+                                                recovery_commands: rec_cmds,
+                                                snapshot,
+                                            });
+                                        }
+                                    }
+                                    break;
+                                }
+                                AgentDecision::ResolveConflict { .. }
+                                | AgentDecision::AskClarification { .. } => break,
                             }
                         }
                     }
@@ -416,18 +474,18 @@ impl TsugiEngine {
                     &repo_path.to_string_lossy(),
                     user_intent,
                     &plan,
-                    &[],
+                    &initial_commands,
                     false,
                     snapshot.as_ref().map(|s| s.id.as_str()),
                 )?;
                 Ok(RecoveryExecutionOutcome::FailedWithSnapshot {
-                    executed_commands: Vec::new(),
+                    executed_commands: initial_commands,
                     failed_cmd,
                     error: reason,
                     snapshot,
                 })
             }
-            Err(e) => Err(e),
+            Err((_partial, e)) => Err(e),
         }
     }
 
@@ -874,6 +932,85 @@ mod tests {
                 assert!(observations[1].output.contains("blocked by read-only"));
             }
             other => panic!("Expected Ready outcome, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_execute_with_recovery_preserves_partial_commands_and_inspects() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("a.txt");
+        std::fs::write(&file_path, "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let db_path = tmp.path().join("ledger.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+
+        let recovery_plan = ResolutionPlan {
+            root_cause: "Recovered after branch check".to_string(),
+            risk_tier: RiskTier::ReadOnly,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Verify repo state".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.9,
+        };
+
+        let inference = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::Inspect {
+                    thought: "Inspect existing branches".to_string(),
+                    cmds: vec!["git branch -a".to_string()],
+                },
+                AgentDecision::Plan(recovery_plan),
+            ]),
+        );
+
+        let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
+        let failing_plan = ResolutionPlan {
+            root_cause: "Multi-step failing plan".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![
+                crate::types::ExecutionStep {
+                    cmd: "git status".to_string(),
+                    explanation: "First succeeds".to_string(),
+                    requires_confirmation: false,
+                },
+                crate::types::ExecutionStep {
+                    cmd: "git switch nonexistent-branch-xyz".to_string(),
+                    explanation: "Second fails".to_string(),
+                    requires_confirmation: false,
+                },
+            ],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::Tier0,
+            confidence: 1.0,
+        };
+
+        let observer = CapturingObserver::new(true);
+        let outcome = engine
+            .execute_with_recovery(tmp.path(), &failing_plan, "switch branch", &observer)
+            .expect("recovery should succeed");
+
+        match outcome {
+            RecoveryExecutionOutcome::Recovered {
+                initial_commands,
+                recovery_commands,
+                ..
+            } => {
+                assert_eq!(initial_commands, vec!["git status".to_string()]);
+                assert_eq!(recovery_commands, vec!["git status".to_string()]);
+            }
+            other => panic!("Expected Recovered outcome, got {:?}", other),
         }
     }
 }
