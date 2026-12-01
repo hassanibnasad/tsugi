@@ -32,14 +32,13 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         });
     }
 
+    use std::collections::BTreeMap;
+
     let mut doc_files = Vec::new();
     let mut dep_files = Vec::new();
     let mut test_files = Vec::new();
     let mut ci_files = Vec::new();
-    let mut core_files = Vec::new();
-    let mut cli_files = Vec::new();
-    let mut training_files = Vec::new();
-    let mut grammar_files = Vec::new();
+    let mut package_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut other_files = Vec::new();
 
     for f in files {
@@ -52,14 +51,8 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             test_files.push(f.path.clone());
         } else if is_ci_or_infra_file(&p) {
             ci_files.push(f.path.clone());
-        } else if p.starts_with("crates/tsugi-core/") {
-            core_files.push(f.path.clone());
-        } else if p.starts_with("crates/tsugi-cli/") {
-            cli_files.push(f.path.clone());
-        } else if p.starts_with("training/") {
-            training_files.push(f.path.clone());
-        } else if p.starts_with("grammars/") {
-            grammar_files.push(f.path.clone());
+        } else if let Some(pkg) = extract_workspace_package(&p) {
+            package_groups.entry(pkg).or_default().push(f.path.clone());
         } else {
             other_files.push(f.path.clone());
         }
@@ -72,43 +65,13 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
 
     let mut commits = Vec::new();
 
-    if !core_files.is_empty() {
+    for (scope, group_files) in package_groups {
         commits.push(ProposedCommit {
             commit_type: "feat".to_string(),
-            scope: Some("core".to_string()),
-            message: "feat(core): update core engine components".to_string(),
-            explanation: format!("Core engine modifications across {} files", core_files.len()),
-            files: core_files,
-        });
-    }
-
-    if !cli_files.is_empty() {
-        commits.push(ProposedCommit {
-            commit_type: "feat".to_string(),
-            scope: Some("cli".to_string()),
-            message: "feat(cli): update CLI commands and user interfaces".to_string(),
-            explanation: format!("CLI interface updates across {} files", cli_files.len()),
-            files: cli_files,
-        });
-    }
-
-    if !grammar_files.is_empty() {
-        commits.push(ProposedCommit {
-            commit_type: "feat".to_string(),
-            scope: Some("grammar".to_string()),
-            message: "feat(grammar): update inference GBNF grammars".to_string(),
-            explanation: format!("Grammar updates for structured inference ({} files)", grammar_files.len()),
-            files: grammar_files,
-        });
-    }
-
-    if !training_files.is_empty() {
-        commits.push(ProposedCommit {
-            commit_type: "feat".to_string(),
-            scope: Some("training".to_string()),
-            message: "feat(training): update training pipeline and evaluation benchmarks".to_string(),
-            explanation: format!("Training and evaluation assets ({} files)", training_files.len()),
-            files: training_files,
+            scope: Some(scope.clone()),
+            message: format!("feat({scope}): update {scope} module components"),
+            explanation: format!("Changes scoped to {scope} across {} file(s)", group_files.len()),
+            files: group_files,
         });
     }
 
@@ -164,6 +127,29 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
     }
 }
 
+fn extract_workspace_package(p: &str) -> Option<String> {
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() >= 3
+        && matches!(
+            parts[0],
+            "crates" | "packages" | "apps" | "services" | "modules" | "libs"
+        )
+    {
+        let raw = parts[1];
+        let scope = raw.strip_prefix("tsugi-").unwrap_or(raw);
+        if !scope.is_empty() {
+            return Some(scope.to_string());
+        }
+    }
+    if p.starts_with("training/") {
+        return Some("training".to_string());
+    }
+    if p.starts_with("grammars/") {
+        return Some("grammar".to_string());
+    }
+    None
+}
+
 fn categorize_single_file(path_str: &str) -> (String, Option<String>, String) {
     let p = path_str.replace('\\', "/");
     let filename = Path::new(&p).file_name().and_then(|s| s.to_str()).unwrap_or(&p);
@@ -174,10 +160,8 @@ fn categorize_single_file(path_str: &str) -> (String, Option<String>, String) {
         ("chore".to_string(), Some("deps".to_string()), format!("chore(deps): update {filename}"))
     } else if is_test_file(&p) {
         ("test".to_string(), None, format!("test: update {filename}"))
-    } else if p.starts_with("crates/tsugi-core/") {
-        ("feat".to_string(), Some("core".to_string()), format!("feat(core): update {filename}"))
-    } else if p.starts_with("crates/tsugi-cli/") {
-        ("feat".to_string(), Some("cli".to_string()), format!("feat(cli): update {filename}"))
+    } else if let Some(scope) = extract_workspace_package(&p) {
+        ("feat".to_string(), Some(scope.clone()), format!("feat({scope}): update {filename}"))
     } else {
         ("feat".to_string(), None, format!("feat: update {filename}"))
     }
@@ -285,5 +269,16 @@ mod tests {
             mock_file("server/main.go"),
         ];
         assert!(try_partition_changes(&files).is_none());
+    }
+
+    #[test]
+    fn test_generic_monorepo_packages_partitioned() {
+        let files = vec![
+            mock_file("packages/auth/index.ts"),
+            mock_file("services/billing/main.go"),
+            mock_file("docs/api.md"),
+        ];
+        let plan = try_partition_changes(&files).expect("generic monorepo packages should partition");
+        assert_eq!(plan.commits.len(), 3);
     }
 }
