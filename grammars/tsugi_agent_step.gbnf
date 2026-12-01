@@ -1,29 +1,10 @@
 # GBNF grammar for tsugi bounded agentic reasoning step
-root ::= "{" ws
-    "\"action\"" ws ":" ws action-type "," ws
-    "\"thought\"" ws ":" ws string
-    ("," ws "\"inspect_cmds\"" ws ":" ws "[" ws string ("," ws string)* ws "]")?
-    ("," ws "\"conflict_files\"" ws ":" ws "[" ws string ("," ws string)* ws "]")?
-    ("," ws "\"question\"" ws ":" ws string)?
-    ("," ws "\"plan\"" ws ":" ws plan-obj)? ws
-    "}"
-
+root ::= "{" ws "\"action\"" ws ":" ws action-type "," ws "\"thought\"" ws ":" ws string ("," ws "\"inspect_cmds\"" ws ":" ws "[" ws string ("," ws string)* ws "]")? ("," ws "\"conflict_files\"" ws ":" ws "[" ws string ("," ws string)* ws "]")? ("," ws "\"question\"" ws ":" ws string)? ("," ws "\"plan\"" ws ":" ws plan-obj)? ws "}"
 action-type ::= "\"INSPECT\"" | "\"PLAN\"" | "\"RESOLVE_CONFLICT\"" | "\"ASK_CLARIFICATION\""
-
-plan-obj ::= "{" ws
-    "\"root_cause\"" ws ":" ws string "," ws
-    "\"risk_tier\"" ws ":" ws risk-tier "," ws
-    "\"execution_steps\"" ws ":" ws "[" ws step ("," ws step)* ws "]" "," ws
-    "\"rollback_cmd\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws
-    "}"
-
-step ::= "{" ws
-    "\"cmd\"" ws ":" ws string "," ws
-    "\"explanation\"" ws ":" ws string ("," ws "\"requires_confirmation\"" ws ":" ws boolean)? ws
-    "}"
-
+plan-obj ::= "{" ws "\"root_cause\"" ws ":" ws string "," ws "\"risk_tier\"" ws ":" ws risk-tier "," ws "\"execution_steps\"" ws ":" ws "[" ws step ("," ws step)* ws "]" "," ws "\"rollback_cmd\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws "}"
+step ::= "{" ws "\"cmd\"" ws ":" ws string "," ws "\"explanation\"" ws ":" ws string ("," ws "\"requires_confirmation\"" ws ":" ws boolean)? ws "}"
 boolean ::= "true" | "false"
 number ::= [0-9]+ ("." [0-9]+)?
 risk-tier ::= "\"READ_ONLY\"" | "\"MUTATING_SAFE\"" | "\"MUTATING_DANGEROUS\"" | "\"HISTORY_REWRITE\""
-string ::= "\"" ([^"\\] | "\\" .)* "\""
+string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* "\""
 ws ::= [ \t\n]*

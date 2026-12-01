@@ -403,7 +403,7 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
     let pid = child.id();
 
     let start = Instant::now();
-    let max_wait = Duration::from_secs(10);
+    let max_wait = Duration::from_secs(25);
     let mut ready = false;
     while start.elapsed() < max_wait {
         if let Ok(Some(status)) = child.try_wait() {

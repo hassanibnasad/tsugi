@@ -251,6 +251,9 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
         &config::config_dir().join("tsugi_merge.gbnf"),
         engine::TSUGI_MERGE_GBNF,
     )?;
+    tsugi_core::split_inference::ensure_split_grammar_file(
+        &tsugi_core::split_inference::default_split_grammar_path(),
+    )?;
     config.grammar_path = Some(grammar_path);
 
     save_config(&config)?;

@@ -1,9 +1,5 @@
 # GBNF grammar for tsugi 3-way semantic code conflict resolution
-root ::= "{" ws
-    "\"rationale\"" ws ":" ws string "," ws
-    "\"resolved_code\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws
-    "}"
-
+root ::= "{" ws "\"rationale\"" ws ":" ws string "," ws "\"resolved_code\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws "}"
 number ::= [0-9]+ ("." [0-9]+)?
-string ::= "\"" ([^"\\] | "\\" .)* "\""
+string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* "\""
 ws ::= [ \t\n]*

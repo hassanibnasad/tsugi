@@ -705,6 +705,58 @@ pub fn find_llama_server_with_config(config: Option<&TsugiConfig>) -> Result<Pat
     )
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CliCapabilities {
+    single_turn: bool,
+    lookup_ngram_min: bool,
+}
+
+static CLI_CAPS_CACHE: OnceLock<Mutex<Option<(PathBuf, CliCapabilities)>>> = OnceLock::new();
+
+fn detect_cli_capabilities(cli_bin: &Path) -> CliCapabilities {
+    let cache = CLI_CAPS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_path, caps)) = *guard {
+            if cached_path == cli_bin {
+                return caps;
+            }
+        }
+    }
+
+    let mut caps = CliCapabilities::default();
+    if let Ok(out) = Command::new(cli_bin)
+        .arg("--help")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        let help_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        caps.single_turn = help_text.contains("--single-turn");
+        caps.lookup_ngram_min = help_text.contains("--lookup-ngram-min");
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((cli_bin.to_path_buf(), caps));
+    }
+    caps
+}
+
+fn strip_cli_prompt_echo(stdout: &str) -> String {
+    let after_role = match stdout.rfind("<|im_start|>assistant") {
+        Some(idx) => &stdout[idx + "<|im_start|>assistant".len()..],
+        None => stdout,
+    };
+    let cut_idx = ["\n[ Prompt:", "\r\n[ Prompt:", "\nExiting...", "\r\nExiting..."]
+        .iter()
+        .filter_map(|marker| after_role.find(marker))
+        .min()
+        .unwrap_or(after_role.len());
+    after_role[..cut_idx].trim().to_string()
+}
+
 /// Invoke `llama-cli` with optional GBNF grammar constraints and return the raw output.
 fn invoke_llama_cli(
     model_path: &Path,
@@ -717,6 +769,7 @@ fn invoke_llama_cli(
     config: Option<&TsugiConfig>,
 ) -> Result<String, TsugiError> {
     let llama_cli = find_llama_cli_with_config(config)?;
+    let cli_caps = detect_cli_capabilities(&llama_cli);
 
     let mut cmd = Command::new(&llama_cli);
 
@@ -737,6 +790,10 @@ fn invoke_llama_cli(
         .arg("--no-display-prompt") // Don't echo the prompt back
         .arg("--log-disable"); // Suppress llama.cpp logs
 
+    if cli_caps.single_turn {
+        cmd.arg("--single-turn");
+    }
+
     if let Some(g_path) = grammar_path {
         if !g_path.exists() {
             ensure_grammar_content(g_path, TSUGI_PLAN_GBNF)?;
@@ -744,13 +801,13 @@ fn invoke_llama_cli(
         cmd.arg("--grammar-file").arg(g_path);
     }
 
-    // Enable prompt lookup decoding for CPU speedup
-    if prompt_lookup_decoding {
+    // Enable prompt lookup decoding for CPU speedup when supported by the installed llama-cli build
+    if prompt_lookup_decoding && cli_caps.lookup_ngram_min {
         cmd.arg("--lookup-ngram-min").arg("3");
     }
 
-    // Suppress stderr noise from llama.cpp
-    cmd.stderr(std::process::Stdio::null());
+    // Wait on empty stdin and capture stderr for actionable failure messages
+    cmd.stdin(std::process::Stdio::null());
 
     debug!("Invoking: {:?}", cmd);
 
@@ -766,8 +823,8 @@ fn invoke_llama_cli(
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    Ok(stdout.trim().to_string())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(strip_cli_prompt_echo(&stdout))
 }
 
 fn shared_http_client() -> Option<&'static reqwest::blocking::Client> {
@@ -813,6 +870,9 @@ fn try_query_llama_server(
         .ok()?;
 
     if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().unwrap_or_default();
+        warn!("llama-server /completion returned HTTP {}: {}", status, err_body);
         return None;
     }
 
@@ -1075,28 +1135,7 @@ pub fn ensure_grammar_file(path: &Path) -> Result<(), TsugiError> {
 }
 
 /// The GBNF grammar that constrains LLM output to a valid resolution plan JSON.
-pub const TSUGI_PLAN_GBNF: &str = r#"
-root ::= "{" ws
-    "\"root_cause\"" ws ":" ws string "," ws
-    "\"risk_tier\"" ws ":" ws risk-tier "," ws
-    "\"execution_steps\"" ws ":" ws "[" ws step ("," ws step)* ws "]" "," ws
-    "\"rollback_cmd\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws
-    "}"
-
-step ::= "{" ws
-    "\"cmd\"" ws ":" ws string "," ws
-    "\"explanation\"" ws ":" ws string ("," ws "\"requires_confirmation\"" ws ":" ws boolean)? ws
-    "}"
-
-boolean ::= "true" | "false"
-number ::= [0-9]+ ("." [0-9]+)?
-
-risk-tier ::= "\"READ_ONLY\"" | "\"MUTATING_SAFE\"" | "\"MUTATING_DANGEROUS\"" | "\"HISTORY_REWRITE\""
-
-string ::= "\"" ([^"\\] | "\\" .)* "\""
-
-ws ::= [ \t\n]*
-"#;
+pub const TSUGI_PLAN_GBNF: &str = include_str!("../../../grammars/tsugi_plan.gbnf");
 
 #[cfg(test)]
 mod tests {
@@ -1202,5 +1241,33 @@ Done!"#;
 
         ensure_grammar_content(&path, TSUGI_PLAN_GBNF).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), TSUGI_PLAN_GBNF);
+    }
+
+    #[test]
+    fn test_strip_cli_prompt_echo_handles_chatml_and_telemetry() {
+        let noisy = "<|im_start|>user\n{\"ignored\": 1}<|im_end|>\n<|im_start|>assistant\n{\"ok\": true}\n\n[ Prompt: 2.3 t/s | Generation: 7.1 t/s ]\n\nExiting...\n";
+        assert_eq!(strip_cli_prompt_echo(noisy), "{\"ok\": true}");
+        assert_eq!(strip_cli_prompt_echo("  {\"raw\": 2}\n"), "{\"raw\": 2}");
+    }
+
+    #[test]
+    fn test_embedded_gbnf_rules_are_single_line_definitions() {
+        for grammar in [
+            TSUGI_PLAN_GBNF,
+            TSUGI_AGENT_STEP_GBNF,
+            TSUGI_MERGE_GBNF,
+            include_str!("../../../grammars/tsugi_split.gbnf"),
+        ] {
+            for line in grammar.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                assert!(
+                    trimmed.contains("::="),
+                    "Non-comment GBNF line lacks `::=` (llama.cpp rejects multi-line rule continuations): {trimmed}"
+                );
+            }
+        }
     }
 }
