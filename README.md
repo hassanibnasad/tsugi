@@ -24,12 +24,12 @@ Uses libgit2 to inspect `.git/` state directories and produce a compact `RepoSta
 ### Layer 2: Tier-0 Fast-Path Engine (`tier0.rs`)
 Pattern-matches 80+ canonical Git scenarios deterministically in <2ms **without invoking the LLM**. Handles ~80-90% of common developer issues (detached HEADs, diverged remotes, unpushed tracking, submodules, fast-forwards, stashes, and cleanup) with zero memory overhead.
 
-### Layer 3: LLM Inference Engine (`engine.rs`)
-Invokes the local GGUF model via `llama-cli` or local `llama-server` with GBNF grammar constraints for structured JSON output. Supports multi-turn session history in conversational mode and automatically selects model tier based on available system memory.
+### Layer 3: CPU-Tuned Idle-Timeout Daemon & Agentic Loop (`daemon.rs`, `engine.rs`)
+Runs an auto-managed, idle-timeout `llama-server` daemon locally via `mmap` (zero `mlock` memory starvation), physical CPU core thread auto-tuning (`sysinfo`), `q8_0` KV-cache quantization, and `cache_prompt` prefix reuse across turns — shutting down cleanly after 5 minutes of inactivity so idle RAM returns to 0 MB. Uses GBNF grammar constraints (`tsugi_agent_step.gbnf`, `tsugi_plan.gbnf`, `tsugi_split.gbnf`, `tsugi_merge.gbnf`) for bounded `INSPECT` -> `RESOLVE_CONFLICT` -> `PLAN` reasoning and falls back to `llama-cli` if needed.
 
 ### Layer 4: Guardrail + Snapshot + Ledger (`guardrail.rs`, `safety_vault.rs`, `ledger.rs`)
-- **Guardrail**: Intercepts destructive commands, rewrites `--force` to `--force-with-lease`, prevents deletion of protected branches, and flags risky commands for confirmation.
-- **Snapshot**: Creates zero-cost 3-parent shadow backups before every mutation for instant `tsugi undo`.
+- **Guardrail**: Hard-blocks force-push/force-delete on protected branches (`main`, `master`, `release/*` unless `allow_protected_branch_rewrite: true` is configured), rewrites feature-branch `--force` to `--force-with-lease`, blocks non-`git` execution, and requires `--yes --force-dangerous` before auto-confirming `MutatingDangerous` or `HistoryRewrite` plans.
+- **Snapshot**: Creates zero-cost 3-parent shadow backups (plus conflict tree snapshots) before every mutation for instant `tsugi undo`.
 - **Ledger**: SQLite audit trail of every operation for history, rollback safety, and DPO training data.
 
 ## Usage
@@ -68,11 +68,19 @@ tsugi undo
 tsugi split --dry-run                     # Preview proposed commit clusters
 tsugi split                               # Interactive review & progressive commit
 
-# Automated zero-touch setup (downloads llama-cli & verified GGUF into ~/.tsugi/)
+# Automated zero-touch setup (downloads llama-server/llama-cli + Q4_K_M & Qwen3-0.6B fallback into ~/.tsugi/)
 tsugi setup
+tsugi setup --stock                       # Explicitly use stock Qwen2.5-Coder-1.5B-Instruct
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf
 
-# Check system readiness and model status
+# Check system readiness, CPU threading, and daemon status
 tsugi status
+tsugi daemon status
+tsugi daemon stop
+
+# Non-interactive automation (safe commands vs explicit dangerous opt-in)
+tsugi fix --yes "unstage temp.log"
+tsugi fix --yes --force-dangerous "reset hard HEAD~1"
 
 # Install fail-safe Git guard hooks (automatic <15ms snapshots before rebase/merge/checkout)
 tsugi guard install
@@ -96,14 +104,14 @@ tsugi history
 | Disk | 1 GB free | 2 GB free |
 | GPU | Not required | Not required |
 
-The primary model (Qwen2.5-Coder-1.5B, IQ4_XS) uses ~840 MB of RAM during inference and returns 100% of it immediately after. The fallback model (Qwen3-0.6B) uses only ~420 MB.
+The primary model (1.5B `Q4_K_M`) uses ~1.12 GB on disk (~1.3–1.5 GB RAM during active inference with `mmap` + `q8_0` KV-cache quantization) and exits automatically after 5 minutes of idle time. When free RAM drops below 1.2 GB, `tsugi` automatically selects the `Qwen3-0.6B` (`Q4_K_M`, ~397 MB) low-memory fallback.
 
 ## Models
 
-| Model | Quantization | RAM | Speed (i3/i5) | Role |
-|-------|-------------|-----|---------------|------|
-| Qwen2.5-Coder-1.5B-Instruct | IQ4_XS / Q4_K_M | ~840-920 MB | 24-35 tok/s | Primary |
-| Qwen3-0.6B | Q5_K_M | ~420 MB | 50-65 tok/s | Low-memory fallback |
+| Model | Quantization | Size / RAM | Role |
+|-------|-------------|------------|------|
+| tsugi-1.5b / Qwen2.5-Coder-1.5B-Instruct | `Q4_K_M` | ~1.12 GB | Primary (≥ 1.2 GB free RAM) |
+| Qwen3-0.6B | `Q4_K_M` | ~397 MB | Low-memory fallback (< 1.2 GB free RAM) |
 
 ## Building
 
@@ -122,24 +130,32 @@ cp target/release/tsugi ~/.local/bin/
 tsugi/
 ├── Cargo.toml                    # Workspace root
 ├── MODEL_CARD.md                 # Model specifications, safety & benchmarks
+├── .github/workflows/ci.yml      # Cross-platform CI (Windows, Linux, macOS)
 ├── grammars/
-│   └── tsugi_plan.gbnf           # GBNF grammar for constrained LLM output
+│   ├── tsugi_plan.gbnf           # GBNF grammar for resolution plans
+│   ├── tsugi_agent_step.gbnf     # GBNF grammar for INSPECT / RESOLVE_CONFLICT / PLAN steps
+│   ├── tsugi_merge.gbnf          # GBNF grammar for 3-way semantic code merges
+│   └── tsugi_split.gbnf          # GBNF grammar for atomic commit splitting
 ├── crates/
 │   ├── tsugi-core/               # Core library (all 4 layers)
 │   │   └── src/
 │   │       ├── lib.rs            # Module declarations
-│   │       ├── types.rs          # Shared type definitions (RepoState, ConflictHunk, SessionTurn)
-│   │       ├── probe.rs          # Layer 1: Advanced Git state probe (worktrees, submodules, remotes)
+│   │       ├── types.rs          # Shared type definitions (RepoState, ConflictHunk, AgentDecision, TsugiConfig)
+│   │       ├── probe.rs          # Layer 1: Advanced Git state probe (hunks, stage blobs, submodules)
 │   │       ├── tier0.rs          # Layer 2: Deterministic fast-path (80+ canonical patterns)
-│   │       ├── engine.rs         # Layer 3: LLM inference bridge with conversational context
-│   │       ├── guardrail.rs      # Layer 4a: Safety policy engine
+│   │       ├── daemon.rs         # Layer 3a: Idle-timeout CPU-tuned llama-server daemon manager
+│   │       ├── engine.rs         # Layer 3b: LLM inference bridge with KV prefix caching
+│   │       ├── merge_resolver.rs # 3-way semantic conflict synthesizer with diff preview & verify guard
+│   │       ├── guardrail.rs      # Layer 4a: Safety policy engine & protected branch locks
 │   │       ├── safety_vault.rs   # Layer 4b: Unified 3-parent snapshot & audit ledger
-│   │       ├── coordinator.rs    # Deep engine facade
-│   │       ├── config.rs         # Configuration & platform asset resolution
-│   │       ├── executor.rs       # Command executor & observers
+│   │       ├── coordinator.rs    # Deep engine facade (plan_agentic & execute_with_recovery)
+│   │       ├── config.rs         # Configuration & SHA-256 asset resolution
+│   │       ├── executor.rs       # Chain-aware Git command executor & observers
 │   │       ├── formatter.rs      # ANSI terminal & conflict diff formatter
 │   │       ├── explain.rs        # Static & contextual Git command explainer
-│   │       └── log_analysis.rs   # Commit graph intelligence analysis
+│   │       ├── log_analysis.rs   # Commit graph intelligence analysis
+│   │       ├── split_inference.rs# GBNF-constrained commit splitter
+│   │       └── tier0_split.rs    # Repo-agnostic deterministic commit clustering
 │   └── tsugi-cli/                # CLI binary
 │       └── src/
 │           ├── lib.rs            # Clap CLI parser & command routing

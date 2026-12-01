@@ -33,8 +33,18 @@ Adapters:
 ### `InferenceBackend`
 The model execution seam separating resolution reasoning from the physical execution vehicle.
 Adapters:
-- `LlamaCliAdapter`: Invokes the local `llama-cli` process with GBNF grammar constraints.
-- `MockInferenceAdapter`: Returns predetermined plans for offline, hermetic unit/integration tests without requiring model weights.
+- `LlamaCliBackend`: Routes inference through the CPU-tuned idle-timeout `llama-server` daemon (`DaemonManager`) with `cache_prompt` KV prefix reuse, optional OpenAI-compatible HTTP endpoints, or `llama-cli` subprocess fallback.
+- `MockInferenceAdapter`: Returns predetermined plans or scripted `AgentDecision` sequences for offline, hermetic unit/integration tests without requiring model weights.
+
+### `DaemonManager`
+The cross-platform lifecycle manager (`daemon.rs`) orchestrating an on-demand local `llama-server` process via `~/.tsugi/daemon.lock` and `~/.tsugi/daemon.json`. Enforces physical-core threading, `mmap`, `q8_0` KV-cache quantization, automatic low-memory fallback model swapping, and deterministic idle-timeout shutdown.
+
+### `AgentPlanOutcome` & `RecoveryExecutionOutcome`
+Bounded multi-step agent loop outcomes returned by `TsugiEngine::plan_agentic` and `TsugiEngine::execute_with_recovery`:
+- `INSPECT`: Strictly read-only Git queries checked against `guardrail::is_read_only_inspection` before re-probing `RepoState`.
+- `RESOLVE_CONFLICT`: Delegates conflicted paths to `merge_resolver` (`tsugi_merge.gbnf`) using `:1:` base, `:2:` ours, `:3:` theirs index blobs, unified diff preview, and optional post-merge verification command (`conflict_verify_cmd`).
+- `ASK_CLARIFICATION`: Pauses before ambiguous history rewrites or destructive cleanup.
+- `PLAN`: Guardrail-verified `ResolutionPlan` with protected-branch locks (`main`, `master`, `release/*`) and `--yes --force-dangerous` confirmation policy.
 
 ### `ReplSession`
 The conversational co-pilot loop maintaining an in-memory rolling session context window (<2MB RAM) across iterative user turns, enabling interactive clarification and multi-step repair workflows.
