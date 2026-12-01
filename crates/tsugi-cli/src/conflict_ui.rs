@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use tsugi_core::merge_resolver;
-use tsugi_core::types::{ConflictEntry, ExecutionStep, PlanSource, RepoState, ResolutionPlan, RiskTier};
+use tsugi_core::types::{
+    ConflictEntry, ConflictType, ExecutionStep, PlanSource, RepoState, ResolutionPlan, RiskTier,
+};
 use tsugi_core::TsugiEngine;
 
 /// User choice for conflict resolution.
@@ -22,11 +24,39 @@ pub enum ConflictChoice {
     KeepOurs,
     KeepTheirs,
     LetAiResolve,
+    AcceptDeletion,
     Cancel,
 }
 
-/// Prompt the user with a quick-choice resolution menu for a conflicting file.
+/// Prompt the user with a quick-choice resolution menu for a conflicting file
+/// (handling both inline hunk conflicts and DeletedByUs / DeletedByThem tree conflicts).
 pub fn prompt_conflict_resolution(conflict: &ConflictEntry) -> Result<ConflictChoice> {
+    if matches!(
+        conflict.conflict_type,
+        ConflictType::DeletedByUs | ConflictType::DeletedByThem
+    ) && conflict.primary_hunk.is_none()
+    {
+        println!(
+            "\n  {} {} ({})",
+            "Tree Conflict Detected in:".yellow().bold(),
+            conflict.path.white().bold(),
+            conflict.conflict_type.to_string().dimmed()
+        );
+        println!("    {} Keep existing file (`git add`)", "[1]".cyan().bold());
+        println!("    {} Accept deletion (`git rm`)", "[2]".cyan().bold());
+        println!("    {} Skip / Cancel", "[3]".dimmed());
+        print!("\n  Select option [1-3]: ");
+        io::stdout().flush().ok();
+
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        return match input.trim() {
+            "1" => Ok(ConflictChoice::KeepOurs),
+            "2" => Ok(ConflictChoice::AcceptDeletion),
+            _ => Ok(ConflictChoice::Cancel),
+        };
+    }
+
     let hunk_note = if conflict.hunks.len() > 1 {
         format!(" ({} hunks)", conflict.hunks.len())
     } else {
@@ -115,6 +145,32 @@ pub fn resolve_with_checkout(repo_path: &Path, file_path: &str, keep_ours: bool)
     Ok(())
 }
 
+/// Resolve a tree conflict (`DeletedByUs` / `DeletedByThem`) by keeping the file (`git add`)
+/// or accepting the deletion (`git rm`).
+pub fn resolve_tree_conflict(repo_path: &Path, file_path: &str, accept_deletion: bool) -> Result<()> {
+    let args = if accept_deletion {
+        vec!["rm", "--", file_path]
+    } else {
+        vec!["add", "--", file_path]
+    };
+    let out = Command::new("git")
+        .args(&args)
+        .current_dir(repo_path)
+        .output()
+        .with_context(|| format!("Failed to run git {}", args[0]))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("git {} failed for {}: {}", args[0], file_path, stderr);
+    }
+    println!(
+        "\n  {} Resolved tree conflict in {} ({}).",
+        "✔".green().bold(),
+        file_path.white().bold(),
+        if accept_deletion { "removed" } else { "kept and staged" }
+    );
+    Ok(())
+}
+
 /// Synthesize a 3-way AI conflict resolution for a single conflicted file, show diff preview,
 /// confirm with the user, apply (with optional verification command), and stage via `git add`.
 pub fn resolve_single_conflict_with_ai(
@@ -190,6 +246,34 @@ pub fn resolve_single_conflict_with_ai(
     Ok(true)
 }
 
+/// Prompt the user interactively to resolve a single conflict (fallback for hunk or tree conflicts).
+pub fn resolve_interactive_choice(repo_path: &Path, conflict: &ConflictEntry) -> Result<bool> {
+    let is_tree_conflict = matches!(
+        conflict.conflict_type,
+        ConflictType::DeletedByUs | ConflictType::DeletedByThem
+    ) && conflict.primary_hunk.is_none();
+
+    match prompt_conflict_resolution(conflict)? {
+        ConflictChoice::KeepOurs => {
+            if is_tree_conflict {
+                resolve_tree_conflict(repo_path, &conflict.path, false)?;
+            } else {
+                resolve_with_checkout(repo_path, &conflict.path, true)?;
+            }
+            Ok(true)
+        }
+        ConflictChoice::KeepTheirs => {
+            resolve_with_checkout(repo_path, &conflict.path, false)?;
+            Ok(true)
+        }
+        ConflictChoice::AcceptDeletion => {
+            resolve_tree_conflict(repo_path, &conflict.path, true)?;
+            Ok(true)
+        }
+        ConflictChoice::LetAiResolve | ConflictChoice::Cancel => Ok(false),
+    }
+}
+
 /// Resolve all active conflicts in `state` under `SafetyVault` checkpoint protection.
 /// Returns the number of files resolved and staged.
 pub fn resolve_all_conflicts_with_ai(
@@ -228,21 +312,23 @@ pub fn resolve_all_conflicts_with_ai(
             }
         }
 
+        let is_tree_only = matches!(
+            conflict.conflict_type,
+            ConflictType::DeletedByUs | ConflictType::DeletedByThem
+        ) && conflict.primary_hunk.is_none();
+
+        if is_tree_only {
+            if !auto_confirm && resolve_interactive_choice(repo_path, conflict)? {
+                resolved += 1;
+            }
+            continue;
+        }
+
         match resolve_single_conflict_with_ai(engine, repo_path, state, conflict, auto_confirm) {
             Ok(true) => resolved += 1,
             Ok(false) => {
-                if !auto_confirm {
-                    match prompt_conflict_resolution(conflict)? {
-                        ConflictChoice::KeepOurs => {
-                            resolve_with_checkout(repo_path, &conflict.path, true)?;
-                            resolved += 1;
-                        }
-                        ConflictChoice::KeepTheirs => {
-                            resolve_with_checkout(repo_path, &conflict.path, false)?;
-                            resolved += 1;
-                        }
-                        _ => {}
-                    }
+                if !auto_confirm && resolve_interactive_choice(repo_path, conflict)? {
+                    resolved += 1;
                 }
             }
             Err(e) => {
@@ -252,18 +338,8 @@ pub fn resolve_all_conflicts_with_ai(
                     conflict.path.white().bold(),
                     e
                 );
-                if !auto_confirm {
-                    match prompt_conflict_resolution(conflict)? {
-                        ConflictChoice::KeepOurs => {
-                            resolve_with_checkout(repo_path, &conflict.path, true)?;
-                            resolved += 1;
-                        }
-                        ConflictChoice::KeepTheirs => {
-                            resolve_with_checkout(repo_path, &conflict.path, false)?;
-                            resolved += 1;
-                        }
-                        _ => {}
-                    }
+                if !auto_confirm && resolve_interactive_choice(repo_path, conflict)? {
+                    resolved += 1;
                 }
             }
         }

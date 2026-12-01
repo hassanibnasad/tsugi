@@ -75,9 +75,14 @@ struct Cli {
     #[arg(short = 'C', long, global = true)]
     repo: Option<PathBuf>,
 
-    /// Skip all confirmation prompts (use with caution)
+    /// Skip confirmation prompts for safe/read-only steps (does NOT skip dangerous/history-rewrite
+    /// prompts unless `--force-dangerous` is also set)
     #[arg(long, global = true)]
     yes: bool,
+
+    /// Allow `--yes` to also auto-confirm `MutatingDangerous` and `HistoryRewrite` plans
+    #[arg(long, global = true)]
+    force_dangerous: bool,
 
     /// Output in JSON format (for scripting/integration)
     #[arg(long, global = true)]
@@ -126,6 +131,29 @@ enum Commands {
         /// Configure and download the fine-tuned tsugi model preset instead of stock Qwen2.5-Coder
         #[arg(long)]
         finetuned: bool,
+
+        /// Force the stock Qwen2.5-Coder-1.5B-Instruct model preset instead of fine-tuned default
+        #[arg(long)]
+        stock: bool,
+
+        /// Skip downloading the Qwen3-0.6B low-memory fallback model
+        #[arg(long)]
+        skip_fallback: bool,
+    },
+
+    /// Manage the local idle-timeout llama-server inference daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonActions,
+    },
+
+    /// Internal idle watchdog process for auto-managed llama-server
+    #[command(hide = true, name = "daemon-watchdog")]
+    DaemonWatchdog {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        idle_secs: u64,
     },
 
     /// Git Guard safety net: automatic pre-operation snapshots
@@ -199,6 +227,14 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum DaemonActions {
+    /// Inspect local llama-server daemon health, PID, and endpoint
+    Status,
+    /// Stop the running auto-managed llama-server daemon
+    Stop,
+}
+
+#[derive(Subcommand)]
 enum GuardActions {
     /// Install guard hooks into .git/hooks/
     Install {
@@ -239,18 +275,35 @@ pub fn run() {
 
     // Execute the command (defaults to Fix with auto-diagnosis if invoked as bare `tsugi` or `git tsugi`)
     let result = match cli.command {
-        Some(Commands::Fix { intent }) => cmd_fix(&repo_path, &intent.join(" "), cli.yes, cli.json),
+        Some(Commands::Fix { intent }) => {
+            cmd_fix(&repo_path, &intent.join(" "), cli.yes, cli.force_dangerous, cli.json)
+        }
         Some(Commands::Diagnose) => cmd_diagnose(&repo_path, cli.json),
         Some(Commands::Undo) => cmd_undo(&repo_path),
         Some(Commands::History { limit }) => cmd_history(&repo_path, limit),
         Some(Commands::Status) => cmd_status(),
-        Some(Commands::Setup { skip_download, model_path, model_url, finetuned }) => {
-            setup::run_setup(setup::SetupOptions {
-                skip_download,
-                model_path,
-                model_url,
-                use_finetuned: finetuned,
-            })
+        Some(Commands::Setup {
+            skip_download,
+            model_path,
+            model_url,
+            finetuned,
+            stock,
+            skip_fallback,
+        }) => setup::run_setup(setup::SetupOptions {
+            skip_download,
+            model_path,
+            model_url,
+            use_finetuned: finetuned,
+            use_stock: stock,
+            skip_fallback,
+        }),
+        Some(Commands::Daemon { action }) => match action {
+            DaemonActions::Status => cmd_daemon_status(),
+            DaemonActions::Stop => cmd_daemon_stop(),
+        },
+        Some(Commands::DaemonWatchdog { pid, idle_secs }) => {
+            tsugi_core::daemon::run_idle_watchdog(pid, idle_secs);
+            Ok(())
         }
         Some(Commands::Guard { action }) => match action {
             GuardActions::Install { global } => guard::install_hooks(&repo_path, global),
@@ -268,7 +321,7 @@ pub fn run() {
         Some(Commands::Log { limit, analyze }) => cmd_log(&repo_path, limit, analyze),
         None => {
             if cli.json {
-                cmd_fix(&repo_path, "", cli.yes, cli.json)
+                cmd_fix(&repo_path, "", cli.yes, cli.force_dangerous, cli.json)
             } else {
                 cmd_chat(&repo_path)
             }
@@ -285,7 +338,29 @@ pub fn run() {
 // Command Implementations
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_output: bool) -> Result<()> {
+/// Validate whether `--yes` is permitted to auto-confirm a plan without interactive review.
+pub fn validate_auto_confirm_policy(
+    risk_tier: RiskTier,
+    requires_plan_confirm: bool,
+    auto_confirm: bool,
+    force_dangerous: bool,
+) -> Result<()> {
+    if auto_confirm && requires_plan_confirm && !force_dangerous {
+        anyhow::bail!(
+            "Refusing to auto-confirm a {} plan with `--yes` alone. Re-run interactively or pass `--yes --force-dangerous`.",
+            risk_tier
+        );
+    }
+    Ok(())
+}
+
+fn cmd_fix(
+    repo_path: &PathBuf,
+    user_intent: &str,
+    auto_confirm: bool,
+    force_dangerous: bool,
+    json_output: bool,
+) -> Result<()> {
     if !json_output {
         formatter::print_banner();
     }
@@ -301,22 +376,37 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
         formatter::print_diagnosis(&state);
     }
 
-    // Interactive quick-choice conflict resolution menu
+    // Interactive conflict resolution loop covering ALL conflicted files (including tree conflicts)
     let mut resolved_conflicts_first = false;
     if !auto_confirm && !json_output && !state.conflicts.is_empty() {
-        if let Some(conflict) = state.conflicts.iter().find(|c| c.primary_hunk.is_some()) {
+        let initial_conflicts = state.conflicts.clone();
+        let mut resolved_count = 0usize;
+        for conflict in &initial_conflicts {
+            let is_tree_only = matches!(
+                conflict.conflict_type,
+                tsugi_core::types::ConflictType::DeletedByUs
+                    | tsugi_core::types::ConflictType::DeletedByThem
+            ) && conflict.primary_hunk.is_none();
+
             match conflict_ui::prompt_conflict_resolution(conflict)? {
                 conflict_ui::ConflictChoice::KeepOurs => {
-                    conflict_ui::resolve_with_checkout(repo_path, &conflict.path, true)?;
-                    println!("  {} Run 'tsugi' to verify remaining status or continue operation.", "💡".cyan());
-                    return Ok(());
+                    if is_tree_only {
+                        conflict_ui::resolve_tree_conflict(repo_path, &conflict.path, false)?;
+                    } else {
+                        conflict_ui::resolve_with_checkout(repo_path, &conflict.path, true)?;
+                    }
+                    resolved_count += 1;
                 }
                 conflict_ui::ConflictChoice::KeepTheirs => {
                     conflict_ui::resolve_with_checkout(repo_path, &conflict.path, false)?;
-                    println!("  {} Run 'tsugi' to verify remaining status or continue operation.", "💡".cyan());
-                    return Ok(());
+                    resolved_count += 1;
+                }
+                conflict_ui::ConflictChoice::AcceptDeletion => {
+                    conflict_ui::resolve_tree_conflict(repo_path, &conflict.path, true)?;
+                    resolved_count += 1;
                 }
                 conflict_ui::ConflictChoice::LetAiResolve => {
+                    state = engine.probe(repo_path)?;
                     let resolved = conflict_ui::resolve_all_conflicts_with_ai(
                         &engine,
                         repo_path,
@@ -324,17 +414,8 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
                         None,
                         auto_confirm,
                     )?;
-                    state = engine.probe(repo_path)?;
-                    if !state.conflicts.is_empty() {
-                        println!(
-                            "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
-                            "ℹ".cyan(),
-                            resolved,
-                            state.conflicts.len()
-                        );
-                        return Ok(());
-                    }
-                    resolved_conflicts_first = resolved > 0;
+                    resolved_count += resolved;
+                    break;
                 }
                 conflict_ui::ConflictChoice::Cancel => {
                     println!("  {} Conflict resolution cancelled.", "✖".red());
@@ -342,6 +423,18 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
                 }
             }
         }
+
+        state = engine.probe(repo_path)?;
+        if !state.conflicts.is_empty() {
+            println!(
+                "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
+                "ℹ".cyan(),
+                resolved_count,
+                state.conflicts.len()
+            );
+            return Ok(());
+        }
+        resolved_conflicts_first = resolved_count > 0;
     }
 
     let effective_intent = if resolved_conflicts_first && user_intent.trim().is_empty() {
@@ -439,6 +532,7 @@ fn cmd_fix(repo_path: &PathBuf, user_intent: &str, auto_confirm: bool, json_outp
     // For dangerous plans or plans containing dangerous steps, require explicit go-ahead
     let requires_plan_confirm = matches!(plan.risk_tier, RiskTier::MutatingDangerous | RiskTier::HistoryRewrite)
         || plan.execution_steps.iter().any(|s| s.requires_confirmation);
+    validate_auto_confirm_policy(plan.risk_tier, requires_plan_confirm, auto_confirm, force_dangerous)?;
     if requires_plan_confirm && !auto_confirm {
         println!(
             "\n  {} {}",
@@ -591,12 +685,14 @@ fn cmd_history(repo_path: &PathBuf, limit: usize) -> Result<()> {
 
 fn cmd_status() -> Result<()> {
     formatter::print_banner();
+    let cfg = load_config().unwrap_or_default();
 
     match check_setup() {
         SetupStatus::Ready {
             primary_model,
             fallback_model,
             has_llama_cli,
+            has_llama_server,
             server_endpoint,
         } => {
             println!("\n  {} tsugi is fully configured!", "✔".green().bold());
@@ -610,13 +706,25 @@ fn cmd_status() -> Result<()> {
                 println!("  {} Fallback model: {}", "·".dimmed(), path.display());
             }
             println!(
-                "  {} llama-cli: {}",
+                "  {} llama-server / llama-cli: {} / {}",
                 "·".dimmed(),
+                if has_llama_server {
+                    "found".green().to_string()
+                } else {
+                    "not found".yellow().to_string()
+                },
                 if has_llama_cli {
                     "found".green().to_string()
                 } else {
-                    "not found (using llama-server or needs install)".yellow().to_string()
+                    "not found".yellow().to_string()
                 }
+            );
+            println!(
+                "  {} CPU threads: {} (agentic_step_mode={}, kv_quant={})",
+                "·".dimmed(),
+                cfg.n_threads,
+                cfg.agentic_step_mode,
+                cfg.enable_kv_cache_quant
             );
         }
         SetupStatus::NoConfig => {
@@ -631,12 +739,51 @@ fn cmd_status() -> Result<()> {
         }
         SetupStatus::MissingLlamaCli => {
             println!(
-                "\n  {} llama-cli not found. Install llama.cpp or add it to your PATH.",
+                "\n  {} llama-server/llama-cli not found. Run {} to install.",
                 "⚠".yellow(),
+                "tsugi setup".white().bold()
             );
         }
     }
 
+    Ok(())
+}
+
+fn cmd_daemon_status() -> Result<()> {
+    formatter::print_banner();
+    let cfg = load_config().unwrap_or_default();
+    let report = tsugi_core::daemon::daemon_status(&cfg);
+
+    println!("\n  {}", "Inference Daemon Status".white().bold());
+    println!("  {}", "───────────────────────".dimmed());
+    if report.running {
+        println!(
+            "  {} Status:   {}",
+            "✔".green().bold(),
+            if report.healthy { "healthy & warm".green() } else { "starting".yellow() }
+        );
+        if let Some(ep) = report.endpoint {
+            println!("  {} Endpoint: {}", "·".dimmed(), ep.cyan());
+        }
+        if let Some(state) = report.state {
+            println!("  {} PID:      {}", "·".dimmed(), state.pid);
+            println!("  {} Tier:     {:?}", "·".dimmed(), state.tier);
+            println!("  {} Model:    {}", "·".dimmed(), state.model_path.display());
+        }
+    } else {
+        println!("  {} Daemon is currently stopped (0 MB idle RAM).", "ℹ".cyan());
+        println!("    It auto-starts on your next AI-assisted command and exits after {}s idle.", cfg.daemon_idle_timeout_secs);
+    }
+    Ok(())
+}
+
+fn cmd_daemon_stop() -> Result<()> {
+    formatter::print_banner();
+    if tsugi_core::daemon::stop_daemon()? {
+        println!("\n  {} Stopped local llama-server daemon.", "✔".green().bold());
+    } else {
+        println!("\n  {} No managed llama-server daemon is running.", "ℹ".cyan());
+    }
     Ok(())
 }
 
@@ -762,5 +909,20 @@ fn cmd_log(repo_path: &PathBuf, limit: usize, analyze: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_yes_cannot_auto_confirm_dangerous_without_force_dangerous() {
+        assert!(validate_auto_confirm_policy(RiskTier::ReadOnly, false, true, false).is_ok());
+        assert!(validate_auto_confirm_policy(RiskTier::MutatingSafe, false, true, false).is_ok());
+        assert!(validate_auto_confirm_policy(RiskTier::MutatingDangerous, true, true, false).is_err());
+        assert!(validate_auto_confirm_policy(RiskTier::HistoryRewrite, true, true, false).is_err());
+        assert!(validate_auto_confirm_policy(RiskTier::MutatingDangerous, true, true, true).is_ok());
+        assert!(validate_auto_confirm_policy(RiskTier::HistoryRewrite, true, true, true).is_ok());
+    }
 }
 
