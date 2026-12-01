@@ -36,12 +36,30 @@ const TARGET_HOOKS: &[&str] = &[
     "reference-transaction",
 ];
 
-const HOOK_SCRIPT_BODY: &str = r#"# --- TSUGI GUARD HOOK BEGIN ---
-if command -v tsugi >/dev/null 2>&1; then
-    tsugi checkpoint --quiet >/dev/null 2>&1 || true
-fi
-# --- TSUGI GUARD HOOK END ---
-"#;
+fn build_hook_script_body() -> String {
+    let exe_fallback = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+    if let Some(exe) = exe_fallback {
+        format!(
+            "# --- TSUGI GUARD HOOK BEGIN ---\n\
+             if command -v tsugi >/dev/null 2>&1; then\n\
+                 tsugi checkpoint --quiet >/dev/null 2>&1 || true\n\
+             elif [ -x \"{exe}\" ]; then\n\
+                 \"{exe}\" checkpoint --quiet >/dev/null 2>&1 || true\n\
+             fi\n\
+             # --- TSUGI GUARD HOOK END ---\n"
+        )
+    } else {
+        "# --- TSUGI GUARD HOOK BEGIN ---\n\
+         if command -v tsugi >/dev/null 2>&1; then\n\
+             tsugi checkpoint --quiet >/dev/null 2>&1 || true\n\
+         fi\n\
+         # --- TSUGI GUARD HOOK END ---\n"
+            .to_string()
+    }
+}
 
 /// Checkpoint the current repository state silently and quickly (<15ms).
 /// Always exits 0 to never break Git operations.
@@ -175,6 +193,7 @@ fn install_single_hook(hook_file: &Path, hook_name: &str) -> Result<()> {
         );
 
         // Prepend tsugi hook block
+        let hook_body = build_hook_script_body();
         let mut new_content = String::new();
         if content.starts_with("#!") {
             let mut lines = content.lines();
@@ -182,20 +201,21 @@ fn install_single_hook(hook_file: &Path, hook_name: &str) -> Result<()> {
                 new_content.push_str(shebang);
                 new_content.push('\n');
             }
-            new_content.push_str(HOOK_SCRIPT_BODY);
+            new_content.push_str(&hook_body);
             for line in lines {
                 new_content.push_str(line);
                 new_content.push('\n');
             }
         } else {
             new_content.push_str("#!/bin/sh\n");
-            new_content.push_str(HOOK_SCRIPT_BODY);
+            new_content.push_str(&hook_body);
             new_content.push_str(&content);
         }
 
         fs::write(hook_file, new_content)?;
     } else {
-        let full_script = format!("#!/bin/sh\n{HOOK_SCRIPT_BODY}");
+        let hook_body = build_hook_script_body();
+        let full_script = format!("#!/bin/sh\n{hook_body}");
         fs::write(hook_file, full_script)?;
     }
 

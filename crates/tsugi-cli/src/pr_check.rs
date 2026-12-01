@@ -227,20 +227,7 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
 
     if let Ok(out) = diff_output {
         let diff_str = String::from_utf8_lossy(&out.stdout);
-        let secret_patterns = [
-            ("AWS Access Key", "AKIA[0-9A-Z]{16}"),
-            ("GitHub Personal Token", "ghp_"),
-            ("OpenAI / Stripe API Key", "sk-live-"),
-            ("Private Key Header", "-----BEGIN RSA PRIVATE KEY-----"),
-            ("Private Key Header", "-----BEGIN OPENSSH PRIVATE KEY-----"),
-        ];
-
-        let mut detected_secrets = Vec::new();
-        for (name, pat) in secret_patterns {
-            if diff_str.contains(pat) {
-                detected_secrets.push(name);
-            }
-        }
+        let detected_secrets = scan_diff_for_secrets(&diff_str);
 
         if detected_secrets.is_empty() {
             items.push(PrCheckItem {
@@ -262,6 +249,39 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         base_branch,
         items,
     })
+}
+
+/// Detect common secret/credential tokens in unified diff output without regex dependencies.
+pub fn scan_diff_for_secrets(diff_str: &str) -> Vec<&'static str> {
+    let mut detected = Vec::new();
+    let has_aws_key = diff_str.match_indices("AKIA").any(|(idx, _)| {
+        let suffix = &diff_str[idx + 4..];
+        let token_chars: Vec<char> = suffix.chars().take(16).collect();
+        token_chars.len() == 16
+            && token_chars
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    });
+    if has_aws_key {
+        detected.push("AWS Access Key");
+    }
+
+    let prefixes = [
+        ("GitHub Personal Token", "ghp_"),
+        ("GitHub OAuth Token", "gho_"),
+        ("GitHub Fine-Grained Token", "github_pat_"),
+        ("Stripe Live API Key", "sk_live_"),
+        ("API Live Secret Key", "sk-live-"),
+        ("Private Key Header", "-----BEGIN RSA PRIVATE KEY-----"),
+        ("Private Key Header", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+        ("Private Key Header", "-----BEGIN EC PRIVATE KEY-----"),
+    ];
+    for (name, pat) in prefixes {
+        if diff_str.contains(pat) && !detected.contains(&name) {
+            detected.push(name);
+        }
+    }
+    detected
 }
 
 #[cfg(test)]
@@ -300,5 +320,16 @@ mod tests {
             ],
         };
         assert!(!report_fail.is_ready());
+    }
+
+    #[test]
+    fn test_scan_diff_for_secrets_detects_aws_and_github_tokens() {
+        let clean = "+let x = \"AKIA_NOT_A_REAL_KEY\";\n";
+        assert!(scan_diff_for_secrets(clean).is_empty());
+
+        let leaked = "+const AWS_KEY = \"AKIAIOSFODNN7EXAMPLE\";\n+const GH = \"ghp_1234567890abcdef\";\n";
+        let hits = scan_diff_for_secrets(leaked);
+        assert!(hits.contains(&"AWS Access Key"));
+        assert!(hits.contains(&"GitHub Personal Token"));
     }
 }
