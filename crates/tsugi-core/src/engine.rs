@@ -1047,10 +1047,12 @@ fn default_grammar_path() -> PathBuf {
     crate::config::config_dir().join("tsugi_plan.gbnf")
 }
 
-/// Write a GBNF grammar file if it does not yet exist.
+/// Write or update a GBNF grammar file when missing or out of sync with the embedded schema.
 pub fn ensure_grammar_content(path: &Path, content: &str) -> Result<(), TsugiError> {
-    if path.exists() {
-        return Ok(());
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
     }
 
     if let Some(parent) = path.parent() {
@@ -1190,5 +1192,15 @@ Done!"#;
         let plan = backend.generate_plan(&state, "test", &config).unwrap();
         assert_eq!(plan.root_cause, "Mock resolution");
         assert_eq!(plan.risk_tier, RiskTier::MutatingSafe);
+    }
+
+    #[test]
+    fn test_ensure_grammar_content_refreshes_stale_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tsugi_plan.gbnf");
+        std::fs::write(&path, "root ::= \"stale\"").unwrap();
+
+        ensure_grammar_content(&path, TSUGI_PLAN_GBNF).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), TSUGI_PLAN_GBNF);
     }
 }
