@@ -45,6 +45,15 @@ pub fn download_file(
         );
     }
 
+    // Hugging Face Hub LFS endpoints emit the exact SHA-256 in `X-Linked-Etag`
+    let linked_sha = response
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_matches('"').trim().to_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+    let effective_sha = expected_sha256.map(|s| s.trim().to_lowercase()).or(linked_sha);
+
     let total_size = response.content_length().unwrap_or(0);
     let pb = ProgressBar::new(total_size);
     pb.set_style(
@@ -85,10 +94,9 @@ pub fn download_file(
 
     pb.finish_and_clear();
 
-    // Verify SHA-256 hash if expected hash is provided
-    if let Some(expected) = expected_sha256 {
+    // Verify SHA-256 hash if expected hash (or HuggingFace X-Linked-Etag) is available
+    if let Some(expected_clean) = effective_sha {
         let actual_hash = format!("{:x}", hasher.finalize());
-        let expected_clean = expected.trim().to_lowercase();
         debug!("SHA-256 Check: expected={expected_clean}, actual={actual_hash}");
 
         if actual_hash != expected_clean {

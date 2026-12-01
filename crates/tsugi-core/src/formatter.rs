@@ -280,9 +280,9 @@ pub fn print_setup_needed() {
     println!("  tsugi needs a local GGUF model to provide AI-powered resolutions.");
     println!();
     println!("  Run {} to configure:", "tsugi setup".white().bold());
-    println!("    1. Download Qwen2.5-Coder-1.5B-Instruct (IQ4_XS) — ~840 MB");
-    println!("    2. Install llama-cli (inference engine)");
-    println!("    3. Generate the GBNF grammar file");
+    println!("    1. Download Qwen2.5-Coder-1.5B (Q4_K_M) + Qwen3-0.6B fallback");
+    println!("    2. Install llama-server & llama-cli (CPU-tuned daemon)");
+    println!("    3. Generate the GBNF grammar files");
     println!();
     println!(
         "  {} tsugi works without AI for common issues (Tier-0 fast-path).",

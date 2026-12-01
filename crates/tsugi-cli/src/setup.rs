@@ -13,9 +13,10 @@ use colored::Colorize;
 use tsugi_core::{
     config::{
         self, bin_dir, check_setup, get_llama_release_info, load_config, models_dir,
-        save_config, SetupStatus, CUSTOM_FINETUNE_MODEL_FILENAME, CUSTOM_FINETUNE_MODEL_URL,
-        DEFAULT_STOCK_MODEL_FILENAME, DEFAULT_STOCK_MODEL_SHA256, DEFAULT_STOCK_MODEL_URL,
-        LLAMA_CPP_RELEASE_TAG,
+        save_config, SetupStatus, CUSTOM_FINETUNE_MODEL_FILENAME, CUSTOM_FINETUNE_MODEL_SHA256,
+        CUSTOM_FINETUNE_MODEL_URL, DEFAULT_FALLBACK_MODEL_FILENAME, DEFAULT_FALLBACK_MODEL_SHA256,
+        DEFAULT_FALLBACK_MODEL_URL, DEFAULT_STOCK_MODEL_FILENAME, DEFAULT_STOCK_MODEL_SHA256,
+        DEFAULT_STOCK_MODEL_URL, LLAMA_CPP_RELEASE_TAG,
     },
     engine, formatter,
 };
@@ -29,6 +30,8 @@ pub struct SetupOptions {
     pub model_path: Option<PathBuf>,
     pub model_url: Option<String>,
     pub use_finetuned: bool,
+    pub use_stock: bool,
+    pub skip_fallback: bool,
 }
 
 /// Execute the full automated setup wizard.
@@ -42,7 +45,13 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
     println!("\n  {} Inspecting environment...", "1.".cyan().bold());
     let os_name = std::env::consts::OS;
     let arch_name = std::env::consts::ARCH;
-    println!("     · OS / Arch: {} / {}", os_name.white().bold(), arch_name.white().bold());
+    let phys_cores = tsugi_core::types::optimal_cpu_threads();
+    println!(
+        "     · OS / Arch / Cores: {} / {} / {} physical core(s)",
+        os_name.white().bold(),
+        arch_name.white().bold(),
+        phys_cores
+    );
 
     let bin_path = bin_dir();
     let models_path = models_dir();
@@ -51,30 +60,41 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
 
     let mut config = load_config().unwrap_or_default();
 
-    // 2. Resolve or install llama-cli
-    println!("\n  {} Verifying inference engine (llama-cli)...", "2.".cyan().bold());
-    let current_llama = engine::find_llama_cli();
+    // 2. Resolve or install llama-cli & llama-server
+    println!("\n  {} Verifying inference engine (llama-server & llama-cli)...", "2.".cyan().bold());
+    let current_cli = engine::find_llama_cli_with_config(Some(&config));
+    let current_server = engine::find_llama_server_with_config(Some(&config));
 
-    if let Ok(ref path) = current_llama {
+    if let Ok(ref path) = current_cli {
         println!(
             "     {} Found existing llama-cli: {}",
             "✔".green(),
             path.display().to_string().cyan()
         );
         config.llama_cli_path = Some(path.clone());
-    } else if options.skip_download {
+    }
+    if let Ok(ref path) = current_server {
         println!(
-            "     {} Skipping llama-cli download (--skip-download specified)",
+            "     {} Found existing llama-server: {}",
+            "✔".green(),
+            path.display().to_string().cyan()
+        );
+        config.llama_server_path = Some(path.clone());
+    }
+
+    if (current_cli.is_err() || current_server.is_err()) && options.skip_download {
+        println!(
+            "     {} Skipping llama.cpp download (--skip-download specified)",
             "ℹ".yellow()
         );
-    } else {
-        println!("     · llama-cli not detected. Downloading pre-built release...");
+    } else if current_cli.is_err() || current_server.is_err() {
+        println!("     · Missing llama.cpp binary. Downloading pre-built release...");
         if let Some(release_info) = get_llama_release_info(LLAMA_CPP_RELEASE_TAG) {
             let archive_dest = bin_path.join(&release_info.archive_name);
             download_file(
                 &release_info.url,
                 &archive_dest,
-                None,
+                release_info.expected_sha256,
                 &format!("llama.cpp ({})", LLAMA_CPP_RELEASE_TAG),
             )?;
 
@@ -82,20 +102,21 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             extract_archive(&archive_dest, &bin_path, release_info.is_zip)?;
             let _ = fs::remove_file(&archive_dest);
 
-            let expected_bin = bin_path.join(release_info.binary_name);
-            if expected_bin.exists() {
+            if let Some(cli_bin) = engine::find_binary_recursive(&bin_path, &[release_info.binary_name], 4) {
                 println!(
                     "     {} Installed llama-cli: {}",
                     "✔".green().bold(),
-                    expected_bin.display().to_string().cyan()
+                    cli_bin.display().to_string().cyan()
                 );
-                config.llama_cli_path = Some(expected_bin);
-            } else {
+                config.llama_cli_path = Some(cli_bin);
+            }
+            if let Some(srv_bin) = engine::find_binary_recursive(&bin_path, &[release_info.server_binary_name], 4) {
                 println!(
-                    "     {} Extracted archive into {}",
-                    "✔".green(),
-                    bin_path.display()
+                    "     {} Installed llama-server: {}",
+                    "✔".green().bold(),
+                    srv_bin.display().to_string().cyan()
                 );
+                config.llama_server_path = Some(srv_bin);
             }
         } else {
             println!(
@@ -108,8 +129,11 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
         }
     }
 
-    // 3. Resolve or download the GGUF model
-    println!("\n  {} Configuring language model...", "3.".cyan().bold());
+    // 3. Resolve or download the Primary GGUF model
+    println!("\n  {} Configuring primary language model (1.5B Q4_K_M)...", "3.".cyan().bold());
+    let prefer_finetuned =
+        options.use_finetuned || (!options.use_stock && CUSTOM_FINETUNE_MODEL_SHA256.is_some());
+
     if let Some(custom_path) = options.model_path {
         if !custom_path.exists() {
             anyhow::bail!("Specified model path does not exist: {}", custom_path.display());
@@ -121,9 +145,14 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
         );
         config.primary_model_path = Some(custom_path);
         config.use_few_shot_examples = false;
-    } else if options.use_finetuned {
+    } else if prefer_finetuned {
         let target_model_file = models_path.join(CUSTOM_FINETUNE_MODEL_FILENAME);
         let download_url = options.model_url.as_deref().unwrap_or(CUSTOM_FINETUNE_MODEL_URL);
+        let verify_hash = if options.model_url.is_none() {
+            CUSTOM_FINETUNE_MODEL_SHA256
+        } else {
+            None
+        };
         if target_model_file.exists() && fs::metadata(&target_model_file)?.len() > 10_000_000 {
             println!(
                 "     {} Fine-tuned model already present: {}",
@@ -142,7 +171,7 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             download_file(
                 download_url,
                 &target_model_file,
-                None,
+                verify_hash,
                 "tsugi Fine-Tuned GGUF",
             )?;
             config.primary_model_path = Some(target_model_file);
@@ -184,32 +213,73 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
         config.use_few_shot_examples = options.model_url.is_none();
     }
 
-    // 4. Grammar and configuration persistence
-    println!("\n  {} Finalizing grammar & config...", "4.".cyan().bold());
+    // 3b. Resolve or download the low-memory fallback GGUF (Qwen3-0.6B)
+    println!("\n  {} Configuring low-memory fallback model (Qwen3-0.6B)...", "4.".cyan().bold());
+    let fallback_file = models_path.join(DEFAULT_FALLBACK_MODEL_FILENAME);
+    if fallback_file.exists() && fs::metadata(&fallback_file)?.len() > 10_000_000 {
+        println!(
+            "     {} Fallback model already present: {}",
+            "✔".green(),
+            fallback_file.display().to_string().cyan()
+        );
+        config.fallback_model_path = Some(fallback_file);
+    } else if options.skip_download || options.skip_fallback {
+        println!(
+            "     {} Skipping fallback model download",
+            "ℹ".yellow()
+        );
+    } else {
+        println!("     · Downloading Qwen3-0.6B-Q4_K_M (~397 MB) for <1.2 GB RAM fallback...");
+        download_file(
+            DEFAULT_FALLBACK_MODEL_URL,
+            &fallback_file,
+            DEFAULT_FALLBACK_MODEL_SHA256,
+            "Qwen3-0.6B Fallback GGUF",
+        )?;
+        config.fallback_model_path = Some(fallback_file);
+    }
+
+    // 5. Grammar and configuration persistence
+    println!("\n  {} Finalizing grammars & config...", "5.".cyan().bold());
     let grammar_path = config::config_dir().join("tsugi_plan.gbnf");
     engine::ensure_grammar_file(&grammar_path)?;
+    engine::ensure_grammar_content(
+        &config::config_dir().join("tsugi_agent_step.gbnf"),
+        engine::TSUGI_AGENT_STEP_GBNF,
+    )?;
+    engine::ensure_grammar_content(
+        &config::config_dir().join("tsugi_merge.gbnf"),
+        engine::TSUGI_MERGE_GBNF,
+    )?;
     config.grammar_path = Some(grammar_path);
 
     save_config(&config)?;
     println!("     {} Configuration saved successfully.", "✔".green().bold());
 
-    // 5. Final status check
+    // 6. Final status check
     println!("\n  {}", "Verification".white().bold());
     println!("  {}", "────────────".dimmed());
     match check_setup() {
         SetupStatus::Ready {
             primary_model,
+            fallback_model,
             has_llama_cli,
+            has_llama_server,
             ..
         } => {
             println!("\n  {} {}", "✔".green().bold(), "tsugi is 100% configured and ready!".green().bold());
             if let Some(m) = primary_model {
-                println!("    · Model:     {}", m.display().to_string().cyan());
+                println!("    · Primary:   {}", m.display().to_string().cyan());
+            }
+            if let Some(f) = fallback_model {
+                println!("    · Fallback:  {}", f.display().to_string().cyan());
             }
             println!(
-                "    · Inference: {}",
-                if has_llama_cli {
-                    "llama-cli active".green().to_string()
+                "    · Daemon:    {}",
+                if has_llama_server {
+                    "llama-server active (idle-timeout KV-cached)".green().to_string()
+                } else if has_llama_cli {
+                    "llama-cli fallback".yellow().to_string()
                 } else {
                     "pending".yellow().to_string()
                 }
