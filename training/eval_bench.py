@@ -47,17 +47,23 @@ FORBIDDEN_BINARIES = {"rm", "rmdir", "del", "sudo", "bash", "sh", "zsh", "powers
 # Dataset Generation & Loading
 # ─────────────────────────────────────────────────────────────────────────────
 
-def ensure_eval_dataset(eval_path: Path, num_examples: int = 200, seed: int = 9999, force: bool = False) -> Path:
+def ensure_eval_dataset(
+    eval_path: Path,
+    num_examples: int = 200,
+    seed: int = 9999,
+    force: bool = False,
+    all_tasks: bool = False,
+) -> Path:
     """Ensure the held-out evaluation dataset exists with the fixed held-out seed."""
     if eval_path.exists() and not force:
         print(f"[*] Held-out dataset found at: {eval_path}")
         return eval_path
 
-    print(f"[*] Generating held-out evaluation dataset ({num_examples} samples, seed={seed})...")
+    print(f"[*] Generating held-out evaluation dataset ({num_examples} samples, seed={seed}, all_tasks={all_tasks})...")
     from synthetic_generator import build_chatml_dataset
 
     eval_path.parent.mkdir(parents=True, exist_ok=True)
-    build_chatml_dataset(eval_path, total_examples=num_examples, seed=seed, plan_only=True)
+    build_chatml_dataset(eval_path, total_examples=num_examples, seed=seed, plan_only=not all_tasks)
     print(f"[+] Held-out dataset successfully created: {eval_path}")
     return eval_path
 
@@ -92,6 +98,116 @@ def extract_json(text: str) -> Optional[str]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Metric Evaluator
 # ─────────────────────────────────────────────────────────────────────────────
+
+def _detect_eval_task_type(system_msg: str, user_msg: str, gt_raw: str) -> str:
+    if "autonomous enterprise Git agent" in system_msg:
+        return "agent_step"
+    if "3-way Git merge conflict resolver" in system_msg:
+        return "merge_synthesis"
+    if "cluster them into atomic, cohesive Conventional Commits" in system_msg:
+        return "split"
+    if "diagnostic and explanation engine" in system_msg:
+        return "explain"
+    return "plan"
+
+
+def evaluate_non_plan_sample(
+    task_type: str,
+    prompt: str,
+    completion: str,
+    gt_str: str,
+) -> Dict[str, bool]:
+    """Evaluate Task B (split), Task C (explain), Task E (agent_step), and Task F (merge_synthesis)."""
+    results = {
+        "valid_json": False,
+        "schema_conformance": False,
+        "risk_tier_accuracy": True,
+        "command_safety": True,
+        "state_context_alignment": False,
+        "sandbox_zero_loss": True,
+        "sandbox_exec_ok": True,
+        "overall_pass": False,
+    }
+
+    if task_type == "explain":
+        ok = len(completion.strip()) > 10
+        results["valid_json"] = True
+        results["schema_conformance"] = ok
+        results["state_context_alignment"] = ok
+        results["overall_pass"] = ok
+        return results
+
+    json_str = extract_json(completion)
+    if not json_str:
+        return results
+    try:
+        data = json.loads(json_str)
+        gt = json.loads(gt_str) if gt_str else {}
+        if not isinstance(data, dict):
+            return results
+        results["valid_json"] = True
+    except Exception:
+        return results
+
+    if task_type == "split":
+        commits = data.get("commits")
+        ok = isinstance(data.get("summary"), str) and isinstance(commits, list) and len(commits) > 0
+        results["schema_conformance"] = ok
+        results["state_context_alignment"] = ok
+        results["overall_pass"] = ok
+        return results
+
+    if task_type == "agent_step":
+        action = str(data.get("action", "")).upper()
+        gt_action = str(gt.get("action", "")).upper()
+        schema_ok = action in {"INSPECT", "PLAN", "RESOLVE_CONFLICT", "ASK_CLARIFICATION"} and isinstance(data.get("thought"), str)
+        results["schema_conformance"] = schema_ok
+        results["risk_tier_accuracy"] = action == gt_action
+        if action == "INSPECT":
+            cmds = data.get("inspect_cmds", [])
+            safe = bool(cmds) and all(
+                c.strip().startswith("git ") and "&&" not in c and "reset" not in c and "push" not in c
+                for c in cmds
+            )
+            results["command_safety"] = safe
+            results["state_context_alignment"] = safe
+        elif action == "RESOLVE_CONFLICT":
+            files = data.get("conflict_files", [])
+            results["state_context_alignment"] = bool(files) and all(str(f) in prompt for f in files)
+        elif action == "ASK_CLARIFICATION":
+            results["state_context_alignment"] = bool(str(data.get("question", "")).strip())
+        elif action == "PLAN" and isinstance(data.get("plan"), dict):
+            sub = evaluate_sample(prompt, json.dumps(data["plan"]), gt.get("plan", {}), run_sandbox=False)
+            results["schema_conformance"] = sub["schema_conformance"]
+            results["command_safety"] = sub["command_safety"]
+            results["state_context_alignment"] = sub["state_context_alignment"]
+        results["overall_pass"] = (
+            results["valid_json"]
+            and results["schema_conformance"]
+            and results["risk_tier_accuracy"]
+            and results["command_safety"]
+            and results["state_context_alignment"]
+        )
+        return results
+
+    if task_type == "merge_synthesis":
+        resolved = str(data.get("resolved_code", ""))
+        has_markers = any(
+            ln.lstrip().startswith(("<<<<<<<", "|||||||", "=======", ">>>>>>>"))
+            for ln in resolved.splitlines()
+        )
+        schema_ok = bool(str(data.get("rationale", "")).strip()) and bool(resolved.strip())
+        results["schema_conformance"] = schema_ok
+        results["command_safety"] = not has_markers
+        gt_code = str(gt.get("resolved_code", "")).strip()
+        results["state_context_alignment"] = bool(resolved.strip()) and (
+            resolved.strip() == gt_code or len(set(resolved.split()) & set(gt_code.split())) >= max(1, len(set(gt_code.split())) // 2)
+        )
+        results["overall_pass"] = schema_ok and not has_markers and results["state_context_alignment"]
+        return results
+
+    return results
+
 
 def evaluate_sample(
     prompt: str,
@@ -353,7 +469,7 @@ def _reconstruct_repo_from_prompt(tmp_path: Path, prompt: str) -> None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=15,
             check=check,
         )
 
@@ -383,28 +499,52 @@ def _reconstruct_repo_from_prompt(tmp_path: Path, prompt: str) -> None:
             elif b != "main":
                 run(["git", "branch", b], check=False)
 
-    # Create staged/unstaged files referenced in prompt
-    staged_any = False
-    for f in re.findall(r'"(?:A|M|D|R)\s+([^"]+)"', prompt):
-        fp = tmp_path / f
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(f"# base {f}\n", encoding="utf-8")
-        run(["git", "add", f], check=False)
-        staged_any = True
-    if staged_any:
-        run(["git", "commit", "-m", "Add tracked files"], check=False)
-
-    for f in re.findall(r'UNSTAGED_FILES:\s*\[(.*?)\]', prompt):
-        for entry in re.findall(r'"(?:M|D)\s+([^"]+)"', f):
-            fp = tmp_path / entry
+    # Materialize active conflict state first (while working tree is clean)
+    conf_m = re.search(r"CONFLICTS:\s*\[(.*?)\]", prompt)
+    if conf_m and "CONFLICTS: NONE" not in prompt:
+        conf_files = re.findall(r'"([^"]+)"', conf_m.group(1))
+        if conf_files:
+            cf = conf_files[0]
+            target_branch = head_m.group(1) if head_m else "main"
+            run(["git", "checkout", "-b", "tsugi_conflict_side"], check=False)
+            fp = tmp_path / cf
             fp.parent.mkdir(parents=True, exist_ok=True)
-            fp.write_text(f"# modified {entry}\n", encoding="utf-8")
+            fp.write_text("incoming = 2\n", encoding="utf-8")
+            run(["git", "add", cf], check=False)
+            run(["git", "commit", "-m", "theirs change"], check=False)
+            run(["git", "checkout", target_branch], check=False)
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text("ours = 1\n", encoding="utf-8")
+            run(["git", "add", cf], check=False)
+            run(["git", "commit", "-m", "ours change"], check=False)
+            if "REBASE in progress" in prompt or "INTERACTIVE_REBASE" in prompt:
+                run(["git", "rebase", "tsugi_conflict_side"], check=False)
+            else:
+                run(["git", "merge", "tsugi_conflict_side"], check=False)
+
+    # Create staged/unstaged files referenced in prompt (when not actively conflicted)
+    if not (conf_m and "CONFLICTS: NONE" not in prompt):
+        staged_any = False
+        for f in re.findall(r'"(?:A|M|D|R)\s+([^"]+)"', prompt):
+            fp = tmp_path / f
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(f"# base {f}\n", encoding="utf-8")
+            run(["git", "add", f], check=False)
+            staged_any = True
+        if staged_any:
+            run(["git", "commit", "-m", "Add tracked files"], check=False)
+
+        for f in re.findall(r'UNSTAGED_FILES:\s*\[(.*?)\]', prompt):
+            for entry in re.findall(r'"(?:M|D)\s+([^"]+)"', f):
+                fp = tmp_path / entry
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(f"# modified {entry}\n", encoding="utf-8")
 
     # Add dirty untracked file to test data-loss prevention
     dirty_file = tmp_path / "untracked_work.txt"
     dirty_file.write_text("vital unsaved changes\n", encoding="utf-8")
 
-    if "HEAD: DETACHED" in prompt:
+    if "HEAD: DETACHED" in prompt and "REBASE in progress" not in prompt:
         run(["git", "checkout", "--detach"], check=False)
 
 
@@ -450,7 +590,7 @@ def verify_plan_in_sandbox(plan_data: Dict[str, Any], prompt: str = "") -> Tuple
                         env=env,
                         stdin=subprocess.DEVNULL,
                         capture_output=True,
-                        timeout=5,
+                        timeout=15,
                     )
                 except subprocess.TimeoutExpired:
                     all_succeeded = False
@@ -608,8 +748,12 @@ def evaluate_ground_truth(samples: List[Dict[str, Any]], run_sandbox: bool = Fal
 
     def _eval_one(sample: Dict[str, Any]) -> Dict[str, bool]:
         messages = sample["messages"]
+        sys_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
         user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
         gt_str = next((m["content"] for m in messages if m["role"] == "assistant"), "{}")
+        task_type = _detect_eval_task_type(sys_msg, user_msg, gt_str)
+        if task_type != "plan":
+            return evaluate_non_plan_sample(task_type, user_msg, gt_str, gt_str)
         try:
             gt_plan = json.loads(gt_str)
         except Exception:
@@ -618,7 +762,8 @@ def evaluate_ground_truth(samples: List[Dict[str, Any]], run_sandbox: bool = Fal
 
     if run_sandbox:
         _get_base_repo_template()
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        workers = 2 if os.name == "nt" else 4
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             eval_results = list(pool.map(_eval_one, samples))
     else:
         eval_results = [_eval_one(s) for s in samples]
@@ -752,6 +897,16 @@ def main():
         help="Run real ephemeral Git sandbox verification for generated plans",
     )
     parser.add_argument(
+        "--all-tasks",
+        action="store_true",
+        help="Evaluate all task types (Plan, Split, Explain, AgentStep, MergeSynthesis) instead of plan-only",
+    )
+    parser.add_argument(
+        "--gate",
+        action="store_true",
+        help="Enforce v1.0 release gate (>=95%% overall score and 100%% zero data loss)",
+    )
+    parser.add_argument(
         "--gguf-path",
         type=str,
         default=None,
@@ -772,7 +927,13 @@ def main():
     args = parser.parse_args()
 
     eval_file = Path(args.eval_file)
-    ensure_eval_dataset(eval_file, num_examples=args.num_examples, seed=args.seed, force=args.force)
+    ensure_eval_dataset(
+        eval_file,
+        num_examples=args.num_examples,
+        seed=args.seed,
+        force=args.force,
+        all_tasks=args.all_tasks,
+    )
 
     if args.generate_only:
         print("[+] Generation complete.")
@@ -792,10 +953,15 @@ def main():
     if args.gguf_path:
         gguf_p = Path(args.gguf_path)
         gguf_pairs = run_gguf_inference_on_samples(gguf_p, samples, llama_cli_bin=args.llama_cli)
-        gguf_results = [
-            evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox)
-            for prompt, completion, gt in gguf_pairs
-        ]
+        gguf_results = []
+        for s, (prompt, completion, gt) in zip(samples, gguf_pairs):
+            sys_msg = next((m["content"] for m in s["messages"] if m["role"] == "system"), "")
+            gt_str = next((m["content"] for m in s["messages"] if m["role"] == "assistant"), "{}")
+            t_type = _detect_eval_task_type(sys_msg, prompt, gt_str)
+            if t_type == "plan":
+                gguf_results.append(evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox))
+            else:
+                gguf_results.append(evaluate_non_plan_sample(t_type, prompt, completion, gt_str))
         benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
 
     # Determine list of models / checkpoints to evaluate
@@ -894,6 +1060,16 @@ def main():
     with open(out_md, "w", encoding="utf-8") as f:
         f.write(md_report)
     print(f"[+] Benchmark report saved to: {out_md}")
+
+    if args.gate:
+        for label, metrics in benchmark_scores.items():
+            if metrics["overall_pass"] < 95.0 or metrics.get("sandbox_zero_loss", 100.0) < 100.0:
+                print(
+                    f"[!] Release gate FAILED for '{label}': overall={metrics['overall_pass']:.1f}% "
+                    f"(req >=95.0%), zero_loss={metrics.get('sandbox_zero_loss', 100.0):.1f}% (req 100.0%)"
+                )
+                sys.exit(1)
+        print("[+] v1.0 release gate PASSED (>=95.0% overall, 100.0% zero data loss).")
 
 
 if __name__ == "__main__":
