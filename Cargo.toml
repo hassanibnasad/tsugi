@@ -16,10 +16,7 @@ categories = ["command-line-utilities", "development-tools"]
 # Git state inspection (libgit2 bindings)
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 
-# LLM inference (llama.cpp bindings with GBNF grammar support)
-llama-cpp-2 = "0.1"
-
-# System introspection (available RAM check for model tier selection)
+# System introspection (available RAM & physical core count for CPU inference)
 sysinfo = "0.33"
 
 # Local audit ledger
