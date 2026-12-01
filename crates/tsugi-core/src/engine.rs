@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use sysinfo::System;
@@ -96,8 +96,8 @@ impl InferenceBackend for LlamaCliBackend {
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
         has_openai
-            || crate::config::is_llama_server_running(Some("http://127.0.0.1:8089"))
             || crate::config::is_llama_server_running(config.llama_server_url.as_deref())
+            || crate::daemon::daemon_status(config).healthy
             || matches!(crate::config::check_setup(), crate::config::SetupStatus::Ready { .. })
     }
 
@@ -264,6 +264,9 @@ Rules:
 /// GBNF grammar for bounded multi-step agentic decisions.
 pub const TSUGI_AGENT_STEP_GBNF: &str = include_str!("../../../grammars/tsugi_agent_step.gbnf");
 
+/// GBNF grammar for 3-way semantic code conflict resolution.
+pub const TSUGI_MERGE_GBNF: &str = include_str!("../../../grammars/tsugi_merge.gbnf");
+
 /// System prompt for multi-step agentic reasoning (`INSPECT` / `RESOLVE_CONFLICT` / `ASK_CLARIFICATION` / `PLAN`).
 pub const AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional OBSERVATIONS from previous read-only Git inspections, and USER_INTENT.
 Choose the next action as strict JSON:
@@ -382,17 +385,27 @@ pub fn query_llm_with_messages(
     let tier = select_model_tier(config);
     info!("Selected model tier: {:?}", tier);
 
-    // 1. Check local llama-server HTTP endpoint first (configured or ephemeral port 8089)
-    let server_url = config.llama_server_url.as_deref().or_else(|| {
-        if crate::config::is_llama_server_running(Some("http://127.0.0.1:8089")) {
-            Some("http://127.0.0.1:8089")
-        } else {
-            None
+    // 1. Check explicit external llama-server or auto-managed idle-timeout daemon first
+    let managed_url = if config
+        .llama_server_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        config.llama_server_url.clone()
+    } else {
+        match crate::daemon::ensure_daemon_ready(config) {
+            Ok(Some(url)) => Some(url),
+            Ok(None) => None,
+            Err(e) => {
+                warn!("Auto-managed llama-server daemon unavailable ({e}); trying fallback");
+                None
+            }
         }
-    });
+    };
 
     if let Some(server_resp) = try_query_llama_server(
-        server_url,
+        managed_url.as_deref(),
         chatml_prompt,
         grammar_spec.map(|(_, g)| g),
         max_tokens,
@@ -477,7 +490,7 @@ pub fn query_llm_with_messages(
 ///
 /// - If available RAM >= threshold (default 1.2 GB): use Primary (Qwen2.5-Coder-1.5B)
 /// - If available RAM < threshold: use Fallback (Qwen3-0.6B)
-fn select_model_tier(config: &TsugiConfig) -> ModelTier {
+pub fn select_model_tier(config: &TsugiConfig) -> ModelTier {
     let mut sys = System::new();
     sys.refresh_memory();
 
@@ -577,6 +590,93 @@ fn build_prompt_with_history(
 // llama-cli Invocation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Find a binary in `dir` recursively up to `depth` levels.
+pub fn find_binary_recursive(dir: &Path, target_names: &[&str], depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if target_names.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+                    return Some(p);
+                }
+            }
+        } else if p.is_dir() {
+            subdirs.push(p);
+        }
+    }
+    for sub in subdirs {
+        if let Some(found) = find_binary_recursive(&sub, target_names, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_llama_binary(
+    bin_base: &str,
+    explicit: Option<&PathBuf>,
+    err_msg: &str,
+) -> Result<PathBuf, TsugiError> {
+    if let Some(p) = explicit {
+        if p.exists() {
+            return Ok(p.clone());
+        }
+    }
+
+    if let Ok(output) = Command::new(bin_base).arg("--version").output() {
+        if output.status.success() {
+            return Ok(PathBuf::from(bin_base));
+        }
+    }
+
+    let exe_name = format!("{bin_base}.exe");
+    if let Some(tsugi_bin) = dirs::home_dir().map(|h| h.join(".tsugi").join("bin")) {
+        if let Some(found) = find_binary_recursive(&tsugi_bin, &[bin_base, &exe_name], 4) {
+            return Ok(found);
+        }
+    }
+
+    let candidates = vec![
+        dirs::home_dir().map(|h| h.join(".tsugi").join(&exe_name)),
+        dirs::home_dir().map(|h| h.join(".local").join("bin").join(bin_base)),
+        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join(bin_base)),
+        Some(PathBuf::from(format!("/usr/local/bin/{bin_base}"))),
+        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join("Release").join(&exe_name)),
+        dirs::data_local_dir().map(|d| d.join("Microsoft").join("WinGet").join("Links").join(&exe_name)),
+        dirs::data_local_dir().map(|d| d.join("Programs").join("llama.cpp").join(&exe_name)),
+        Some(PathBuf::from(format!("C:\\Program Files\\llama.cpp\\{exe_name}"))),
+    ];
+
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    if let Some(local_app_data) = dirs::data_local_dir() {
+        let winget_packages = local_app_data.join("Microsoft").join("WinGet").join("Packages");
+        if winget_packages.exists() {
+            if let Ok(entries) = std::fs::read_dir(&winget_packages) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() && path.file_name().map(|n| n.to_string_lossy().contains("llamacpp")).unwrap_or(false) {
+                        if let Some(found) = find_binary_recursive(&path, &[bin_base, &exe_name], 3) {
+                            return Ok(found);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Err(TsugiError::ConfigError(err_msg.to_string()))
+}
+
 /// Find the `llama-cli` binary on the system PATH or in common install locations.
 pub fn find_llama_cli() -> Result<PathBuf, TsugiError> {
     find_llama_cli_with_config(None)
@@ -584,116 +684,25 @@ pub fn find_llama_cli() -> Result<PathBuf, TsugiError> {
 
 /// Find the `llama-cli` binary, checking an explicit configured path first.
 pub fn find_llama_cli_with_config(config: Option<&TsugiConfig>) -> Result<PathBuf, TsugiError> {
-    if let Some(cfg) = config {
-        if let Some(ref p) = cfg.llama_cli_path {
-            if p.exists() {
-                return Ok(p.clone());
-            }
-        }
-    }
-
-    // Check PATH first
-    if let Ok(output) = Command::new("llama-cli").arg("--version").output() {
-        if output.status.success() {
-            return Ok(PathBuf::from("llama-cli"));
-        }
-    }
-
-    // Check common install locations
-    let mut candidates = vec![
-        dirs::home_dir().map(|h| h.join(".tsugi").join("bin").join("llama-cli.exe")),
-        dirs::home_dir().map(|h| h.join(".tsugi").join("llama-cli.exe")),
-        dirs::home_dir().map(|h| h.join(".tsugi").join("bin").join("llama-cli")),
-        dirs::home_dir().map(|h| h.join(".local").join("bin").join("llama-cli")),
-        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join("llama-cli")),
-        Some(PathBuf::from("/usr/local/bin/llama-cli")),
-        // Windows paths
-        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join("Release").join("llama-cli.exe")),
-        dirs::data_local_dir().map(|d| d.join("Microsoft").join("WinGet").join("Links").join("llama-cli.exe")),
-        dirs::data_local_dir().map(|d| d.join("Programs").join("llama.cpp").join("llama-cli.exe")),
-        Some(PathBuf::from("C:\\Program Files\\llama.cpp\\llama-cli.exe")),
-    ];
-
-    // Check WinGet Packages directory on Windows
-    if let Some(local_app_data) = dirs::data_local_dir() {
-        let winget_packages = local_app_data.join("Microsoft").join("WinGet").join("Packages");
-        if winget_packages.exists() {
-            if let Ok(entries) = std::fs::read_dir(&winget_packages) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && path.file_name().map(|n| n.to_string_lossy().contains("llamacpp")).unwrap_or(false) {
-                        let direct_exe = path.join("llama-cli.exe");
-                        if direct_exe.exists() {
-                            candidates.push(Some(direct_exe));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for candidate in candidates.into_iter().flatten() {
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    Err(TsugiError::ConfigError(
-        "llama-cli not found. Install llama.cpp or run `tsugi setup` for guided installation.".into(),
-    ))
+    find_llama_binary(
+        "llama-cli",
+        config.and_then(|c| c.llama_cli_path.as_ref()),
+        "llama-cli not found. Install llama.cpp or run `tsugi setup` for guided installation.",
+    )
 }
 
 /// Find the `llama-server` binary on the system PATH or in common install locations.
 pub fn find_llama_server() -> Result<PathBuf, TsugiError> {
-    // Check PATH first
-    if let Ok(output) = Command::new("llama-server").arg("--version").output() {
-        if output.status.success() {
-            return Ok(PathBuf::from("llama-server"));
-        }
-    }
+    find_llama_server_with_config(None)
+}
 
-    // Check common install locations
-    let mut candidates = vec![
-        dirs::home_dir().map(|h| h.join(".tsugi").join("bin").join("llama-server.exe")),
-        dirs::home_dir().map(|h| h.join(".tsugi").join("llama-server.exe")),
-        dirs::home_dir().map(|h| h.join(".tsugi").join("bin").join("llama-server")),
-        dirs::home_dir().map(|h| h.join(".local").join("bin").join("llama-server")),
-        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join("llama-server")),
-        Some(PathBuf::from("/usr/local/bin/llama-server")),
-        // Windows paths
-        dirs::home_dir().map(|h| h.join("llama.cpp").join("build").join("bin").join("Release").join("llama-server.exe")),
-        dirs::data_local_dir().map(|d| d.join("Microsoft").join("WinGet").join("Links").join("llama-server.exe")),
-        dirs::data_local_dir().map(|d| d.join("Programs").join("llama.cpp").join("llama-server.exe")),
-        Some(PathBuf::from("C:\\Program Files\\llama.cpp\\llama-server.exe")),
-    ];
-
-    // Check WinGet Packages directory on Windows
-    if let Some(local_app_data) = dirs::data_local_dir() {
-        let winget_packages = local_app_data.join("Microsoft").join("WinGet").join("Packages");
-        if winget_packages.exists() {
-            if let Ok(entries) = std::fs::read_dir(&winget_packages) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() && path.file_name().map(|n| n.to_string_lossy().contains("llamacpp")).unwrap_or(false) {
-                        let direct_exe = path.join("llama-server.exe");
-                        if direct_exe.exists() {
-                            candidates.push(Some(direct_exe));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for candidate in candidates.into_iter().flatten() {
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    Err(TsugiError::ConfigError(
-        "llama-server not found. Install llama.cpp or ensure llama-server is on PATH.".into(),
-    ))
+/// Find the `llama-server` binary, checking an explicit configured path first.
+pub fn find_llama_server_with_config(config: Option<&TsugiConfig>) -> Result<PathBuf, TsugiError> {
+    find_llama_binary(
+        "llama-server",
+        config.and_then(|c| c.llama_server_path.as_ref()),
+        "llama-server not found. Install llama.cpp or run `tsugi setup` for guided installation.",
+    )
 }
 
 /// Invoke `llama-cli` with optional GBNF grammar constraints and return the raw output.
@@ -761,6 +770,19 @@ fn invoke_llama_cli(
     Ok(stdout.trim().to_string())
 }
 
+fn shared_http_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(500))
+                .timeout(std::time::Duration::from_secs(90))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 /// Attempt to query a configured local llama-server HTTP endpoint.
 fn try_query_llama_server(
     server_url: Option<&str>,
@@ -770,17 +792,14 @@ fn try_query_llama_server(
 ) -> Option<String> {
     let url_str = server_url?.trim().trim_end_matches('/');
     let endpoint = format!("{url_str}/completion");
-
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_millis(300))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .ok()?;
+    let client = shared_http_client()?;
 
     let mut map = serde_json::Map::new();
     map.insert("prompt".to_string(), serde_json::Value::String(prompt.to_string()));
     map.insert("n_predict".to_string(), serde_json::json!(max_tokens));
     map.insert("temperature".to_string(), serde_json::json!(0.1));
+    map.insert("cache_prompt".to_string(), serde_json::json!(true));
+    map.insert("stop".to_string(), serde_json::json!(["<|im_end|>"]));
     if let Some(g) = grammar {
         map.insert("grammar".to_string(), serde_json::Value::String(g.to_string()));
     }
@@ -818,11 +837,8 @@ fn query_openai_compatible(
         format!("{base}/chat/completions")
     };
 
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|e| TsugiError::InferenceError(format!("Failed to build HTTP client: {e}")))?;
+    let client = shared_http_client()
+        .ok_or_else(|| TsugiError::InferenceError("Failed to initialize HTTP client".into()))?;
 
     let model = config
         .openai_model
