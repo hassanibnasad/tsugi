@@ -539,6 +539,76 @@ fn rewrite_push_force_tokens(tokens: &mut Vec<String>) -> bool {
     rewritten
 }
 
+/// Return true if a branch/refspec target refers to a protected branch (`main`, `master`, `release/*`).
+pub fn is_protected_branch_target(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('+');
+    let dest = trimmed.rsplit(':').next().unwrap_or(trimmed);
+    let normalized = dest
+        .strip_prefix("refs/heads/")
+        .or_else(|| dest.strip_prefix("refs/remotes/origin/"))
+        .unwrap_or(dest);
+    normalized == "main" || normalized == "master" || normalized.starts_with("release/")
+}
+
+fn check_protected_branch_mutation(
+    tokens: &[String],
+    full_cmd: &str,
+    config: &TsugiConfig,
+) -> Result<(), TsugiError> {
+    if config.allow_protected_branch_rewrite {
+        return Ok(());
+    }
+    let Some((subcmd, args)) = extract_git_subcommand(tokens) else {
+        return Ok(());
+    };
+    match subcmd {
+        "push" => {
+            let is_force = args.iter().any(|t| {
+                t == "--force"
+                    || t == "-f"
+                    || t == "--force-with-lease"
+                    || (t.starts_with('+') && t.len() > 1 && !t.starts_with("++"))
+            });
+            let is_delete = args.iter().any(|t| t == "--delete" || (t.starts_with(':') && t.len() > 1));
+            if is_force || is_delete {
+                // Inspect positional args (skipping remote name if first non-flag arg is a remote like origin)
+                let positional: Vec<&str> = args
+                    .iter()
+                    .filter(|t| !t.starts_with('-') || t.starts_with(':'))
+                    .map(|s| s.as_str())
+                    .collect();
+                let refspecs = if positional.len() > 1 {
+                    &positional[1..]
+                } else {
+                    positional.as_slice()
+                };
+                if refspecs.iter().any(|r| is_protected_branch_target(r)) {
+                    return Err(TsugiError::PolicyViolation(format!(
+                        "Command '{}' was blocked: force-pushing or deleting protected branches (main, master, release/*) is disabled by default. Set `allow_protected_branch_rewrite: true` in ~/.tsugi/config.json to override.",
+                        full_cmd
+                    )));
+                }
+            }
+        }
+        "branch" => {
+            let is_force_delete_or_move = args.iter().any(|t| t == "-D" || t == "-f" || t == "--force");
+            if is_force_delete_or_move
+                && args
+                    .iter()
+                    .filter(|t| !t.starts_with('-'))
+                    .any(|b| is_protected_branch_target(b))
+            {
+                return Err(TsugiError::PolicyViolation(format!(
+                    "Command '{}' was blocked: force-deleting or force-moving protected branches (main, master, release/*) is disabled by default.",
+                    full_cmd
+                )));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Guard and normalize a single command string (which may contain `&&`-chained `git` segments).
 fn validate_and_rewrite_command(
     cmd: &str,
@@ -554,6 +624,7 @@ fn validate_and_rewrite_command(
         if rewrite_push_force_tokens(seg_tokens) {
             notes.push("[GUARDRAIL: Replaced force-push with --force-with-lease to protect shared history]".to_string());
         }
+        check_protected_branch_mutation(seg_tokens, cmd, config)?;
 
         let (derived_tier, req_confirm, reason) = derive_command_risk(seg_tokens);
         if derived_tier.as_u8() > highest_risk.as_u8() {
@@ -822,12 +893,37 @@ mod tests {
     fn test_push_plus_refspec_rewritten_and_escalates() {
         let mut plan = test_plan(vec![test_step("git push origin +main")]);
         plan.risk_tier = RiskTier::MutatingSafe;
-        let config = TsugiConfig::default();
+        let mut config = TsugiConfig::default();
+        config.allow_protected_branch_rewrite = true;
         let result = apply_guardrails(plan, &config).unwrap();
         assert_eq!(result.risk_tier, RiskTier::HistoryRewrite);
         assert!(result.execution_steps[0].cmd.contains("--force-with-lease"));
         assert!(!result.execution_steps[0].cmd.contains("+main"));
         assert!(result.execution_steps[0].requires_confirmation);
+    }
+
+    #[test]
+    fn test_protected_branches_blocked_by_default() {
+        let config = TsugiConfig::default();
+        for blocked in [
+            "git push --force origin main",
+            "git push --force-with-lease origin master",
+            "git push --force-with-lease origin release/v1.0",
+            "git push origin :main",
+            "git push origin --delete master",
+            "git branch -D main",
+        ] {
+            let plan = test_plan(vec![test_step(blocked)]);
+            assert!(
+                matches!(apply_guardrails(plan, &config), Err(TsugiError::PolicyViolation(_))),
+                "expected `{blocked}` to be hard-blocked by default"
+            );
+        }
+
+        // Feature branch whose name merely contains 'main' stays allowed with --force-with-lease
+        let feat_plan = test_plan(vec![test_step("git push --force origin feature/main")]);
+        let guarded = apply_guardrails(feat_plan, &config).unwrap();
+        assert!(guarded.execution_steps[0].cmd.contains("--force-with-lease"));
     }
 
     #[test]
