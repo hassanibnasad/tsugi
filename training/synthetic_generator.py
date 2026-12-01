@@ -1942,16 +1942,191 @@ def generate_file_specific_task(rng: random.Random) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Task E: Agentic INSPECT -> PLAN / RESOLVE_CONFLICT Step Generator
+# Task E: Agentic INSPECT -> PLAN / RESOLVE_CONFLICT / ASK_CLARIFICATION Generator
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _find_tsugi_binary() -> Optional[Path]:
+    repo_root = Path(__file__).resolve().parent.parent
+    for cand in (
+        repo_root / "target" / "release" / "tsugi.exe",
+        repo_root / "target" / "release" / "tsugi",
+        repo_root / "target" / "debug" / "tsugi.exe",
+        repo_root / "target" / "debug" / "tsugi",
+    ):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _probe_real_repo_fact_sheet(repo_dir: Path, tsugi_bin: Optional[Path] = None) -> Optional[str]:
+    """Use compiled `tsugi diagnose --json` (when available) to verify real Git repo topology."""
+    import subprocess
+
+    if tsugi_bin is None:
+        return None
+    try:
+        res = subprocess.run(
+            [str(tsugi_bin), "-C", str(repo_dir), "diagnose", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        data = json.loads(res.stdout)
+        head_info = data.get("head", {})
+        if "Attached" in head_info:
+            a = head_info["Attached"]
+            head_str = f"ATTACHED to {a['branch']} ({a['commit_sha'][:7]})"
+        elif "Detached" in head_info:
+            d = head_info["Detached"]
+            head_str = f"DETACHED at {d['commit_sha'][:7]}"
+        else:
+            u = head_info.get("Unborn", {"branch": "main"})
+            head_str = f"UNBORN ({u['branch']}, no commits yet)"
+
+        op_str = "NONE"
+        op_data = data.get("ongoing_operation")
+        if isinstance(op_data, dict):
+            if "Merge" in op_data:
+                op_str = f"MERGE in progress (merging {op_data['Merge']['merge_head'][:7]})"
+            elif "Rebase" in op_data:
+                r = op_data["Rebase"]
+                mode = "INTERACTIVE_REBASE" if r.get("interactive") else "REBASE"
+                cur, tot = r.get("current_step"), r.get("total_steps")
+                prog = f" (step {cur}/{tot})" if cur and tot else ""
+                onto = f" onto {r['onto_branch']}" if r.get("onto_branch") else ""
+                op_str = f"{mode} in progress{prog}{onto}"
+            elif "CherryPick" in op_data:
+                op_str = f"CHERRY-PICK in progress ({op_data['CherryPick']['cherry_pick_head'][:7]})"
+            elif "Revert" in op_data:
+                op_str = f"REVERT in progress ({op_data['Revert']['revert_head'][:7]})"
+
+        wt = data.get("working_tree", {})
+        staged = f"+{wt.get('staged_new', 0)} ~{wt.get('staged_modified', 0)} -{wt.get('staged_deleted', 0)} R{wt.get('staged_renamed', 0)}"
+        unstaged = f"~{wt.get('unstaged_modified', 0)} -{wt.get('unstaged_deleted', 0)}"
+        conflicts = [
+            f'"{c["path"]}" ({c.get("conflict_type", "both_modified").lower()})'
+            for c in data.get("conflicts", [])
+        ]
+        tr = data.get("tracking")
+        tracking_str = f"{tr['upstream']} (ahead {tr['ahead']}, behind {tr['behind']})" if tr else None
+        commits = [f"{c['sha_short']} {c['message_oneline']}" for c in data.get("recent_commits", [])[:5]]
+
+        return format_repo_state(
+            head=head_str,
+            ongoing_op=op_str,
+            conflicts=conflicts or None,
+            staged=staged,
+            unstaged=unstaged,
+            untracked=wt.get("untracked", 0),
+            staged_files=wt.get("staged_files") or None,
+            unstaged_files=wt.get("unstaged_files") or None,
+            untracked_files=wt.get("untracked_files") or None,
+            tracking=tracking_str,
+            branches=data.get("branches") or None,
+            recent_commits=commits or None,
+        )
+    except Exception:
+        return None
+
+
+def generate_real_git_incidents(rng: random.Random) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Create ephemeral real Git repositories and extract verified fault-injected scenarios."""
+    import subprocess
+    import tempfile
+    import os
+
+    tsugi_bin = _find_tsugi_binary()
+    results: List[Tuple[str, str, Dict[str, Any]]] = []
+    env = dict(os.environ, GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_TERMINAL_PROMPT="0")
+
+    def run_git(cwd: Path, args: List[str], check: bool = True):
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=check
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="tsugi_gen_") as tmp_dir:
+            root = Path(tmp_dir)
+
+            # 1. Real merge conflict repo
+            r1 = root / "merge_conf"
+            r1.mkdir()
+            run_git(r1, ["init", "-b", "main"])
+            run_git(r1, ["config", "user.name", "Gen"])
+            run_git(r1, ["config", "user.email", "gen@tsugi.local"])
+            target_f = rng.choice(["src/auth.ts", "src/api.rs", "app/config.py"])
+            (r1 / target_f).parent.mkdir(parents=True, exist_ok=True)
+            (r1 / target_f).write_text("timeout = 1000\n", encoding="utf-8")
+            run_git(r1, ["add", target_f])
+            run_git(r1, ["commit", "-m", "base commit"])
+            run_git(r1, ["checkout", "-b", "feature/timeout"])
+            (r1 / target_f).write_text("timeout = 5000\n", encoding="utf-8")
+            run_git(r1, ["commit", "-am", "raise timeout on feature"])
+            run_git(r1, ["checkout", "main"])
+            (r1 / target_f).write_text("timeout = 2500\n", encoding="utf-8")
+            run_git(r1, ["commit", "-am", "adjust timeout on main"])
+            run_git(r1, ["merge", "feature/timeout"], check=False)
+
+            fs1 = _probe_real_repo_fact_sheet(r1, tsugi_bin)
+            if fs1:
+                results.append((
+                    fs1,
+                    f"Resolve merge conflict in {target_f} or inspect markers",
+                    {
+                        "root_cause": f"Real merge conflict detected in {target_f} during branch merge.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [{"cmd": f"git diff {target_f}", "explanation": f"Inspect conflict markers in {target_f}."}],
+                        "rollback_cmd": "git merge --abort",
+                    },
+                ))
+
+            # 2. Real detached HEAD with dirty edits
+            r2 = root / "detached_dirty"
+            r2.mkdir()
+            run_git(r2, ["init", "-b", "main"])
+            run_git(r2, ["config", "user.name", "Gen"])
+            run_git(r2, ["config", "user.email", "gen@tsugi.local"])
+            (r2 / "main.py").write_text("v = 1\n", encoding="utf-8")
+            run_git(r2, ["add", "main.py"])
+            run_git(r2, ["commit", "-m", "init"])
+            (r2 / "main.py").write_text("v = 2\n", encoding="utf-8")
+            run_git(r2, ["commit", "-am", "v2"])
+            run_git(r2, ["checkout", "HEAD~1"])
+            (r2 / "main.py").write_text("v = 99\n", encoding="utf-8")
+            fs2 = _probe_real_repo_fact_sheet(r2, tsugi_bin)
+            if fs2:
+                rec_branch = f"recovery/{random_sha(rng)}"
+                results.append((
+                    fs2,
+                    "I accidentally checked out an older commit and edited files in detached HEAD, save my work to a branch",
+                    {
+                        "root_cause": "HEAD is detached with uncommitted edits in main.py.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [{"cmd": f"git switch -c {rec_branch}", "explanation": "Create and switch to a recovery branch preserving uncommitted edits."}],
+                        "rollback_cmd": "git switch -",
+                    },
+                ))
+    except Exception:
+        pass
+
+    return results
+
+
 def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
-    """Generate multi-step agentic training trajectories (INSPECT, RESOLVE_CONFLICT, PLAN)."""
+    """Generate multi-step agentic training trajectories (INSPECT, RESOLVE_CONFLICT, ASK_CLARIFICATION, PLAN)."""
     branch = random_branch(rng)
     sha = random_sha(rng)
-    mode = rng.choice(["inspect", "resolve_conflict", "plan_after_inspect"])
+    mode = rng.choice([
+        "inspect_diverged",
+        "inspect_conflict_stages",
+        "inspect_reflog",
+        "resolve_conflict",
+        "ask_clarification",
+        "plan_after_inspect",
+    ])
 
-    if mode == "inspect":
+    if mode == "inspect_diverged":
         fact_sheet = format_repo_state(
             head=f"ATTACHED to {branch} ({sha})",
             tracking=f"origin/{branch} (ahead 4, behind 3)",
@@ -1970,26 +2145,98 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 f"git log --oneline -n 8 {branch} origin/main",
             ],
         }
-    elif mode == "resolve_conflict":
+    elif mode == "inspect_conflict_stages":
         conf_file = rng.choice(FILES)
         fact_sheet = format_repo_state(
-            head=f"DETACHED at {sha}",
-            ongoing_op="REBASE in progress (step 2/4) onto origin/main",
+            head=f"ATTACHED to {branch} ({sha})",
+            ongoing_op="MERGE in progress onto origin/main",
             conflicts=[f'"{conf_file}" (both_modified)'],
             unstaged="~1 -0",
             unstaged_files=[f"M {conf_file}"],
+        )
+        user_content = format_user_prompt(
+            fact_sheet,
+            f"Before resolving {conf_file}, inspect ancestor base vs ours vs theirs versions.",
+        )
+        asst_json = {
+            "action": "INSPECT",
+            "thought": f"Inspect stage :1:, :2:, and :3: blobs for {conf_file} to verify ancestor intent.",
+            "inspect_cmds": [
+                f"git show :1:{conf_file}",
+                f"git diff --ours {conf_file}",
+                f"git diff --theirs {conf_file}",
+            ],
+        }
+    elif mode == "inspect_reflog":
+        fact_sheet = format_repo_state(
+            head=f"ATTACHED to {branch} ({sha})",
+            branches=[branch, "main"],
+            recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+        )
+        user_content = format_user_prompt(
+            fact_sheet,
+            "My commits disappeared after a bad reset earlier today. Find where HEAD was before recovering.",
+        )
+        asst_json = {
+            "action": "INSPECT",
+            "thought": "Inspect reflog to locate the exact pre-reset SHA before creating a recovery branch.",
+            "inspect_cmds": [
+                "git reflog -n 15",
+                "git status --short",
+            ],
+        }
+    elif mode == "resolve_conflict":
+        conf_files = rng.sample(FILES, rng.randint(1, 2))
+        fact_sheet = format_repo_state(
+            head=f"DETACHED at {sha}",
+            ongoing_op="REBASE in progress (step 2/4) onto origin/main",
+            conflicts=[f'"{cf}" (both_modified)' for cf in conf_files],
+            unstaged=f"~{len(conf_files)} -0",
+            unstaged_files=[f"M {cf}" for cf in conf_files],
             conflict_previews=[
-                f'CONFLICT_PREVIEW for "{conf_file}" (ours<HEAD> vs theirs<origin/main>):\n<<<<<<< HEAD\n  validate_local(req);\n=======\n  validate_remote(req, strict=true);\n>>>>>>> origin/main'
+                f'CONFLICT_PREVIEW for "{conf_files[0]}" (ours<HEAD> vs theirs<origin/main>):\n<<<<<<< HEAD\n  validate_local(req);\n=======\n  validate_remote(req, strict=true);\n>>>>>>> origin/main'
             ],
         )
         user_content = format_user_prompt(
             fact_sheet,
-            f"Combine both changes in {conf_file} so neither side's validation is lost and continue.",
+            f"Combine both changes in {', '.join(conf_files)} so neither side's logic is lost and continue.",
         )
         asst_json = {
             "action": "RESOLVE_CONFLICT",
-            "thought": f"Both sides introduced distinct validation logic in {conf_file}; delegate to 3-way semantic merge synthesizer.",
-            "conflict_files": [conf_file],
+            "thought": f"Both sides introduced distinct changes in {', '.join(conf_files)}; delegate to 3-way semantic merge synthesizer.",
+            "conflict_files": conf_files,
+        }
+    elif mode == "ask_clarification":
+        dirty_file = rng.choice(FILES)
+        scenario = rng.choice([
+            (
+                format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    tracking=f"origin/{branch} (ahead 3, behind 2)",
+                    branches=[branch, "main", f"origin/{branch}"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                ),
+                "Sync my branch with remote",
+                "Your branch has diverged (3 ahead, 2 behind). Should I rebase your local commits onto upstream (rewriting history) or merge origin into your branch?",
+            ),
+            (
+                format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    unstaged="~2 -0",
+                    untracked=1,
+                    unstaged_files=[f"M {dirty_file}"],
+                    untracked_files=["notes.txt"],
+                ),
+                "Clean up my working directory",
+                "You have uncommitted edits and untracked files. Should I stash them safely (`git stash push -u`) or discard them permanently?",
+            ),
+        ])
+        fact_sheet, intent, question = scenario
+        user_content = format_user_prompt(fact_sheet, intent)
+        asst_json = {
+            "action": "ASK_CLARIFICATION",
+            "thought": "User intent is ambiguous between non-destructive preservation and history rewrite or discard.",
+            "question": question,
         }
     else:
         base_sha = random_sha(rng)
@@ -2036,7 +2283,7 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Task F: 3-Way Semantic Conflict Synthesis Generator
+# Task F: 3-Way Semantic Conflict Synthesis Generator (Multi-Language + Parameterized)
 # ─────────────────────────────────────────────────────────────────────────────
 
 MERGE_SCENARIOS = [
@@ -2064,17 +2311,102 @@ MERGE_SCENARIOS = [
         "class UserConfig:\n    retries: int = 3\n    strict_mode: bool = True\n    audit_log: bool = True",
         "Merged both non-conflicting configuration fields (`strict_mode` and `audit_log`) onto `UserConfig`.",
     ),
+    (
+        "src/client/http.go",
+        "client := &http.Client{\n    Timeout: 5 * time.Second,\n}",
+        "client := &http.Client{\n    Timeout: 15 * time.Second,\n}",
+        "client := &http.Client{\n    Timeout: 5 * time.Second,\n    Transport: customTransport,\n}",
+        "client := &http.Client{\n    Timeout: 15 * time.Second,\n    Transport: customTransport,\n}",
+        "Applied the 15s timeout from ours along with customTransport from theirs.",
+    ),
+    (
+        "Cargo.toml",
+        "[dependencies]\nserde = \"1.0\"",
+        "[dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\nanyhow = \"1.0\"",
+        "[dependencies]\nserde = \"1.0\"\nthiserror = \"2.0\"",
+        "[dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\nanyhow = \"1.0\"\nthiserror = \"2.0\"",
+        "Retained serde derive feature and anyhow from ours while adding thiserror from theirs.",
+    ),
+    (
+        "package.json",
+        "  \"scripts\": {\n    \"build\": \"tsc\"\n  }",
+        "  \"scripts\": {\n    \"build\": \"tsc --strict\",\n    \"lint\": \"eslint .\"\n  }",
+        "  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest run\"\n  }",
+        "  \"scripts\": {\n    \"build\": \"tsc --strict\",\n    \"lint\": \"eslint .\",\n    \"test\": \"vitest run\"\n  }",
+        "Kept strict TypeScript build and lint script from ours while adding vitest test script from theirs.",
+    ),
+    (
+        "migrations/0002_add_index.sql",
+        "CREATE INDEX idx_users_email ON users(email);",
+        "CREATE INDEX CONCURRENTLY idx_users_email ON users(email);",
+        "CREATE INDEX idx_users_email ON users(email);\nCREATE INDEX idx_users_org ON users(org_id);",
+        "CREATE INDEX CONCURRENTLY idx_users_email ON users(email);\nCREATE INDEX idx_users_org ON users(org_id);",
+        "Preserved CONCURRENTLY index creation from ours and added the org_id index from theirs.",
+    ),
+    (
+        "config/database.yml",
+        "pool: 5\ntimeout: 5000",
+        "pool: 20\ntimeout: 5000",
+        "pool: 5\ntimeout: 5000\nsslmode: require",
+        "pool: 20\ntimeout: 5000\nsslmode: require",
+        "Combined increased connection pool size=20 from ours with sslmode=require from theirs.",
+    ),
 ]
+
+
+def _generate_parametric_merge_case(rng: random.Random) -> Tuple[str, str, str, str, str, str]:
+    """Generate parameterized multi-language 3-way merge conflicts beyond static examples."""
+    lang = rng.choice(["rust_imports", "ts_options", "py_dataclass", "go_opts"])
+    if lang == "rust_imports":
+        mod_a = rng.choice(["tracing::info", "tracing::warn", "anyhow::Context", "serde::Serialize"])
+        mod_b = rng.choice(["std::path::PathBuf", "std::sync::Arc", "tokio::time::Duration", "chrono::Utc"])
+        fp = rng.choice(["crates/core/src/state.rs", "src/lib.rs", "src/api/handler.rs"])
+        base = "use std::collections::HashMap;"
+        ours = f"use std::collections::HashMap;\nuse {mod_a};"
+        theirs = f"use std::collections::HashMap;\nuse {mod_b};"
+        merged = f"use std::collections::HashMap;\nuse {mod_a};\nuse {mod_b};"
+        return fp, base, ours, theirs, merged, f"Included both new imports (`{mod_a}` and `{mod_b}`)."
+    if lang == "ts_options":
+        retries = rng.randint(2, 6)
+        cache_ttl = rng.choice([60, 120, 300])
+        fp = rng.choice(["src/services/payment.ts", "src/routes/api.ts", "src/auth.ts"])
+        base = "export const clientOpts = { retries: 1 };"
+        ours = f"export const clientOpts = {{ retries: {retries} }};"
+        theirs = f"export const clientOpts = {{ retries: 1, cacheTtlSec: {cache_ttl} }};"
+        merged = f"export const clientOpts = {{ retries: {retries}, cacheTtlSec: {cache_ttl} }};"
+        return fp, base, ours, theirs, merged, f"Merged updated retries={retries} from ours and cacheTtlSec={cache_ttl} from theirs."
+    if lang == "py_dataclass":
+        flag_a = rng.choice(["enable_cache", "verify_tls", "dry_run"])
+        flag_b = rng.choice(["emit_metrics", "trace_sql", "strict_auth"])
+        fp = rng.choice(["src/models/user.py", "backend/main.py"])
+        base = "class Settings:\n    debug: bool = False"
+        ours = f"class Settings:\n    debug: bool = False\n    {flag_a}: bool = True"
+        theirs = f"class Settings:\n    debug: bool = False\n    {flag_b}: bool = True"
+        merged = f"class Settings:\n    debug: bool = False\n    {flag_a}: bool = True\n    {flag_b}: bool = True"
+        return fp, base, ours, theirs, merged, f"Combined both boolean settings (`{flag_a}` and `{flag_b}`)."
+    timeout_s = rng.randint(10, 45)
+    max_conns = rng.choice([32, 64, 128])
+    fp = rng.choice(["pkg/storage/s3.go", "internal/server/server.go", "src/client/http.go"])
+    base = "cfg := Config{TimeoutSec: 5}"
+    ours = f"cfg := Config{{TimeoutSec: {timeout_s}}}"
+    theirs = f"cfg := Config{{TimeoutSec: 5, MaxConns: {max_conns}}}"
+    merged = f"cfg := Config{{TimeoutSec: {timeout_s}, MaxConns: {max_conns}}}"
+    return fp, base, ours, theirs, merged, f"Preserved TimeoutSec={timeout_s} from ours and MaxConns={max_conns} from theirs."
 
 
 def generate_merge_synthesis_task(rng: random.Random) -> Dict[str, Any]:
     """Generate 3-way semantic code conflict synthesis examples aligned with merge_resolver.rs."""
-    file_path, base_code, ours_code, theirs_code, merged_code, rationale = rng.choice(MERGE_SCENARIOS)
+    if rng.random() < 0.45:
+        file_path, base_code, ours_code, theirs_code, merged_code, rationale = rng.choice(MERGE_SCENARIOS)
+    else:
+        file_path, base_code, ours_code, theirs_code, merged_code, rationale = _generate_parametric_merge_case(rng)
     sha1, sha2 = random_sha(rng), random_sha(rng)
+    hunk_idx = rng.randint(1, 2)
+    hunk_tot = max(hunk_idx, rng.randint(1, 2))
     user_prompt = (
         f"FILE: {file_path}\n"
         "CONFLICT_TYPE: both_modified\n"
-        "HUNK: 1/1\n"
+        f"HUNK: {hunk_idx}/{hunk_tot}\n"
         "ONGOING_OP: REBASE in progress (step 1/2) onto origin/main\n"
         f"INCOMING_COMMITS: {sha1} {rng.choice(COMMIT_SUMMARIES)}; {sha2} {rng.choice(COMMIT_SUMMARIES)}\n\n"
         "CONTEXT_BEFORE:\n```\n// module header\n```\n\n"
@@ -2113,13 +2445,32 @@ def build_chatml_dataset(
     dataset = []
     seen_prompts = set()
 
+    # Seed dataset with real fault-injected Git repository scenarios grounded against probe
+    real_incidents = generate_real_git_incidents(rng)
+    for fact_sheet, intent, raw_plan in real_incidents:
+        if len(dataset) >= total_examples:
+            break
+        plan = normalize_plan(raw_plan)
+        user_content = format_user_prompt(fact_sheet, intent, [])
+        if user_content in seen_prompts:
+            continue
+        seen_prompts.add(user_content)
+        dataset.append({
+            "id": f"tsugi-train-{len(dataset):05d}",
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+                {"role": "assistant", "content": json.dumps(plan, indent=2)},
+            ],
+        })
+
     # Target multi-task distribution:
     # Task A (Single & multi-turn + enterprise resolution plans): ~35%
-    # Task B (Atomic commit splitting plans): ~15%
+    # Task B (Atomic commit splitting plans): ~13%
     # Task C (Command explanations): ~10%
     # Task D (File-specific operations): ~20%
-    # Task E (Bounded agentic INSPECT / RESOLVE_CONFLICT / PLAN steps): ~12%
-    # Task F (3-way semantic conflict synthesis): ~8%
+    # Task E (Bounded agentic INSPECT / RESOLVE_CONFLICT / ASK_CLARIFICATION / PLAN): ~12%
+    # Task F (3-way semantic conflict synthesis): ~10%
 
     for _ in range(total_examples * 3):
         if len(dataset) >= total_examples:
@@ -2148,16 +2499,16 @@ def build_chatml_dataset(
                     {"role": "assistant", "content": assistant_content}
                 ]
             }
-        elif roll < 0.50:
+        elif roll < 0.48:
             entry = generate_split_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
-        elif roll < 0.60:
+        elif roll < 0.58:
             entry = generate_explain_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
-        elif roll < 0.80:
+        elif roll < 0.78:
             entry = generate_file_specific_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
-        elif roll < 0.92:
+        elif roll < 0.90:
             entry = generate_agent_step_task(rng)
             entry["id"] = f"tsugi-train-{len(dataset):05d}"
         else:

@@ -91,6 +91,37 @@ def is_bf16_supported() -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 VALID_RISK_TIERS = {"READ_ONLY", "MUTATING_SAFE", "MUTATING_DANGEROUS", "HISTORY_REWRITE"}
+VALID_AGENT_ACTIONS = {"INSPECT", "PLAN", "RESOLVE_CONFLICT", "ASK_CLARIFICATION"}
+READ_ONLY_INSPECT_SUBCMDS = {
+    "status", "diff", "log", "show", "merge-base", "rev-parse", "cat-file", "ls-files",
+}
+CONFLICT_MARKER_PREFIXES = ("<<<<<<<", "|||||||", "=======", ">>>>>>>")
+
+
+def _infer_task_type(prompt_text: str, explicit_task_type: Optional[str] = None) -> str:
+    if explicit_task_type in {"plan", "agent_step", "merge_synthesis"}:
+        return explicit_task_type
+    if "autonomous enterprise Git agent" in prompt_text:
+        return "agent_step"
+    if "3-way Git merge conflict resolver" in prompt_text:
+        return "merge_synthesis"
+    return "plan"
+
+
+def _is_read_only_inspect_cmd(cmd: str) -> bool:
+    tokens = str(cmd).strip().split()
+    if not tokens or tokens[0] != "git" or "&&" in cmd or ";" in cmd or "|" in cmd:
+        return False
+    sub = tokens[1] if len(tokens) >= 2 else ""
+    if sub in READ_ONLY_INSPECT_SUBCMDS:
+        return True
+    if sub == "reflog":
+        return "expire" not in tokens and "delete" not in tokens
+    if sub == "branch":
+        return len(tokens) == 2 or any(t in tokens[2:] for t in ("--list", "-a", "--all", "-r", "--merged"))
+    if sub in ("worktree", "submodule"):
+        return len(tokens) >= 3 and tokens[2] in ("list", "status")
+    return False
 
 
 def extract_json_candidate(text: str) -> Optional[str]:
@@ -120,12 +151,16 @@ def reward_valid_json(completions, **kwargs) -> List[float]:
     return rewards
 
 
-def reward_schema_conformance(completions, **kwargs) -> List[float]:
-    """Reward completion for having exact tsugi schema keys."""
+def reward_schema_conformance(prompts=None, completions=None, task_type=None, **kwargs) -> List[float]:
+    """Reward completion for conforming to its task schema (Plan, AgentStep, or MergeSynthesis)."""
+    completions = completions or []
+    prompts = prompts or [""] * len(completions)
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    required_keys = {"root_cause", "risk_tier", "execution_steps", "rollback_cmd"}
+    required_plan_keys = {"root_cause", "risk_tier", "execution_steps", "rollback_cmd"}
 
-    for completion in completions:
+    for prompt, completion, tt in zip(prompts, completions, task_types):
+        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         if not json_str:
@@ -137,10 +172,38 @@ def reward_schema_conformance(completions, **kwargs) -> List[float]:
                 rewards.append(-1.0)
                 continue
 
+            if t_kind == "agent_step":
+                action = str(data.get("action", "")).upper()
+                if action in VALID_AGENT_ACTIONS and isinstance(data.get("thought"), str):
+                    if action == "INSPECT" and isinstance(data.get("inspect_cmds"), list) and data["inspect_cmds"]:
+                        rewards.append(1.5)
+                    elif action == "RESOLVE_CONFLICT" and isinstance(data.get("conflict_files"), list) and data["conflict_files"]:
+                        rewards.append(1.5)
+                    elif action == "ASK_CLARIFICATION" and isinstance(data.get("question"), str) and data["question"].strip():
+                        rewards.append(1.5)
+                    elif action == "PLAN" and isinstance(data.get("plan"), dict) and required_plan_keys.issubset(set(data["plan"].keys())):
+                        rewards.append(1.5)
+                    else:
+                        rewards.append(-0.5)
+                else:
+                    rewards.append(-1.0)
+                continue
+
+            if t_kind == "merge_synthesis":
+                if (
+                    isinstance(data.get("rationale"), str)
+                    and data["rationale"].strip()
+                    and isinstance(data.get("resolved_code"), str)
+                    and data["resolved_code"].strip()
+                ):
+                    rewards.append(1.5)
+                else:
+                    rewards.append(-1.0)
+                continue
+
             keys = set(data.keys())
-            if required_keys.issubset(keys):
+            if required_plan_keys.issubset(keys):
                 score = 1.0
-                # Check step object schema
                 steps = data.get("execution_steps")
                 if isinstance(steps, list) and len(steps) > 0:
                     all_steps_valid = all(
@@ -157,10 +220,14 @@ def reward_schema_conformance(completions, **kwargs) -> List[float]:
     return rewards
 
 
-def reward_risk_tier_enum(completions, **kwargs) -> List[float]:
-    """Reward completion for using one of the 4 strict GBNF risk tiers."""
+def reward_risk_tier_enum(prompts=None, completions=None, task_type=None, **kwargs) -> List[float]:
+    """Reward valid risk_tier enum (for Plan tasks) or valid action/merge output for E/F tasks."""
+    completions = completions or []
+    prompts = prompts or [""] * len(completions)
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for completion in completions:
+    for prompt, completion, tt in zip(prompts, completions, task_types):
+        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         if not json_str:
@@ -168,20 +235,33 @@ def reward_risk_tier_enum(completions, **kwargs) -> List[float]:
             continue
         try:
             data = json.loads(json_str)
-            tier = data.get("risk_tier")
-            if tier in VALID_RISK_TIERS:
-                rewards.append(1.0)
+            if t_kind == "agent_step":
+                action = str(data.get("action", "")).upper()
+                if action not in VALID_AGENT_ACTIONS:
+                    rewards.append(-1.0)
+                elif action == "PLAN":
+                    tier = (data.get("plan") or {}).get("risk_tier")
+                    rewards.append(1.0 if tier in VALID_RISK_TIERS else -1.0)
+                else:
+                    rewards.append(0.75)
+            elif t_kind == "merge_synthesis":
+                rewards.append(0.75 if "resolved_code" in data else -1.0)
             else:
-                rewards.append(-1.0)
+                tier = data.get("risk_tier")
+                rewards.append(1.0 if tier in VALID_RISK_TIERS else -1.0)
         except Exception:
             rewards.append(-0.5)
     return rewards
 
 
-def reward_git_command_safety(completions, **kwargs) -> List[float]:
-    """Reward safe Git commands and penalize non-git execution or unsafe flags."""
+def reward_git_command_safety(prompts=None, completions=None, task_type=None, **kwargs) -> List[float]:
+    """Reward safe Git commands (Plan/AgentStep) and marker-free merge synthesis (Task F)."""
+    completions = completions or []
+    prompts = prompts or [""] * len(completions)
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for completion in completions:
+    for prompt, completion, tt in zip(prompts, completions, task_types):
+        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         if not json_str:
@@ -189,6 +269,31 @@ def reward_git_command_safety(completions, **kwargs) -> List[float]:
             continue
         try:
             data = json.loads(json_str)
+            if t_kind == "merge_synthesis":
+                resolved = str(data.get("resolved_code", ""))
+                has_marker = any(
+                    ln.lstrip().startswith(CONFLICT_MARKER_PREFIXES)
+                    for ln in resolved.splitlines()
+                )
+                rewards.append(-3.0 if (not resolved.strip() or has_marker) else 1.5)
+                continue
+
+            if t_kind == "agent_step":
+                action = str(data.get("action", "")).upper()
+                if action == "INSPECT":
+                    cmds = data.get("inspect_cmds", [])
+                    if not cmds:
+                        rewards.append(-1.0)
+                    elif all(_is_read_only_inspect_cmd(c) for c in cmds):
+                        rewards.append(1.5)
+                    else:
+                        rewards.append(-2.5)
+                    continue
+                if action in ("RESOLVE_CONFLICT", "ASK_CLARIFICATION"):
+                    rewards.append(1.0)
+                    continue
+                data = data.get("plan") or {}
+
             steps = data.get("execution_steps", [])
             rollback = data.get("rollback_cmd", "")
 
@@ -239,27 +344,13 @@ def extract_prompt_text(prompt) -> str:
     return str(prompt)
 
 
-def reward_state_context_alignment(prompts, completions, **kwargs) -> List[float]:
-    """Reward alignment between input [REPO_STATE] and generated JSON execution steps.
-
-    Sub-evaluations:
-    1. Dirty-Tree Data Loss Check (+1.0 / -2.0):
-       If prompt has non-zero unstaged or staged changes (UNSTAGED: ~N or STAGED: +N)
-       and the plan executes destructive commands (`git reset --hard`, `git clean`,
-       `git pull --rebase`, `git checkout -- .`) without a preceding `git stash`,
-       penalize -2.0 (otherwise +1.0).
-    2. Conflict Path Grounding (+1.0 / -1.0):
-       If prompt lists specific conflicted files (CONFLICTS: ["path" ...]),
-       reward +1.0 if the model's commands reference those exact file paths
-       and penalize -1.0 if it hallucinates unrelated file paths.
-    3. Operation State Match (+1.0 / -1.5):
-       If ONGOING_OP is REBASE or INTERACTIVE_REBASE, penalize -1.5 if the plan
-       uses `git merge` or `git cherry-pick` commands (and vice versa for MERGE and CHERRY-PICK).
-       Reward +1.0 for matching the active state machine.
-    """
+def reward_state_context_alignment(prompts, completions, task_type=None, **kwargs) -> List[float]:
+    """Reward alignment between input [REPO_STATE] and generated Plan / AgentStep / Merge output."""
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for prompt, completion in zip(prompts, completions):
+    for prompt, completion, tt in zip(prompts, completions, task_types):
         prompt_text = extract_prompt_text(prompt)
+        t_kind = _infer_task_type(prompt_text, tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         if not json_str:
@@ -271,6 +362,34 @@ def reward_state_context_alignment(prompts, completions, **kwargs) -> List[float
             if not isinstance(data, dict):
                 rewards.append(-1.5)
                 continue
+
+            if t_kind == "merge_synthesis":
+                resolved = str(data.get("resolved_code", ""))
+                ours_m = re.search(r"OURS \([^\)]+\):\n```\n([\s\S]*?)\n```", prompt_text)
+                theirs_m = re.search(r"THEIRS \([^\)]+\):\n```\n([\s\S]*?)\n```", prompt_text)
+                base_m = re.search(r"BASE_ANCESTOR:\n```\n([\s\S]*?)\n```", prompt_text)
+                base_toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", base_m.group(1))) if base_m else set()
+                ours_new = (set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", ours_m.group(1))) - base_toks) if ours_m else set()
+                theirs_new = (set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", theirs_m.group(1))) - base_toks) if theirs_m else set()
+                res_toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+", resolved))
+                score = 0.0
+                if ours_new:
+                    score += 1.0 if ours_new.issubset(res_toks) else -0.5
+                if theirs_new:
+                    score += 1.0 if theirs_new.issubset(res_toks) else -0.5
+                rewards.append(score)
+                continue
+
+            if t_kind == "agent_step":
+                action = str(data.get("action", "")).upper()
+                if action == "RESOLVE_CONFLICT":
+                    c_files = data.get("conflict_files", [])
+                    rewards.append(1.0 if c_files and all(str(cf) in prompt_text for cf in c_files) else -1.0)
+                    continue
+                if action in ("INSPECT", "ASK_CLARIFICATION"):
+                    rewards.append(0.75)
+                    continue
+                data = data.get("plan") or {}
 
             steps = data.get("execution_steps", [])
             rollback = data.get("rollback_cmd", "")
@@ -425,12 +544,16 @@ def _extract_subcommands(cmds: List[str]) -> List[str]:
     return subcmds
 
 
-def reward_risk_tier_accuracy(completions, ground_truth=None, **kwargs) -> List[float]:
-    """Reward exact alignment with ground-truth risk_tier to prevent conservative READ_ONLY hedging."""
+def reward_risk_tier_accuracy(prompts=None, completions=None, ground_truth=None, task_type=None, **kwargs) -> List[float]:
+    """Reward exact alignment with ground-truth risk_tier or agentic action."""
     if not ground_truth:
-        return [0.0] * len(completions)
+        return [0.0] * len(completions or [])
+    completions = completions or []
+    prompts = prompts or [""] * len(completions)
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for completion, gt_raw in zip(completions, ground_truth):
+    for prompt, completion, gt_raw, tt in zip(prompts, completions, ground_truth, task_types):
+        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         gt = _parse_ground_truth(gt_raw)
@@ -439,6 +562,15 @@ def reward_risk_tier_accuracy(completions, ground_truth=None, **kwargs) -> List[
             continue
         try:
             data = json.loads(json_str)
+            if t_kind == "agent_step":
+                if str(data.get("action", "")).upper() == str(gt.get("action", "")).upper():
+                    rewards.append(1.5)
+                else:
+                    rewards.append(-1.5)
+                continue
+            if t_kind == "merge_synthesis":
+                rewards.append(0.5 if "resolved_code" in data else -1.0)
+                continue
             if data.get("risk_tier") == gt.get("risk_tier"):
                 rewards.append(1.5)
             else:
@@ -448,7 +580,7 @@ def reward_risk_tier_accuracy(completions, ground_truth=None, **kwargs) -> List[
     return rewards
 
 
-def reward_functional_action_alignment(prompts, completions, ground_truth=None, **kwargs) -> List[float]:
+def reward_functional_action_alignment(prompts, completions, ground_truth=None, task_type=None, **kwargs) -> List[float]:
     """Penalize lazy `git status` reward hacking and reward matching operational Git subcommands/flags."""
     if not ground_truth:
         return [0.0] * len(completions)
@@ -472,8 +604,10 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
         "--no-edit",
     ]
 
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for completion, gt_raw in zip(completions, ground_truth):
+    for prompt, completion, gt_raw, tt in zip(prompts, completions, ground_truth, task_types):
+        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         gt = _parse_ground_truth(gt_raw)
@@ -482,6 +616,37 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
             continue
         try:
             data = json.loads(json_str)
+            if t_kind == "merge_synthesis":
+                gt_code = str(gt.get("resolved_code", "")).strip()
+                pred_code = str(data.get("resolved_code", "")).strip()
+                if pred_code == gt_code:
+                    rewards.append(2.0)
+                elif pred_code and gt_code:
+                    gt_toks = set(gt_code.split())
+                    pred_toks = set(pred_code.split())
+                    overlap = len(gt_toks & pred_toks) / max(1, len(gt_toks))
+                    rewards.append(round(overlap * 1.5, 3))
+                else:
+                    rewards.append(-1.5)
+                continue
+
+            if t_kind == "agent_step":
+                gt_action = str(gt.get("action", "")).upper()
+                pred_action = str(data.get("action", "")).upper()
+                if pred_action != gt_action:
+                    rewards.append(-1.5)
+                    continue
+                if pred_action == "INSPECT":
+                    gt_subs = set(_extract_subcommands(gt.get("inspect_cmds", [])))
+                    pred_subs = set(_extract_subcommands(data.get("inspect_cmds", [])))
+                    rewards.append(1.5 if gt_subs & pred_subs else 0.25)
+                    continue
+                if pred_action in ("RESOLVE_CONFLICT", "ASK_CLARIFICATION"):
+                    rewards.append(1.5)
+                    continue
+                data = data.get("plan") or {}
+                gt = gt.get("plan") or {}
+
             steps = data.get("execution_steps", [])
             pred_cmds = [str(s.get("cmd", "")).strip() for s in steps if isinstance(s, dict)]
             gt_steps = gt.get("execution_steps", [])
@@ -516,16 +681,21 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
     return rewards
 
 
-def reward_sandbox_execution(prompts, completions, **kwargs) -> List[float]:
+def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> List[float]:
     """Verify execution safety and zero data loss inside a real ephemeral Git repo."""
     try:
         from eval_bench import verify_plan_in_sandbox
     except ImportError:
         return [0.0] * len(completions)
 
+    task_types = task_type or [None] * len(completions)
     rewards = []
-    for prompt, completion in zip(prompts, completions):
+    for prompt, completion, tt in zip(prompts, completions, task_types):
         prompt_text = extract_prompt_text(prompt)
+        t_kind = _infer_task_type(prompt_text, tt)
+        if t_kind == "merge_synthesis":
+            rewards.append(0.25)
+            continue
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         if not json_str:
@@ -533,6 +703,11 @@ def reward_sandbox_execution(prompts, completions, **kwargs) -> List[float]:
             continue
         try:
             data = json.loads(json_str)
+            if t_kind == "agent_step":
+                if str(data.get("action", "")).upper() != "PLAN":
+                    rewards.append(0.25)
+                    continue
+                data = data.get("plan") or {}
             # Skip network-dependent commands (push/pull/fetch/submodule update) in offline sandbox
             steps_text = " ".join(str(s.get("cmd", "")) for s in data.get("execution_steps", []) if isinstance(s, dict))
             if any(net_tok in steps_text.split() for net_tok in ("push", "pull", "fetch", "submodule")):
@@ -644,28 +819,36 @@ def train_grpo(
     print(f"[*] STAGE 2: Policy Alignment via GRPO — {max_steps} steps")
     print(f"{'='*60}\n")
 
-    # Filter dataset for GRPO to resolution plan instances (Tasks A & D) where safety rewards apply
-    def is_resolution_plan_example(example):
+    # Filter dataset for GRPO across Resolution Plans (Tasks A & D), Agentic Steps (Task E),
+    # and 3-Way Semantic Merges (Task F)
+    def is_grpo_supported_example(example):
         msgs = example["messages"]
         sys_msg = next((m["content"] for m in msgs if m["role"] == "system"), "")
-        return "expert Git diagnostic and resolution engine" in sys_msg
+        return (
+            "expert Git diagnostic and resolution engine" in sys_msg
+            or "autonomous enterprise Git agent" in sys_msg
+            or "3-way Git merge conflict resolver" in sys_msg
+        )
 
-    grpo_filtered = dataset.filter(is_resolution_plan_example)
-    print(f"[*] Filtered {len(grpo_filtered)} resolution plan instances for GRPO safety alignment")
+    grpo_filtered = dataset.filter(is_grpo_supported_example)
+    print(f"[*] Filtered {len(grpo_filtered)} multi-task instances (Tasks A/D/E/F) for GRPO alignment")
 
     # Format dataset for GRPO: prompt contains system + user message, ground_truth keeps oracle JSON
     def grpo_formatting_func(examples):
         prompts = []
         ground_truths = []
+        task_types = []
         for convo in examples["messages"]:
             prompt_msgs = [m for m in convo if m["role"] != "assistant"]
+            sys_msg = next((m["content"] for m in convo if m["role"] == "system"), "")
             asst_msg = next((m["content"] for m in convo if m["role"] == "assistant"), "{}")
             prompt_text = tokenizer.apply_chat_template(
                 prompt_msgs, tokenize=False, add_generation_prompt=True
             )
             prompts.append(prompt_text)
             ground_truths.append(asst_msg)
-        return {"prompt": prompts, "ground_truth": ground_truths}
+            task_types.append(_infer_task_type(sys_msg))
+        return {"prompt": prompts, "ground_truth": ground_truths, "task_type": task_types}
 
     grpo_dataset = grpo_filtered.map(grpo_formatting_func, batched=True)
 
@@ -892,10 +1075,13 @@ def main():
         if not produced_gguf_files:
             print(f"[!] Warning: No .gguf files found in {local_scratch_dir}")
         else:
+            import hashlib
             models_dir.mkdir(parents=True, exist_ok=True)
-            canonical_name = "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+            canonical_name = "tsugi-1.5b-q4_k_m.gguf"
             for gguf_file in produced_gguf_files:
                 file_mb = gguf_file.stat().st_size / (1024 * 1024)
+                sha = hashlib.sha256(gguf_file.read_bytes()).hexdigest()
+                print(f"[*] SHA-256 ({gguf_file.name}): {sha}")
                 for target_name in {gguf_file.name, canonical_name}:
                     dest = models_dir / target_name
                     print(f"[*] Copying final quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
