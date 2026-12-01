@@ -780,7 +780,14 @@ def run_gguf_inference_on_samples(
     """Evaluate a local quantized GGUF checkpoint directly with llama-cli and GBNF grammar."""
     import subprocess
 
-    grammar = grammar_path or (SCRIPT_DIR.parent / "grammars" / "tsugi_plan.gbnf")
+    grammars_dir = SCRIPT_DIR.parent / "grammars"
+    try:
+        help_out = subprocess.run([llama_cli_bin, "--help"], capture_output=True, text=True, timeout=5)
+        help_txt = (help_out.stdout or "") + (help_out.stderr or "")
+    except Exception:
+        help_txt = ""
+    supports_single_turn = "--single-turn" in help_txt
+
     results = []
     print(f"[*] Running GGUF inference via {llama_cli_bin} on {len(samples)} samples...")
     for idx, sample in enumerate(samples):
@@ -792,6 +799,17 @@ def run_gguf_inference_on_samples(
             gt_plan = json.loads(gt_str)
         except Exception:
             gt_plan = {}
+
+        if grammar_path is not None:
+            grammar = grammar_path
+        elif "autonomous enterprise Git agent" in sys_msg:
+            grammar = grammars_dir / "tsugi_agent_step.gbnf"
+        elif "3-way Git merge conflict resolver" in sys_msg:
+            grammar = grammars_dir / "tsugi_merge.gbnf"
+        elif "commit splitter" in sys_msg.lower() or "atomic commits" in sys_msg.lower():
+            grammar = grammars_dir / "tsugi_split.gbnf"
+        else:
+            grammar = grammars_dir / "tsugi_plan.gbnf"
 
         prompt = (
             f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
@@ -809,8 +827,23 @@ def run_gguf_inference_on_samples(
             "--log-disable",
             "--grammar-file", str(grammar),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-        completion = proc.stdout.strip()
+        if supports_single_turn:
+            cmd.append("--single-turn")
+        proc = subprocess.run(
+            cmd,
+            input="",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        completion = proc.stdout or ""
+        if "<|im_start|>assistant" in completion:
+            completion = completion.rsplit("<|im_start|>assistant", 1)[-1]
+        for marker in ("\n[ Prompt:", "\r\n[ Prompt:", "\nExiting..."):
+            if marker in completion:
+                completion = completion.split(marker, 1)[0]
+        completion = completion.strip()
         results.append((user_msg, completion, gt_plan))
         if (idx + 1) % 25 == 0 or (idx + 1) == len(samples):
             print(f"    Evaluated {idx + 1}/{len(samples)} GGUF samples...")
