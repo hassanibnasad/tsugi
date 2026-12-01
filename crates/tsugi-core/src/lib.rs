@@ -27,6 +27,7 @@ pub mod guardrail;
 pub mod ledger;
 pub mod safety_vault;
 pub mod config;
+pub mod daemon;
 pub mod executor;
 pub mod formatter;
 pub mod coordinator;
