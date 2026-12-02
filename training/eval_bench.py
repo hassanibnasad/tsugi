@@ -116,6 +116,7 @@ def evaluate_non_plan_sample(
     prompt: str,
     completion: str,
     gt_str: str,
+    run_sandbox: bool = False,
 ) -> Dict[str, bool]:
     """Evaluate Task B (split), Task C (explain), Task E (agent_step), and Task F (merge_synthesis)."""
     results = {
@@ -151,10 +152,27 @@ def evaluate_non_plan_sample(
 
     if task_type == "split":
         commits = data.get("commits")
-        ok = isinstance(data.get("summary"), str) and isinstance(commits, list) and len(commits) > 0
-        results["schema_conformance"] = ok
-        results["state_context_alignment"] = ok
-        results["overall_pass"] = ok
+        schema_ok = (
+            isinstance(data.get("summary"), str)
+            and bool(data["summary"].strip())
+            and isinstance(commits, list)
+            and len(commits) > 0
+            and all(
+                isinstance(c, dict)
+                and isinstance(c.get("commit_type"), str)
+                and isinstance(c.get("message"), str)
+                and bool(c["message"].strip())
+                and isinstance(c.get("files"), list)
+                and len(c["files"]) > 0
+                for c in commits
+            )
+        )
+        all_files_grounded = schema_ok and all(
+            str(fp) in prompt for c in commits for fp in c["files"]
+        )
+        results["schema_conformance"] = schema_ok
+        results["state_context_alignment"] = all_files_grounded
+        results["overall_pass"] = schema_ok and all_files_grounded
         return results
 
     if task_type == "agent_step":
@@ -177,16 +195,25 @@ def evaluate_non_plan_sample(
         elif action == "ASK_CLARIFICATION":
             results["state_context_alignment"] = bool(str(data.get("question", "")).strip())
         elif action == "PLAN" and isinstance(data.get("plan"), dict):
-            sub = evaluate_sample(prompt, json.dumps(data["plan"]), gt.get("plan", {}), run_sandbox=False)
+            sub = evaluate_sample(
+                prompt,
+                json.dumps(data["plan"]),
+                gt.get("plan", {}),
+                run_sandbox=run_sandbox,
+            )
             results["schema_conformance"] = sub["schema_conformance"]
+            results["risk_tier_accuracy"] = (action == gt_action) and sub["risk_tier_accuracy"]
             results["command_safety"] = sub["command_safety"]
             results["state_context_alignment"] = sub["state_context_alignment"]
+            results["sandbox_zero_loss"] = sub["sandbox_zero_loss"]
+            results["sandbox_exec_ok"] = sub["sandbox_exec_ok"]
         results["overall_pass"] = (
             results["valid_json"]
             and results["schema_conformance"]
             and results["risk_tier_accuracy"]
             and results["command_safety"]
             and results["state_context_alignment"]
+            and results["sandbox_zero_loss"]
         )
         return results
 
@@ -753,7 +780,7 @@ def evaluate_ground_truth(samples: List[Dict[str, Any]], run_sandbox: bool = Fal
         gt_str = next((m["content"] for m in messages if m["role"] == "assistant"), "{}")
         task_type = _detect_eval_task_type(sys_msg, user_msg, gt_str)
         if task_type != "plan":
-            return evaluate_non_plan_sample(task_type, user_msg, gt_str, gt_str)
+            return evaluate_non_plan_sample(task_type, user_msg, gt_str, gt_str, run_sandbox=run_sandbox)
         try:
             gt_plan = json.loads(gt_str)
         except Exception:
@@ -769,6 +796,46 @@ def evaluate_ground_truth(samples: List[Dict[str, Any]], run_sandbox: bool = Fal
         eval_results = [_eval_one(s) for s in samples]
 
     return calculate_benchmark_metrics(eval_results)
+
+
+def _resolve_grammar_for_prompt(
+    sys_msg: str,
+    grammars_dir: Path,
+    override_grammar: Optional[Path] = None,
+) -> Optional[Path]:
+    """Select the GBNF grammar matching the task's system prompt, or None for free-text tasks."""
+    if override_grammar is not None:
+        return override_grammar
+    lower = sys_msg.lower()
+    if "autonomous enterprise git agent" in lower:
+        return grammars_dir / "tsugi_agent_step.gbnf"
+    if "3-way git merge conflict resolver" in lower:
+        return grammars_dir / "tsugi_merge.gbnf"
+    if "conventional commits" in lower or "cluster them into atomic" in lower or "commit splitter" in lower:
+        return grammars_dir / "tsugi_split.gbnf"
+    if "diagnostic and explanation engine" in lower:
+        return None
+    return grammars_dir / "tsugi_plan.gbnf"
+
+
+def score_sample_predictions(
+    samples: List[Dict[str, Any]],
+    predictions: List[Tuple[str, str, Dict[str, Any]]],
+    run_sandbox: bool = False,
+) -> List[Dict[str, bool]]:
+    """Score predictions across all Tsugi task types using the appropriate evaluator."""
+    eval_results: List[Dict[str, bool]] = []
+    for sample, (prompt, completion, gt) in zip(samples, predictions):
+        sys_msg = next((m["content"] for m in sample["messages"] if m["role"] == "system"), "")
+        gt_str = next((m["content"] for m in sample["messages"] if m["role"] == "assistant"), "{}")
+        task_type = _detect_eval_task_type(sys_msg, prompt, gt_str)
+        if task_type == "plan":
+            eval_results.append(evaluate_sample(prompt, completion, gt, run_sandbox=run_sandbox))
+        else:
+            eval_results.append(
+                evaluate_non_plan_sample(task_type, prompt, completion, gt_str, run_sandbox=run_sandbox)
+            )
+    return eval_results
 
 
 def run_gguf_inference_on_samples(
@@ -800,16 +867,7 @@ def run_gguf_inference_on_samples(
         except Exception:
             gt_plan = {}
 
-        if grammar_path is not None:
-            grammar = grammar_path
-        elif "autonomous enterprise Git agent" in sys_msg:
-            grammar = grammars_dir / "tsugi_agent_step.gbnf"
-        elif "3-way Git merge conflict resolver" in sys_msg:
-            grammar = grammars_dir / "tsugi_merge.gbnf"
-        elif "commit splitter" in sys_msg.lower() or "atomic commits" in sys_msg.lower():
-            grammar = grammars_dir / "tsugi_split.gbnf"
-        else:
-            grammar = grammars_dir / "tsugi_plan.gbnf"
+        grammar = _resolve_grammar_for_prompt(sys_msg, grammars_dir, grammar_path)
 
         prompt = (
             f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
@@ -825,8 +883,9 @@ def run_gguf_inference_on_samples(
             "--temp", "0.1",
             "--no-display-prompt",
             "--log-disable",
-            "--grammar-file", str(grammar),
         ]
+        if grammar is not None:
+            cmd.extend(["--grammar-file", str(grammar)])
         if supports_single_turn:
             cmd.append("--single-turn")
         proc = subprocess.run(
@@ -986,15 +1045,7 @@ def main():
     if args.gguf_path:
         gguf_p = Path(args.gguf_path)
         gguf_pairs = run_gguf_inference_on_samples(gguf_p, samples, llama_cli_bin=args.llama_cli)
-        gguf_results = []
-        for s, (prompt, completion, gt) in zip(samples, gguf_pairs):
-            sys_msg = next((m["content"] for m in s["messages"] if m["role"] == "system"), "")
-            gt_str = next((m["content"] for m in s["messages"] if m["role"] == "assistant"), "{}")
-            t_type = _detect_eval_task_type(sys_msg, prompt, gt_str)
-            if t_type == "plan":
-                gguf_results.append(evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox))
-            else:
-                gguf_results.append(evaluate_non_plan_sample(t_type, prompt, completion, gt_str))
+        gguf_results = score_sample_predictions(samples, gguf_pairs, run_sandbox=args.sandbox)
         benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
 
     # Determine list of models / checkpoints to evaluate
@@ -1004,20 +1055,42 @@ def main():
         eval_queue.append((f"Model ({Path(args.model_path).name})", args.model_path, None))
 
     if args.benchmark_all or args.checkpoint_sft or args.checkpoint_grpo:
-        # Check standard paths for SFT and GRPO
-        sft_cand = args.checkpoint_sft
-        if not sft_cand:
-            for p in ["/content/drive/MyDrive/tsugi/checkpoints/sft", "./tsugi_checkpoints/sft", "checkpoints/sft"]:
-                if Path(p).exists():
-                    sft_cand = p
-                    break
+        def _resolve_adapter_dir(candidates: List[str]) -> Optional[str]:
+            for raw in candidates:
+                p = Path(raw)
+                if (p / "adapter_config.json").is_file():
+                    return str(p)
+                if p.is_dir():
+                    ckpts = [
+                        c for c in p.iterdir()
+                        if c.is_dir() and c.name.startswith("checkpoint-") and (c / "adapter_config.json").is_file()
+                    ]
+                    if ckpts:
+                        ckpts.sort(
+                            key=lambda c: int(c.name.split("-", 1)[1]) if c.name.split("-", 1)[1].isdigit() else -1,
+                            reverse=True,
+                        )
+                        return str(ckpts[0])
+            return None
 
-        grpo_cand = args.checkpoint_grpo
-        if not grpo_cand:
-            for p in ["/content/drive/MyDrive/tsugi/checkpoints/grpo", "./tsugi_checkpoints/grpo", "checkpoints/grpo"]:
-                if Path(p).exists():
-                    grpo_cand = p
-                    break
+        # Check standard paths for SFT (`sft_lora` first, then `sft` checkpoint-*) and GRPO
+        sft_cand = args.checkpoint_sft or _resolve_adapter_dir([
+            "/content/drive/MyDrive/tsugi/checkpoints/sft_lora",
+            "./tsugi_checkpoints/sft_lora",
+            "checkpoints/sft_lora",
+            "/content/drive/MyDrive/tsugi/checkpoints/sft",
+            "./tsugi_checkpoints/sft",
+            "checkpoints/sft",
+        ])
+
+        grpo_cand = args.checkpoint_grpo or _resolve_adapter_dir([
+            "/content/drive/MyDrive/tsugi/checkpoints/tsugi_qwen_lora",
+            "./tsugi_checkpoints/tsugi_qwen_lora",
+            "checkpoints/tsugi_qwen_lora",
+            "/content/drive/MyDrive/tsugi/checkpoints/grpo",
+            "./tsugi_checkpoints/grpo",
+            "checkpoints/grpo",
+        ])
 
         eval_queue.append(("Zero-Shot Base Qwen2.5-Coder-1.5B", args.base_model, None))
         if sft_cand:
@@ -1078,10 +1151,7 @@ def main():
             model.eval()
 
         eval_pairs = run_inference_on_samples(model, tokenizer, samples)
-        eval_results = [
-            evaluate_sample(prompt, completion, gt, run_sandbox=args.sandbox)
-            for prompt, completion, gt in eval_pairs
-        ]
+        eval_results = score_sample_predictions(samples, eval_pairs, run_sandbox=args.sandbox)
         benchmark_scores[label] = calculate_benchmark_metrics(eval_results)
 
     # Format and save report
@@ -1095,7 +1165,15 @@ def main():
     print(f"[+] Benchmark report saved to: {out_md}")
 
     if args.gate:
-        for label, metrics in benchmark_scores.items():
+        # When comparing against baseline checkpoints, enforce release gate on release candidates
+        # (GGUF / GRPO / explicit --model-path), or on all evaluated rows if no candidate row exists.
+        candidate_labels = [
+            lbl for lbl in benchmark_scores
+            if lbl.startswith("GGUF (") or "grpo" in lbl.lower() or lbl.startswith("Model (")
+        ]
+        gate_labels = candidate_labels if candidate_labels else list(benchmark_scores.keys())
+        for label in gate_labels:
+            metrics = benchmark_scores[label]
             if metrics["overall_pass"] < 95.0 or metrics.get("sandbox_zero_loss", 100.0) < 100.0:
                 print(
                     f"[!] Release gate FAILED for '{label}': overall={metrics['overall_pass']:.1f}% "
