@@ -33,8 +33,9 @@ impl Ledger {
             TsugiError::LedgerError(format!("Failed to open ledger database: {e}"))
         })?;
 
-        // Enable WAL mode for better concurrent read performance
-        conn.execute_batch("PRAGMA journal_mode=WAL;").ok();
+        // Enable WAL mode and busy timeout to survive concurrent Git hook / CLI accesses
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
+            .ok();
 
         // Create tables if they don't exist
         conn.execute_batch(
@@ -45,7 +46,9 @@ impl Ledger {
                 stash_sha TEXT,
                 plan_summary TEXT NOT NULL,
                 rolled_back INTEGER NOT NULL DEFAULT 0,
-                repo_path TEXT
+                repo_path TEXT,
+                head_symbolic_ref TEXT,
+                had_ongoing_op INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS operations (
@@ -71,6 +74,14 @@ impl Ledger {
             TsugiError::LedgerError(format!("Failed to create ledger tables: {e}"))
         })?;
 
+        // Idempotent schema migrations for pre-existing databases
+        let _ = conn.execute("ALTER TABLE snapshots ADD COLUMN repo_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE snapshots ADD COLUMN head_symbolic_ref TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE snapshots ADD COLUMN had_ongoing_op INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
         debug!("Ledger opened at: {}", path.display());
         Ok(Self { conn })
     }
@@ -85,8 +96,8 @@ impl Ledger {
     pub fn insert_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), TsugiError> {
         self.conn
             .execute(
-                "INSERT INTO snapshots (id, timestamp, head_sha, stash_sha, plan_summary, rolled_back, repo_path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO snapshots (id, timestamp, head_sha, stash_sha, plan_summary, rolled_back, repo_path, head_symbolic_ref, had_ongoing_op)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     snapshot.id,
                     snapshot.timestamp,
@@ -95,6 +106,8 @@ impl Ledger {
                     snapshot.plan_summary,
                     snapshot.rolled_back as i32,
                     snapshot.repo_path,
+                    snapshot.head_symbolic_ref,
+                    snapshot.had_ongoing_op as i32,
                 ],
             )
             .map_err(|e| TsugiError::LedgerError(format!("Failed to insert snapshot: {e}")))?;
@@ -102,7 +115,7 @@ impl Ledger {
         Ok(())
     }
 
-    /// Mark a snapshot as rolled back.
+    /// Mark a snapshot as rolled back and flag linked operations in the audit trail.
     pub fn mark_rolled_back(&self, snapshot_id: &str) -> Result<(), TsugiError> {
         self.conn
             .execute(
@@ -111,6 +124,14 @@ impl Ledger {
             )
             .map_err(|e| TsugiError::LedgerError(format!("Failed to mark snapshot: {e}")))?;
 
+        let now = chrono::Utc::now().to_rfc3339();
+        self.conn
+            .execute(
+                "UPDATE operations SET undo_triggered = 1, undo_timestamp = ?2 WHERE snapshot_id = ?1",
+                params![snapshot_id, now],
+            )
+            .map_err(|e| TsugiError::LedgerError(format!("Failed to mark operation undo: {e}")))?;
+
         Ok(())
     }
 
@@ -118,7 +139,7 @@ impl Ledger {
     pub fn get_latest_snapshot(&self, repo_path: Option<&str>) -> Result<Option<SnapshotRecord>, TsugiError> {
         let (query, params): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(path) = repo_path {
             (
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
                  FROM snapshots
                  WHERE rolled_back = 0 AND repo_path = ?1
                  ORDER BY timestamp DESC
@@ -127,7 +148,7 @@ impl Ledger {
             )
         } else {
             (
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
                  FROM snapshots
                  WHERE rolled_back = 0
                  ORDER BY timestamp DESC
@@ -144,17 +165,7 @@ impl Ledger {
         let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
         let result = stmt
-            .query_row(param_refs.as_slice(), |row| {
-                Ok(SnapshotRecord {
-                    id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    repo_path: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    head_sha: row.get(3)?,
-                    stash_sha: row.get(4)?,
-                    plan_summary: row.get(5)?,
-                    rolled_back: row.get::<_, i32>(6)? != 0,
-                })
-            })
+            .query_row(param_refs.as_slice(), Self::row_to_snapshot)
             .ok();
 
         Ok(result)
@@ -165,7 +176,7 @@ impl Ledger {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
                  FROM snapshots
                  WHERE timestamp < ?1
                  ORDER BY timestamp ASC",
@@ -173,17 +184,7 @@ impl Ledger {
             .map_err(|e| TsugiError::LedgerError(format!("Failed to query snapshots: {e}")))?;
 
         let results = stmt
-            .query_map(params![before], |row| {
-                Ok(SnapshotRecord {
-                    id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    repo_path: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    head_sha: row.get(3)?,
-                    stash_sha: row.get(4)?,
-                    plan_summary: row.get(5)?,
-                    rolled_back: row.get::<_, i32>(6)? != 0,
-                })
-            })
+            .query_map(params![before], Self::row_to_snapshot)
             .map_err(|e| TsugiError::LedgerError(format!("Failed to iterate snapshots: {e}")))?;
 
         let mut snapshots = Vec::new();
@@ -194,6 +195,20 @@ impl Ledger {
         }
 
         Ok(snapshots)
+    }
+
+    fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
+        Ok(SnapshotRecord {
+            id: row.get(0)?,
+            timestamp: row.get(1)?,
+            repo_path: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            head_sha: row.get(3)?,
+            stash_sha: row.get(4)?,
+            plan_summary: row.get(5)?,
+            rolled_back: row.get::<_, i32>(6)? != 0,
+            head_symbolic_ref: row.get::<_, Option<String>>(7).unwrap_or(None),
+            had_ongoing_op: row.get::<_, Option<i32>>(8).unwrap_or(None).unwrap_or(0) != 0,
+        })
     }
 
     /// Record a completed operation.
@@ -339,6 +354,8 @@ mod tests {
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             repo_path: "/tmp/repo_a".to_string(),
             head_sha: "abc1234".to_string(),
+            head_symbolic_ref: Some("refs/heads/main".to_string()),
+            had_ongoing_op: false,
             stash_sha: Some("def5678".to_string()),
             plan_summary: "Test snapshot".to_string(),
             rolled_back: false,
@@ -369,17 +386,32 @@ mod tests {
             timestamp: "2025-01-01T00:00:00Z".to_string(),
             repo_path: "/tmp/repo_a".to_string(),
             head_sha: "abc1234".to_string(),
+            head_symbolic_ref: None,
+            had_ongoing_op: false,
             stash_sha: None,
             plan_summary: "Test".to_string(),
             rolled_back: false,
         };
 
         ledger.insert_snapshot(&snapshot).unwrap();
+        ledger
+            .record_operation(
+                "/tmp/repo_a",
+                "test undo",
+                "Tier0",
+                "MUTATING_SAFE",
+                &["git status".to_string()],
+                true,
+                Some("rollback-test"),
+            )
+            .unwrap();
         ledger.mark_rolled_back("rollback-test").unwrap();
 
         // After rollback, get_latest_snapshot should return None (filtered out)
         let latest = ledger.get_latest_snapshot(None).unwrap();
         assert!(latest.is_none());
+        let ops = ledger.recent_operations(Some("/tmp/repo_a"), 5).unwrap();
+        assert!(ops[0].undo_triggered);
     }
 
     #[test]
@@ -393,6 +425,8 @@ mod tests {
             timestamp: "2025-01-01T10:00:00Z".to_string(),
             repo_path: "/repos/project_a".to_string(),
             head_sha: "commit_a".to_string(),
+            head_symbolic_ref: Some("refs/heads/main".to_string()),
+            had_ongoing_op: false,
             stash_sha: None,
             plan_summary: "Fix in A".to_string(),
             rolled_back: false,
@@ -402,6 +436,8 @@ mod tests {
             timestamp: "2025-01-01T11:00:00Z".to_string(),
             repo_path: "/repos/project_b".to_string(),
             head_sha: "commit_b".to_string(),
+            head_symbolic_ref: Some("refs/heads/main".to_string()),
+            had_ongoing_op: false,
             stash_sha: None,
             plan_summary: "Fix in B".to_string(),
             rolled_back: false,
