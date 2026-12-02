@@ -479,6 +479,14 @@ pub struct SnapshotRecord {
     /// HEAD SHA at snapshot time.
     pub head_sha: String,
 
+    /// Original symbolic HEAD ref (e.g. `refs/heads/main`) when attached, or `None` if detached.
+    #[serde(default)]
+    pub head_symbolic_ref: Option<String>,
+
+    /// Whether an ongoing multi-step operation (rebase/merge/cherry-pick/revert) was active at snapshot time.
+    #[serde(default)]
+    pub had_ongoing_op: bool,
+
     /// Stash object SHA (created via `git stash create`) if dirty working tree.
     pub stash_sha: Option<String>,
 
@@ -577,9 +585,13 @@ pub struct TsugiConfig {
     #[serde(default = "default_max_agent_steps")]
     pub max_agent_steps: usize,
 
-    /// Allow force-pushing or force-deleting protected branches (main, master, release/*).
+    /// Allow force-pushing or force-deleting protected branches (`protected_branches`).
     #[serde(default)]
     pub allow_protected_branch_rewrite: bool,
+
+    /// Protected branch names or prefix patterns (trailing `*`) blocked from force-push/delete by default.
+    #[serde(default = "default_protected_branches")]
+    pub protected_branches: Vec<String>,
 
     /// Idle timeout (seconds) after which the auto-managed llama-server daemon exits cleanly.
     #[serde(default = "default_daemon_idle_timeout_secs")]
@@ -600,6 +612,14 @@ fn default_max_agent_steps() -> usize {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_protected_branches() -> Vec<String> {
+    vec![
+        "main".to_string(),
+        "master".to_string(),
+        "release/*".to_string(),
+    ]
 }
 
 fn default_daemon_idle_timeout_secs() -> u64 {
@@ -959,6 +979,7 @@ impl Default for TsugiConfig {
             agentic_step_mode: true,
             max_agent_steps: default_max_agent_steps(),
             allow_protected_branch_rewrite: false,
+            protected_branches: default_protected_branches(),
             daemon_idle_timeout_secs: default_daemon_idle_timeout_secs(),
             daemon_port: default_daemon_port(),
             enable_kv_cache_quant: true,
