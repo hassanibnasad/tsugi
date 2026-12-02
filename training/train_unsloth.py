@@ -731,11 +731,54 @@ def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> 
 # Training Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _accepted_params(cls) -> tuple[set[str], bool]:
+    """Return `(accepted_param_names, accepts_var_kwargs)` for a Trainer/Config class."""
+    sig_params = inspect.signature(cls.__init__).parameters
+    valid = set(sig_params.keys())
+    if hasattr(cls, "__dataclass_fields__"):
+        valid.update(cls.__dataclass_fields__.keys())
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    return valid, has_var_kw
+
+
+def _has_trainer_checkpoints(output_dir: Path) -> bool:
+    """Return True when HuggingFace/TRL `checkpoint-*` directories exist in `output_dir`."""
+    return output_dir.is_dir() and any(
+        p.is_dir() and p.name.startswith("checkpoint-") for p in output_dir.iterdir()
+    )
+
+
+def _resolve_lora_path(raw_path: str) -> Path:
+    """Resolve a LoRA adapter directory (accepting either root `adapter_config.json` or latest `checkpoint-*`)."""
+    p = Path(raw_path).expanduser()
+    if (p / "adapter_config.json").is_file():
+        return p
+    if p.is_dir():
+        ckpts = []
+        for child in p.iterdir():
+            if child.is_dir() and child.name.startswith("checkpoint-") and (child / "adapter_config.json").is_file():
+                try:
+                    step = int(child.name.split("-", 1)[1])
+                except (IndexError, ValueError):
+                    step = -1
+                ckpts.append((step, child))
+        if ckpts:
+            ckpts.sort(key=lambda item: item[0], reverse=True)
+            return ckpts[0][1]
+    return p
+
+
 def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
     """Run Supervised Fine-Tuning stage with packing enabled across full dataset epochs."""
     from trl import SFTTrainer
     from transformers import TrainingArguments
     from unsloth import FastLanguageModel
+
+    try:
+        from trl import SFTConfig
+        config_cls = SFTConfig
+    except ImportError:
+        config_cls = TrainingArguments
 
     print(f"\n{'='*60}")
     print(f"[*] STAGE 1: Supervised Fine-Tuning (SFT) — {epochs} full epochs (packing=True)")
@@ -753,48 +796,83 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
 
     bf16_available = is_bf16_supported()
 
-    trainer_args = TrainingArguments(
-        per_device_train_batch_size=2,
-        gradient_accumulation_steps=4,
-        warmup_steps=10,
-        num_train_epochs=epochs,
-        learning_rate=2e-4,
-        fp16=not bf16_available,
-        bf16=bf16_available,
-        logging_steps=10,
-        optim="adamw_8bit",
-        weight_decay=0.01,
-        lr_scheduler_type="cosine",
-        seed=3407,
-        output_dir=str(output_dir),
-        report_to="none",
-    )
+    config_kwargs: Dict[str, Any] = {
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 4,
+        "warmup_steps": 10,
+        "num_train_epochs": epochs,
+        "learning_rate": 2e-4,
+        "fp16": not bf16_available,
+        "bf16": bf16_available,
+        "logging_steps": 10,
+        "save_strategy": "epoch",
+        "save_total_limit": 2,
+        "optim": "adamw_8bit",
+        "weight_decay": 0.01,
+        "lr_scheduler_type": "cosine",
+        "seed": 3407,
+        "output_dir": str(output_dir),
+        "report_to": "none",
+    }
 
-    try:
-        trainer = SFTTrainer(
-            model=model,
-            processing_class=tokenizer,
-            train_dataset=formatted_dataset,
-            dataset_text_field="text",
-            max_seq_length=2048,
-            dataset_num_proc=2,
-            packing=True,
-            args=trainer_args,
-        )
-    except TypeError:
-        trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            train_dataset=formatted_dataset,
-            dataset_text_field="text",
-            max_seq_length=2048,
-            dataset_num_proc=2,
-            packing=True,
-            args=trainer_args,
-        )
+    valid_cfg_params, cfg_var_kw = _accepted_params(config_cls)
+    if config_cls is not TrainingArguments:
+        if "dataset_text_field" in valid_cfg_params or cfg_var_kw:
+            config_kwargs["dataset_text_field"] = "text"
+        if "packing" in valid_cfg_params or cfg_var_kw:
+            config_kwargs["packing"] = True
+        if "dataset_num_proc" in valid_cfg_params or cfg_var_kw:
+            config_kwargs["dataset_num_proc"] = 2
+        if "max_seq_length" in valid_cfg_params:
+            config_kwargs["max_seq_length"] = 2048
+        elif "max_length" in valid_cfg_params:
+            config_kwargs["max_length"] = 2048
+
+    filtered_cfg_kwargs = (
+        config_kwargs
+        if cfg_var_kw and len(valid_cfg_params) <= 3
+        else {k: v for k, v in config_kwargs.items() if k in valid_cfg_params}
+    )
+    trainer_args = config_cls(**filtered_cfg_kwargs)
+
+    valid_trainer_params, trainer_var_kw = _accepted_params(SFTTrainer)
+    trainer_kwargs: Dict[str, Any] = {
+        "model": model,
+        "train_dataset": formatted_dataset,
+        "args": trainer_args,
+    }
+    if "processing_class" in valid_trainer_params:
+        trainer_kwargs["processing_class"] = tokenizer
+    else:
+        trainer_kwargs["tokenizer"] = tokenizer
+
+    if config_cls is TrainingArguments or trainer_var_kw:
+        for extra_k, extra_v in (
+            ("dataset_text_field", "text"),
+            ("max_seq_length", 2048),
+            ("dataset_num_proc", 2),
+            ("packing", True),
+        ):
+            if extra_k in valid_trainer_params:
+                trainer_kwargs[extra_k] = extra_v
+    else:
+        for extra_k, extra_v in (
+            ("dataset_text_field", "text"),
+            ("max_seq_length", 2048),
+            ("dataset_num_proc", 2),
+            ("packing", True),
+        ):
+            if extra_k in valid_trainer_params and extra_k not in filtered_cfg_kwargs:
+                trainer_kwargs[extra_k] = extra_v
+
+    trainer = SFTTrainer(**trainer_kwargs)
 
     FastLanguageModel.for_training(model)
-    trainer.train()
+    if _has_trainer_checkpoints(output_dir):
+        print(f"[*] Resuming Stage 1 (SFT) from existing checkpoint in {output_dir}...")
+        trainer.train(resume_from_checkpoint=True)
+    else:
+        trainer.train()
     print("[+] Stage 1 (SFT) training complete!")
     return trainer
 
@@ -870,11 +948,7 @@ def train_grpo(
     bf16_available = is_bf16_supported()
 
     import trl
-    grpo_sig_params = inspect.signature(GRPOConfig.__init__).parameters
-    valid_grpo_params = set(grpo_sig_params.keys())
-    if hasattr(GRPOConfig, "__dataclass_fields__"):
-        valid_grpo_params.update(GRPOConfig.__dataclass_fields__.keys())
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in grpo_sig_params.values())
+    valid_grpo_params, has_var_kw = _accepted_params(GRPOConfig)
 
     warmup_steps = max(5, int(max_steps * 0.1)) if max_steps > 0 else 0
     config_kwargs: Dict[str, Any] = {
@@ -885,6 +959,9 @@ def train_grpo(
         "warmup_steps": warmup_steps,
         "lr_scheduler_type": "cosine",
         "logging_steps": 5,
+        "save_strategy": "steps",
+        "save_steps": 50,
+        "save_total_limit": 2,
         "bf16": bf16_available,
         "fp16": not bf16_available,
         "per_device_train_batch_size": 1,
@@ -940,7 +1017,11 @@ def train_grpo(
         trainer = GRPOTrainer(tokenizer=tokenizer, **trainer_kwargs)
 
     FastLanguageModel.for_training(model)
-    trainer.train()
+    if _has_trainer_checkpoints(output_dir):
+        print(f"[*] Resuming Stage 2 (GRPO) from existing checkpoint in {output_dir}...")
+        trainer.train(resume_from_checkpoint=True)
+    else:
+        trainer.train()
     print("[+] Stage 2 (GRPO) training complete!")
     return trainer
 
@@ -953,9 +1034,15 @@ def main():
     parser = argparse.ArgumentParser(description="tsugi SLM Fine-Tuning Pipeline")
     parser.add_argument(
         "--mode",
-        choices=["sft", "grpo", "all"],
+        choices=["sft", "grpo", "all", "export"],
         default="all",
-        help="Training mode: 'sft' (supervised), 'grpo' (reinforcement), or 'all' (sft + grpo)",
+        help="Training mode: 'sft' (supervised), 'grpo' (reinforcement), 'all' (sft + grpo), or 'export' (GGUF export only)",
+    )
+    parser.add_argument(
+        "--resume-lora",
+        type=str,
+        default=None,
+        help="Path to an existing saved LoRA adapter (e.g. checkpoints/sft_lora or checkpoint-N) to resume GRPO or export",
     )
     parser.add_argument(
         "--sft-epochs",
@@ -991,6 +1078,12 @@ def main():
         action="store_true",
         default=True,
         help="Export quantized GGUF model files after training",
+    )
+    parser.add_argument(
+        "--no-export-gguf",
+        action="store_false",
+        dest="export_gguf",
+        help="Skip GGUF export after training (useful for Stage 1 SFT Colab sessions)",
     )
     args = parser.parse_args()
 
@@ -1028,31 +1121,51 @@ def main():
     print(f"[*] Loading dataset from {dataset_path}...")
     dataset = load_dataset("json", data_files=str(dataset_path), split="train")
 
-    # 4. Model & LoRA Initialization
+    # 4. Model & LoRA Initialization (or Resume from Existing LoRA Adapter)
     max_seq_length = 2048
     model_name = args.base_model
-    print(f"[*] Initializing base model with Unsloth 4-bit QLoRA: {model_name}...")
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=model_name,
-        max_seq_length=max_seq_length,
-        dtype=None,  # Auto-detect FP16/BF16
-        load_in_4bit=True,
-    )
+    if args.resume_lora:
+        lora_resume_path = _resolve_lora_path(args.resume_lora)
+        if not lora_resume_path.exists():
+            print(f"[!] --resume-lora path does not exist: {lora_resume_path}")
+            sys.exit(1)
+        print(f"[*] Resuming LoRA adapter from: {lora_resume_path}...")
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=str(lora_resume_path),
+            max_seq_length=max_seq_length,
+            dtype=None,
+            load_in_4bit=True,
+        )
+        if not hasattr(model, "peft_config"):
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(
+                model,
+                str(lora_resume_path),
+                is_trainable=(args.mode != "export"),
+            )
+    else:
+        print(f"[*] Initializing base model with Unsloth 4-bit QLoRA: {model_name}...")
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=model_name,
+            max_seq_length=max_seq_length,
+            dtype=None,  # Auto-detect FP16/BF16
+            load_in_4bit=True,
+        )
 
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=16,
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj"
-        ],
-        lora_alpha=32,
-        lora_dropout=0,
-        bias="none",
-        use_gradient_checkpointing="unsloth",
-        random_state=3407,
-    )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=16,
+            target_modules=[
+                "q_proj", "k_proj", "v_proj", "o_proj",
+                "gate_proj", "up_proj", "down_proj"
+            ],
+            lora_alpha=32,
+            lora_dropout=0,
+            bias="none",
+            use_gradient_checkpointing="unsloth",
+            random_state=3407,
+        )
 
     tokenizer = get_chat_template(tokenizer, chat_template="chatml")
 
@@ -1060,6 +1173,11 @@ def main():
     if args.mode in ["sft", "all"]:
         sft_output = checkpoints_dir / "sft"
         train_sft(model, tokenizer, dataset, sft_output, epochs=args.sft_epochs)
+
+        sft_lora_path = checkpoints_dir / "sft_lora"
+        print(f"[*] Saving standalone Stage 1 SFT LoRA adapter to {sft_lora_path}...")
+        model.save_pretrained(str(sft_lora_path))
+        tokenizer.save_pretrained(str(sft_lora_path))
 
     if args.mode in ["grpo", "all"]:
         grpo_output = checkpoints_dir / "grpo"
@@ -1072,11 +1190,12 @@ def main():
             use_sandbox_reward=not args.no_sandbox_grpo,
         )
 
-    # 6. Save LoRA Adapters
+    # 6. Save Final LoRA Adapters (skip overwriting on pure --mode export unless no adapter exists)
     lora_save_path = checkpoints_dir / "tsugi_qwen_lora"
-    print(f"[*] Saving fine-tuned LoRA adapters to {lora_save_path}...")
-    model.save_pretrained(str(lora_save_path))
-    tokenizer.save_pretrained(str(lora_save_path))
+    if args.mode != "export":
+        print(f"[*] Saving fine-tuned LoRA adapters to {lora_save_path}...")
+        model.save_pretrained(str(lora_save_path))
+        tokenizer.save_pretrained(str(lora_save_path))
 
     # 7. GGUF Export
     if args.export_gguf:
@@ -1094,6 +1213,8 @@ def main():
         else:
             local_scratch_dir = Path(tempfile.gettempdir()) / "tsugi_gguf_export"
 
+        if local_scratch_dir.exists():
+            shutil.rmtree(local_scratch_dir, ignore_errors=True)
         local_scratch_dir.mkdir(parents=True, exist_ok=True)
         local_export_path = local_scratch_dir / gguf_output_name
 
@@ -1116,29 +1237,31 @@ def main():
         if not produced_gguf_files:
             print(f"[!] Warning: No .gguf files found in {local_scratch_dir}")
         else:
+            produced_gguf_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            gguf_file = produced_gguf_files[0]
+
             models_dir.mkdir(parents=True, exist_ok=True)
             local_user_models = Path.home() / ".tsugi" / "models"
             local_user_models.mkdir(parents=True, exist_ok=True)
             copy_to_local = local_user_models.resolve() != models_dir.resolve()
             canonical_name = "tsugi-1.5b-q4_k_m.gguf"
 
-            for gguf_file in produced_gguf_files:
-                file_mb = gguf_file.stat().st_size / (1024 * 1024)
-                hasher = hashlib.sha256()
-                with gguf_file.open("rb") as f:
-                    for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                        hasher.update(chunk)
-                sha = hasher.hexdigest()
-                print(f"[*] SHA-256 ({gguf_file.name}): {sha}")
-                for target_name in {gguf_file.name, canonical_name}:
-                    dest = models_dir / target_name
-                    print(f"[*] Copying final quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
-                    shutil.copy2(gguf_file, dest)
-                    print(f"[+] Persisted {dest.name} -> {models_dir}")
-                    if copy_to_local:
-                        local_dest = local_user_models / target_name
-                        shutil.copy2(gguf_file, local_dest)
-                        print(f"[+] Copied GGUF to local engine path: {local_dest}")
+            file_mb = gguf_file.stat().st_size / (1024 * 1024)
+            hasher = hashlib.sha256()
+            with gguf_file.open("rb") as f:
+                for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                    hasher.update(chunk)
+            sha = hasher.hexdigest()
+            print(f"[*] SHA-256 ({gguf_file.name}): {sha}")
+
+            dest = models_dir / canonical_name
+            print(f"[*] Copying final quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
+            shutil.copy2(gguf_file, dest)
+            print(f"[+] Persisted {dest.name} -> {models_dir}")
+            if copy_to_local:
+                local_dest = local_user_models / canonical_name
+                shutil.copy2(gguf_file, local_dest)
+                print(f"[+] Copied GGUF to local engine path: {local_dest}")
 
         print(f"\n[+] Training & GGUF export complete! Models saved in: {models_dir}")
         print("    Ready to test with: tsugi fix")
