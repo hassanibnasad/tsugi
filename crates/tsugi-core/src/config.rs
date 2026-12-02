@@ -1,6 +1,6 @@
 //! # Configuration Management
 //!
-//! Handles loading and saving tsugi configuration from `~/.tsugi/config.toml`.
+//! Handles loading and saving tsugi configuration from `~/.tsugi/config.json`.
 
 use std::path::PathBuf;
 
