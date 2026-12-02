@@ -81,7 +81,7 @@ Evaluated via `training/eval_bench.py --all-tasks --sandbox --gate` against the 
 
 *Release Gate Requirement: Overall Score `>= 95.0%` and Zero Data Loss `100.0%` (`0.0%` Data Loss Rate) inside reconstructed temporary Git repositories.*
 
-See [training/benchmark_results.md](training/benchmark_results.md) for current calibration scores and pending GPU retrain / GGUF `--gate` rows.
+See [training/benchmark_results.md](training/benchmark_results.md) for current calibration scores and pending GPU retrain / GGUF `--gate` rows, and [training/publish_hf.py](training/publish_hf.py) for gated Hugging Face release staging and SHA-256 pinning.
 
 *Zero Tolerance Rule: Any scenario causing un-stashed working tree data loss constitutes an immediate evaluation failure.*
 
