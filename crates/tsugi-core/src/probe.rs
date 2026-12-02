@@ -69,8 +69,8 @@ pub fn probe_repo_state(path: &Path) -> Result<RepoState, TsugiError> {
     let remotes = probe_remotes(&repo);
     let submodules = probe_submodule_details(&repo);
     let is_shallow = probe_is_shallow(&repo);
-    let large_files = probe_large_files_in_index(&repo, 5_000_000);
-    let installed_hooks = probe_installed_hooks(&repo);
+    let large_files = probe_large_files_in_index(&repo, &repo_root, 5_000_000);
+    let installed_hooks = probe_installed_hooks(&repo, &repo_root);
     let graph_metrics = probe_graph_metrics(&repo, &recent_commits);
     let branches = probe_branches(&repo);
 
@@ -568,6 +568,8 @@ fn walk_commits(
         let _ = revwalk.hide(hide);
     }
 
+    let decoration_map = build_decoration_map(repo);
+
     revwalk
         .take(max_count)
         .filter_map(|oid_result| {
@@ -589,7 +591,7 @@ fn walk_commits(
                     .unwrap_or_else(|| secs.to_string())
             };
 
-            let decorations = collect_decorations(repo, oid);
+            let decorations = decoration_map.get(&oid).cloned().unwrap_or_default();
 
             Some(CommitEntry {
                 sha_short,
@@ -671,23 +673,26 @@ fn probe_incoming_commits(
     Vec::new()
 }
 
-/// Collect branch/tag names that point to a specific commit OID.
-fn collect_decorations(repo: &Repository, oid: git2::Oid) -> Vec<String> {
-    let mut decorations = Vec::new();
+/// Build a single-pass map from commit OID to branch/tag decorations (excluding internal tsugi snapshots).
+fn build_decoration_map(repo: &Repository) -> std::collections::HashMap<git2::Oid, Vec<String>> {
+    let mut map: std::collections::HashMap<git2::Oid, Vec<String>> = std::collections::HashMap::new();
 
     if let Ok(refs) = repo.references() {
         for reference in refs.flatten() {
+            if let Ok(name) = reference.name() {
+                if name.starts_with("refs/tsugi/") {
+                    continue;
+                }
+            }
             if let Some(target) = reference.target() {
-                if target == oid {
-                    if let Ok(shorthand) = reference.shorthand() {
-                        decorations.push(shorthand.to_string());
-                    }
+                if let Ok(shorthand) = reference.shorthand() {
+                    map.entry(target).or_default().push(shorthand.to_string());
                 }
             }
         }
     }
 
-    decorations
+    map
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -844,16 +849,53 @@ fn probe_is_shallow(repo: &Repository) -> bool {
     repo.is_shallow()
 }
 
-fn probe_large_files_in_index(repo: &Repository, max_bytes: usize) -> Vec<LargeFileEntry> {
+fn read_lfs_patterns(repo_root: &Path) -> Vec<String> {
+    let attrs_path = repo_root.join(".gitattributes");
+    let Ok(content) = std::fs::read_to_string(attrs_path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || !trimmed.contains("filter=lfs") {
+                return None;
+            }
+            trimmed.split_whitespace().next().map(|s| s.to_string())
+        })
+        .collect()
+}
+
+fn matches_lfs_pattern(path: &str, patterns: &[String]) -> bool {
+    let file_name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    patterns.iter().any(|pat| {
+        if let Some(ext) = pat.strip_prefix("*.") {
+            file_name.ends_with(&format!(".{ext}"))
+        } else {
+            path == pat || file_name == pat
+        }
+    })
+}
+
+fn probe_large_files_in_index(
+    repo: &Repository,
+    repo_root: &Path,
+    max_bytes: usize,
+) -> Vec<LargeFileEntry> {
+    let lfs_patterns = read_lfs_patterns(repo_root);
     let mut result = Vec::new();
     if let Ok(index) = repo.index() {
         for entry in index.iter() {
             if (entry.file_size as usize) > max_bytes {
                 let path = String::from_utf8_lossy(&entry.path).to_string();
+                let is_lfs_tracked = matches_lfs_pattern(&path, &lfs_patterns);
                 result.push(LargeFileEntry {
                     path,
                     size_bytes: entry.file_size as usize,
-                    is_lfs_tracked: false,
+                    is_lfs_tracked,
                 });
             }
         }
@@ -861,9 +903,22 @@ fn probe_large_files_in_index(repo: &Repository, max_bytes: usize) -> Vec<LargeF
     result
 }
 
-fn probe_installed_hooks(repo: &Repository) -> Vec<HookInfo> {
+fn probe_installed_hooks(repo: &Repository, repo_root: &Path) -> Vec<HookInfo> {
     let mut result = Vec::new();
-    let hooks_dir = repo.path().join("hooks");
+    let hooks_dir = repo
+        .config()
+        .ok()
+        .and_then(|cfg| cfg.get_string("core.hooksPath").ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(|custom| {
+            let p = Path::new(custom.trim());
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            }
+        })
+        .unwrap_or_else(|| repo.path().join("hooks"));
     let hook_names = ["pre-commit", "commit-msg", "pre-push", "post-merge", "pre-rebase"];
     for name in hook_names {
         let hook_path = hooks_dir.join(name);
