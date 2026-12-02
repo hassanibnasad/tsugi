@@ -359,15 +359,18 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
 
     // ─── 5. SHALLOW CLONE PATTERNS ───────────────────────────────────────────
 
-    if state.is_shallow || intent_matches_any(&intent, &["unshallow", "deepen clone", "full history", "shallow"]) {
-        if intent_matches_any(&intent, &["unshallow", "full history", "fetch all commits"]) || state.is_shallow {
-            return Some(plan(
-                "Converting shallow repository clone into a complete history clone",
-                RiskTier::MutatingSafe,
-                vec![step("git fetch --unshallow", "Fetch complete historical commit graph from remote", false)],
-                "git status",
-            ));
-        }
+    if intent_matches_any(&intent, &["unshallow", "full history", "fetch all commits", "deepen clone"]) {
+        let remote = primary_remote_name(state);
+        return Some(plan(
+            "Converting shallow repository clone into a complete history clone",
+            RiskTier::MutatingSafe,
+            vec![step(
+                &format!("git fetch --unshallow {remote}"),
+                "Fetch complete historical commit graph from remote",
+                false,
+            )],
+            "git status",
+        ));
     }
 
     // ─── 6. LARGE FILES / LFS PATTERNS ────────────────────────────────────────
@@ -405,15 +408,17 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
     }
 
     // ─── 7. REMOTE & PUSH / PULL / FAST-FORWARD PATTERNS ──────────────────────
+    let remote = primary_remote_name(state);
 
     // Fast-forward merge catch up
     if intent_matches_any(&intent, &["fast forward", "ff merge", "catch up branch", "ff-only"]) {
-        let upstream = state.tracking.as_ref().map(|t| t.upstream.as_str()).unwrap_or("origin/main");
+        let default_upstream = format!("{remote}/{current_branch}");
+        let upstream = state.tracking.as_ref().map(|t| t.upstream.as_str()).unwrap_or(default_upstream.as_str());
         return Some(plan(
             &format!("Fast-forward merging current branch with {upstream}"),
             RiskTier::MutatingSafe,
             vec![
-                step("git fetch origin", "Fetch latest commits from remote", false),
+                step(&format!("git fetch {remote}"), "Fetch latest commits from remote", false),
                 step(&format!("git merge --ff-only {upstream}"), "Fast-forward current branch without merge commit", false),
             ],
             "git reset --hard ORIG_HEAD",
@@ -425,7 +430,7 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
         return Some(plan(
             "Pruning stale remote-tracking branch references",
             RiskTier::MutatingSafe,
-            vec![step("git fetch --prune origin", "Remove references to branches deleted on origin", false)],
+            vec![step(&format!("git fetch --prune {remote}"), &format!("Remove references to branches deleted on {remote}"), false)],
             "git status",
         ));
     }
@@ -437,11 +442,11 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                 &format!("Branch '{current_branch}' has no upstream tracking branch"),
                 RiskTier::MutatingSafe,
                 vec![step(
-                    &format!("git push --set-upstream origin {current_branch}"),
-                    &format!("Push '{current_branch}' and set 'origin/{current_branch}' as the upstream"),
+                    &format!("git push --set-upstream {remote} {current_branch}"),
+                    &format!("Push '{current_branch}' and set '{remote}/{current_branch}' as the upstream"),
                     false,
                 )],
-                &format!("git push origin --delete {current_branch}"),
+                &format!("git push {remote} --delete {current_branch}"),
             ));
         }
 
@@ -454,12 +459,12 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                     RiskTier::MutatingDangerous,
                     vec![
                         step(
-                            &format!("git pull --rebase origin {current_branch}"),
+                            &format!("git pull --rebase {remote} {current_branch}"),
                             "Rebase local commits on top of remote changes",
                             true,
                         ),
                         step(
-                            &format!("git push --force-with-lease origin {current_branch}"),
+                            &format!("git push --force-with-lease {remote} {current_branch}"),
                             "Safely push rebased commits using lease protection",
                             true,
                         ),
@@ -474,7 +479,7 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                     &format!("Branch '{current_branch}' is {} commit(s) behind remote", tracking.behind),
                     RiskTier::MutatingSafe,
                     vec![step(
-                        &format!("git pull --ff-only origin {current_branch}"),
+                        &format!("git pull --ff-only {remote} {current_branch}"),
                         "Fast-forward local branch to match remote",
                         false,
                     )],
@@ -486,13 +491,14 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
 
     // Reset local to match remote completely (discard local commits)
     if intent_matches_any(&intent, &["reset to remote", "overwrite local with origin", "sync with origin", "match remote", "discard local commits"]) {
-        let upstream = state.tracking.as_ref().map(|t| t.upstream.as_str()).unwrap_or("origin/main");
+        let default_upstream = format!("{remote}/{current_branch}");
+        let upstream = state.tracking.as_ref().map(|t| t.upstream.as_str()).unwrap_or(default_upstream.as_str());
         return Some(plan(
             &format!("Resetting local branch '{current_branch}' to match remote '{upstream}'"),
             RiskTier::MutatingDangerous,
             vec![
                 step("git stash push -u -m 'pre-remote-reset-backup'", "Protect uncommitted working tree changes", false),
-                step("git fetch origin", "Ensure remote refs are up-to-date", false),
+                step(&format!("git fetch {remote}"), "Ensure remote refs are up-to-date", false),
                 step(&format!("git reset --hard {upstream}"), "Reset HEAD, index, and tracked files to remote state", true),
             ],
             "git stash pop",
@@ -534,14 +540,16 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
         ));
     }
 
-    // Amend commit message
-    if intent_matches_any(&intent, &["amend", "fix message", "edit message", "change message", "fix commit message"]) {
+    // Amend last commit (absorb staged changes without spawning interactive editor)
+    if intent_matches_any(&intent, &["amend", "absorb staged", "add to last commit"])
+        && !intent_matches_any(&intent, &["message", "rename commit"])
+    {
         return Some(plan(
-            "Amending the last commit message",
+            "Amending the last commit with currently staged changes",
             RiskTier::MutatingSafe,
             vec![step(
-                "git commit --amend",
-                "Open the editor to modify the last commit message and stage additional changes",
+                "git commit --amend --no-edit",
+                "Incorporate currently staged changes into HEAD without opening an interactive editor",
                 false,
             )],
             "git reset --soft HEAD@{1}",
@@ -595,16 +603,6 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
             RiskTier::ReadOnly,
             vec![step("git switch -", "Checkout the previously checked-out branch", false)],
             "git switch -",
-        ));
-    }
-
-    // Rename current branch
-    if intent_matches_any(&intent, &["rename branch", "rename current branch", "change branch name"]) {
-        return Some(plan(
-            "Renaming the current branch",
-            RiskTier::MutatingSafe,
-            vec![step("git branch -m <new-branch-name>", "Rename current branch locally", false)],
-            &format!("git branch -m {current_branch}"),
         ));
     }
 
@@ -932,6 +930,35 @@ fn resolve_undo_last_commit(state: &RepoState) -> ResolutionPlan {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Resolve the active remote name from tracking config or configured remotes (defaulting to `origin`).
+fn primary_remote_name(state: &RepoState) -> &str {
+    if let Some(ref tracking) = state.tracking {
+        let up = tracking
+            .upstream
+            .strip_prefix("refs/remotes/")
+            .unwrap_or(tracking.upstream.as_str());
+        if let Some(matched) = state
+            .remotes
+            .iter()
+            .filter(|r| up.starts_with(&format!("{}/", r.name)))
+            .max_by_key(|r| r.name.len())
+        {
+            return matched.name.as_str();
+        }
+        if let Some((remote, _)) = up.split_once('/') {
+            if !remote.is_empty() {
+                return remote;
+            }
+        }
+    }
+    state
+        .remotes
+        .first()
+        .map(|r| r.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("origin")
+}
+
 /// Check if the user's intent string contains any of the given keywords.
 fn intent_matches_any(intent: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| intent.contains(kw))
@@ -1137,5 +1164,37 @@ mod tests {
         let state = empty_state();
         let plan = try_resolve(&state, "something very unusual and complex");
         assert!(plan.is_none());
+    }
+
+    #[test]
+    fn test_shallow_clone_does_not_hijack_other_intents() {
+        let mut state = empty_state();
+        state.is_shallow = true;
+
+        let unstage_plan = try_resolve(&state, "unstage").expect("unstage should resolve in shallow clone");
+        assert!(unstage_plan.execution_steps[0].cmd.contains("restore --staged"));
+        assert!(!unstage_plan.execution_steps[0].cmd.contains("--unshallow"));
+
+        let undo_plan = try_resolve(&state, "undo last commit").expect("undo should resolve in shallow clone");
+        assert!(undo_plan.execution_steps[0].cmd.contains("reset"));
+    }
+
+    #[test]
+    fn test_non_origin_remote_used_when_tracked() {
+        let mut state = empty_state();
+        state.remotes.push(RemoteInfo {
+            name: "upstream".to_string(),
+            fetch_url: Some("https://github.com/org/repo.git".to_string()),
+            push_url: None,
+        });
+        state.tracking = Some(TrackingInfo {
+            upstream: "upstream/feature/auth".to_string(),
+            ahead: 1,
+            behind: 2,
+        });
+
+        let plan = try_resolve(&state, "push").expect("diverged push should match");
+        assert!(plan.execution_steps[0].cmd.contains("upstream"));
+        assert!(!plan.execution_steps[0].cmd.contains(" origin "));
     }
 }
