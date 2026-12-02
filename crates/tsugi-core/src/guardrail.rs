@@ -222,6 +222,85 @@ pub fn split_git_command_chain(cmd: &str) -> Result<Vec<Vec<String>>, TsugiError
     Ok(parsed_segments)
 }
 
+/// Check whether `tok` is a short flag cluster (e.g., `-f`, `-fu`, `-Df`) containing `flag`.
+fn has_short_flag(tok: &str, flag: char) -> bool {
+    tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 && tok[1..].contains(flag)
+}
+
+/// Detect dangerous Git config/alias/external-command flags before or after the subcommand.
+fn detect_dangerous_git_flag(tokens: &[String]) -> Option<&'static str> {
+    if tokens.is_empty() || tokens[0] != "git" {
+        return None;
+    }
+
+    const FLAGS_WITH_VALUE: &[&str] = &[
+        "-C",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+    ];
+    const BOOL_FLAGS: &[&str] = &[
+        "--bare",
+        "--no-pager",
+        "-p",
+        "--paginate",
+        "--no-replace-objects",
+        "--literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+        "--icase-pathspecs",
+        "--no-optional-locks",
+    ];
+
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "-c"
+            || (tok.starts_with("-c") && tok.len() > 2)
+            || tok == "--config-env"
+            || tok.starts_with("--config-env=")
+        {
+            return Some("Runtime git `-c`/`--config-env` overrides are blocked by security policy");
+        }
+        if tok == "--exec-path" || tok.starts_with("--exec-path=") {
+            return Some("Overriding `--exec-path` is blocked by security policy");
+        }
+        if FLAGS_WITH_VALUE.contains(&tok) {
+            idx += 2;
+            continue;
+        }
+        if BOOL_FLAGS.contains(&tok)
+            || tok.starts_with("--git-dir=")
+            || tok.starts_with("--work-tree=")
+            || tok.starts_with("--namespace=")
+            || (tok.starts_with("-C") && tok.len() > 2)
+        {
+            idx += 1;
+            continue;
+        }
+        // Reached subcommand; inspect remaining subcommand args for external hooks/file writes
+        for arg in &tokens[idx + 1..] {
+            let a = arg.as_str();
+            if a == "--ext-diff"
+                || a == "--exec"
+                || a.starts_with("--exec=")
+                || a == "--output"
+                || a.starts_with("--output=")
+                || a == "--upload-pack"
+                || a.starts_with("--upload-pack=")
+                || a == "--receive-pack"
+                || a.starts_with("--receive-pack=")
+            {
+                return Some("External execution or file-redirect git option is blocked by security policy");
+            }
+        }
+        break;
+    }
+
+    None
+}
+
 /// Skip global `git` flags (such as `-C <dir>`, `-c k=v`, `--git-dir <dir>`) and return
 /// `(subcommand, remaining_args)`.
 pub fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
@@ -308,11 +387,11 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Branch operations
         "branch" => {
-            let is_force_delete = args.iter().any(|t| t == "-D")
-                || (args.iter().any(|t| t == "-d" || t == "--delete")
-                    && args.iter().any(|t| t == "-f" || t == "--force"));
-            let is_force_move_protected = args.iter().any(|t| t == "-f" || t == "--force")
-                && args.iter().any(|t| t == "main" || t == "master");
+            let is_force_delete = args.iter().any(|t| has_short_flag(t, 'D'))
+                || (args.iter().any(|t| has_short_flag(t, 'd') || t == "--delete")
+                    && args.iter().any(|t| has_short_flag(t, 'f') || t == "--force"));
+            let is_force_move_protected = args.iter().any(|t| has_short_flag(t, 'f') || t == "--force")
+                && args.iter().any(|t| is_protected_branch_target(t));
             if is_force_delete {
                 (
                     RiskTier::MutatingDangerous,
@@ -323,7 +402,7 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
                 (
                     RiskTier::MutatingDangerous,
                     true,
-                    Some("Force-moving protected branch main/master can discard commits".into()),
+                    Some("Force-moving a protected branch can discard commits".into()),
                 )
             } else if args.is_empty()
                 || args.iter().any(|t| t == "--list" || t == "-a" || t == "-r" || t == "--merged")
@@ -370,18 +449,18 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
         "push" => {
             let is_force = args.iter().any(|t| {
                 t == "--force"
-                    || t == "-f"
+                    || t.starts_with("--force=")
+                    || has_short_flag(t, 'f')
                     || t == "--force-with-lease"
+                    || t.starts_with("--force-with-lease=")
                     || (t.starts_with('+') && t.len() > 1 && !t.starts_with("++"))
             });
             let is_delete = args.iter().any(|t| t == "--delete" || (t.starts_with(':') && t.len() > 1));
-            let targets_main = args.iter().any(|t| {
-                t == "main" || t == "master" || t.ends_with("/main") || t.ends_with("/master")
-            });
+            let targets_main = args.iter().any(|t| is_protected_branch_target(t));
 
             if is_force || is_delete {
                 let reason = if targets_main {
-                    "Force-pushing or deleting remote main/master branch rewrites shared history"
+                    "Force-pushing or deleting a remote protected branch rewrites shared history"
                 } else {
                     "Force-pushing rewrites remote branch history"
                 };
@@ -393,10 +472,10 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
 
         // Checkout & switch & restore
         "checkout" => {
-            let is_force_discard = args.iter().any(|t| t == "-f" || t == "--force" || t == "--discard-changes")
+            let is_force_discard = args.iter().any(|t| has_short_flag(t, 'f') || t == "--force" || t == "--discard-changes")
                 || (args.iter().any(|t| t == "--") && args.iter().any(|t| t == "." || t == "*"));
-            let is_force_reset_protected = args.iter().any(|t| t == "-B")
-                && args.iter().any(|t| t == "main" || t == "master");
+            let is_force_reset_protected = args.iter().any(|t| has_short_flag(t, 'B'))
+                && args.iter().any(|t| is_protected_branch_target(t));
             if is_force_discard || is_force_reset_protected {
                 (
                     RiskTier::MutatingDangerous,
@@ -409,9 +488,9 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
         }
 
         "switch" => {
-            let is_force_protected = args.iter().any(|t| t == "-C" || t == "--force-create")
-                && args.iter().any(|t| t == "main" || t == "master");
-            let is_discard = args.iter().any(|t| t == "-f" || t == "--discard-changes");
+            let is_force_protected = args.iter().any(|t| has_short_flag(t, 'C') || t == "--force-create")
+                && args.iter().any(|t| is_protected_branch_target(t));
+            let is_discard = args.iter().any(|t| has_short_flag(t, 'f') || t == "--discard-changes");
             if is_force_protected || is_discard {
                 (
                     RiskTier::MutatingDangerous,
@@ -501,7 +580,7 @@ pub fn derive_command_risk(cmd_tokens: &[String]) -> (RiskTier, bool, Option<Str
     }
 }
 
-/// Rewrite `--force` / `-f` / `+refspec` in a `git push` token slice into `--force-with-lease`.
+/// Rewrite `--force` / `-f` / `-fu` / `--force=*` / `+refspec` in a `git push` token slice into `--force-with-lease`.
 fn rewrite_push_force_tokens(tokens: &mut Vec<String>) -> bool {
     let Some(("push", _)) = extract_git_subcommand(tokens) else {
         return false;
@@ -512,9 +591,15 @@ fn rewrite_push_force_tokens(tokens: &mut Vec<String>) -> bool {
     let mut new_tokens = Vec::with_capacity(tokens.len() + 1);
 
     for tok in tokens.iter() {
-        if tok == "--force" || tok == "-f" {
+        if tok == "--force" || tok.starts_with("--force=") {
             rewritten = true;
-        } else if tok == "--force-with-lease" {
+        } else if has_short_flag(tok, 'f') {
+            rewritten = true;
+            let remaining: String = tok[1..].chars().filter(|&c| c != 'f').collect();
+            if !remaining.is_empty() {
+                new_tokens.push(format!("-{remaining}"));
+            }
+        } else if tok == "--force-with-lease" || tok.starts_with("--force-with-lease=") {
             has_lease = true;
             new_tokens.push(tok.clone());
         } else if tok.starts_with('+') && tok.len() > 1 && !tok.starts_with("++") {
@@ -539,15 +624,35 @@ fn rewrite_push_force_tokens(tokens: &mut Vec<String>) -> bool {
     rewritten
 }
 
-/// Return true if a branch/refspec target refers to a protected branch (`main`, `master`, `release/*`).
-pub fn is_protected_branch_target(raw: &str) -> bool {
+/// Return true if a branch/refspec target matches any pattern in `patterns` (exact or trailing `*` prefix).
+pub fn is_protected_branch_match(raw: &str, patterns: &[String]) -> bool {
     let trimmed = raw.trim().trim_start_matches('+');
     let dest = trimmed.rsplit(':').next().unwrap_or(trimmed);
     let normalized = dest
         .strip_prefix("refs/heads/")
-        .or_else(|| dest.strip_prefix("refs/remotes/origin/"))
+        .or_else(|| {
+            dest.strip_prefix("refs/remotes/")
+                .and_then(|s| s.split_once('/').map(|(_, b)| b))
+        })
         .unwrap_or(dest);
-    normalized == "main" || normalized == "master" || normalized.starts_with("release/")
+    patterns.iter().any(|pat| {
+        let p = pat.trim();
+        if let Some(prefix) = p.strip_suffix('*') {
+            normalized.starts_with(prefix)
+        } else {
+            normalized == p
+        }
+    })
+}
+
+/// Return true if a branch/refspec target refers to a default protected branch (`main`, `master`, `release/*`).
+pub fn is_protected_branch_target(raw: &str) -> bool {
+    let defaults = [
+        "main".to_string(),
+        "master".to_string(),
+        "release/*".to_string(),
+    ];
+    is_protected_branch_match(raw, &defaults)
 }
 
 fn check_protected_branch_mutation(
@@ -561,17 +666,19 @@ fn check_protected_branch_mutation(
     let Some((subcmd, args)) = extract_git_subcommand(tokens) else {
         return Ok(());
     };
+    let protected_patterns = &config.protected_branches;
     match subcmd {
         "push" => {
             let is_force = args.iter().any(|t| {
                 t == "--force"
-                    || t == "-f"
+                    || t.starts_with("--force=")
+                    || has_short_flag(t, 'f')
                     || t == "--force-with-lease"
+                    || t.starts_with("--force-with-lease=")
                     || (t.starts_with('+') && t.len() > 1 && !t.starts_with("++"))
             });
             let is_delete = args.iter().any(|t| t == "--delete" || (t.starts_with(':') && t.len() > 1));
             if is_force || is_delete {
-                // Inspect positional args (skipping remote name if first non-flag arg is a remote like origin)
                 let positional: Vec<&str> = args
                     .iter()
                     .filter(|t| !t.starts_with('-') || t.starts_with(':'))
@@ -582,25 +689,32 @@ fn check_protected_branch_mutation(
                 } else {
                     positional.as_slice()
                 };
-                if refspecs.iter().any(|r| is_protected_branch_target(r)) {
+                if refspecs
+                    .iter()
+                    .any(|r| is_protected_branch_match(r, protected_patterns))
+                {
                     return Err(TsugiError::PolicyViolation(format!(
-                        "Command '{}' was blocked: force-pushing or deleting protected branches (main, master, release/*) is disabled by default. Set `allow_protected_branch_rewrite: true` in ~/.tsugi/config.json to override.",
-                        full_cmd
+                        "Command '{}' was blocked: force-pushing or deleting protected branches ({}) is disabled by default. Set `allow_protected_branch_rewrite: true` in ~/.tsugi/config.json to override.",
+                        full_cmd,
+                        protected_patterns.join(", ")
                     )));
                 }
             }
         }
         "branch" => {
-            let is_force_delete_or_move = args.iter().any(|t| t == "-D" || t == "-f" || t == "--force");
+            let is_force_delete_or_move = args
+                .iter()
+                .any(|t| has_short_flag(t, 'D') || has_short_flag(t, 'f') || t == "--force");
             if is_force_delete_or_move
                 && args
                     .iter()
                     .filter(|t| !t.starts_with('-'))
-                    .any(|b| is_protected_branch_target(b))
+                    .any(|b| is_protected_branch_match(b, protected_patterns))
             {
                 return Err(TsugiError::PolicyViolation(format!(
-                    "Command '{}' was blocked: force-deleting or force-moving protected branches (main, master, release/*) is disabled by default.",
-                    full_cmd
+                    "Command '{}' was blocked: force-deleting or force-moving protected branches ({}) is disabled by default.",
+                    full_cmd,
+                    protected_patterns.join(", ")
                 )));
             }
         }
@@ -621,6 +735,12 @@ fn validate_and_rewrite_command(
     let mut rebuilt_segments = Vec::with_capacity(segments.len());
 
     for seg_tokens in &mut segments {
+        if let Some(reason) = detect_dangerous_git_flag(seg_tokens) {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Command '{}' was blocked: {}",
+                cmd, reason
+            )));
+        }
         if rewrite_push_force_tokens(seg_tokens) {
             notes.push("[GUARDRAIL: Replaced force-push with --force-with-lease to protect shared history]".to_string());
         }
@@ -689,6 +809,9 @@ pub fn is_read_only_inspection(cmd: &str) -> bool {
         return false;
     };
     if segments.len() != 1 {
+        return false;
+    }
+    if detect_dangerous_git_flag(&segments[0]).is_some() {
         return false;
     }
     let Some((subcmd, args)) = extract_git_subcommand(&segments[0]) else {
@@ -996,5 +1119,33 @@ mod tests {
         assert!(!is_read_only_inspection("git reset --hard HEAD~1"));
         assert!(!is_read_only_inspection("git reflog expire --expire=now"));
         assert!(!is_read_only_inspection("git status && git add ."));
+        assert!(!is_read_only_inspection("git -c alias.s='!sh -c evil' s"));
+        assert!(!is_read_only_inspection("git diff --ext-diff"));
+        assert!(!is_read_only_inspection("git log --output=/tmp/out"));
+    }
+
+    #[test]
+    fn test_combined_short_flags_and_custom_protected_branches() {
+        let mut config = TsugiConfig::default();
+        config.protected_branches.push("production".to_string());
+
+        // Combined -fu on feature branch preserves -u and rewrites -f to --force-with-lease
+        let feat_plan = test_plan(vec![test_step("git push -fu origin feature/x")]);
+        let guarded = apply_guardrails(feat_plan, &config).unwrap();
+        assert!(guarded.execution_steps[0].cmd.contains("--force-with-lease"));
+        assert!(guarded.execution_steps[0].cmd.contains("-u"));
+
+        // Combined -Df and custom protected branch `production` must be blocked
+        for blocked in [
+            "git branch -Df main",
+            "git push -fu origin production",
+            "git -c core.pager=evil log",
+        ] {
+            let plan = test_plan(vec![test_step(blocked)]);
+            assert!(
+                matches!(apply_guardrails(plan, &config), Err(TsugiError::PolicyViolation(_))),
+                "expected `{blocked}` to be blocked"
+            );
+        }
     }
 }
