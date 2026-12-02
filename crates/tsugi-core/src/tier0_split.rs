@@ -132,7 +132,7 @@ fn extract_workspace_package(p: &str) -> Option<String> {
     if parts.len() >= 3
         && matches!(
             parts[0],
-            "crates" | "packages" | "apps" | "services" | "modules" | "libs"
+            "crates" | "packages" | "apps" | "services" | "modules" | "libs" | "src" | "lib" | "internal" | "pkg"
         )
     {
         let raw = parts[1];
@@ -140,6 +140,12 @@ fn extract_workspace_package(p: &str) -> Option<String> {
         if !scope.is_empty() {
             return Some(scope.to_string());
         }
+    }
+    if p.starts_with("migrations/") {
+        return Some("db".to_string());
+    }
+    if p.starts_with("scripts/") {
+        return Some("scripts".to_string());
     }
     if p.starts_with("training/") {
         return Some("training".to_string());
