@@ -78,19 +78,35 @@ pub fn split_with_llm(
 }
 
 fn build_split_user_prompt(files: &[ChangedFile]) -> String {
+    const MAX_FILES: usize = 30;
+    const MAX_PROMPT_CHARS: usize = 3500;
     let mut prompt = String::from("Cluster these changed files into logical, atomic commits:\n\n");
 
-    for f in files {
-        prompt.push_str(&format!(
+    let mut included = 0usize;
+    for f in files.iter().take(MAX_FILES) {
+        let mut entry = format!(
             "- file: \"{}\" ({}, +{}, -{})\n",
             f.path, f.status, f.additions, f.deletions
-        ));
-        if !f.diff_preview.is_empty() {
-            prompt.push_str("  diff preview:\n");
-            for line in f.diff_preview.lines().take(4) {
-                prompt.push_str(&format!("    {line}\n"));
+        );
+        if !f.diff_preview.is_empty() && files.len() <= 15 {
+            entry.push_str("  diff preview:\n");
+            for line in f.diff_preview.lines().take(3) {
+                let clipped: String = line.chars().take(120).collect();
+                entry.push_str(&format!("    {clipped}\n"));
             }
         }
+        if prompt.len() + entry.len() > MAX_PROMPT_CHARS && included > 0 {
+            break;
+        }
+        prompt.push_str(&entry);
+        included += 1;
+    }
+
+    if files.len() > included {
+        prompt.push_str(&format!(
+            "\n({} additional changed files omitted for context budget)\n",
+            files.len() - included
+        ));
     }
 
     prompt
