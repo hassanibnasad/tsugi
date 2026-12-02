@@ -33,6 +33,13 @@ const TARGET_HOOKS: &[&str] = &[
     "pre-rebase",
     "post-checkout",
     "pre-merge-commit",
+];
+
+/// Hooks to clean up during uninstall (including legacy `reference-transaction`).
+const UNINSTALL_HOOKS: &[&str] = &[
+    "pre-rebase",
+    "post-checkout",
+    "pre-merge-commit",
     "reference-transaction",
 ];
 
@@ -147,6 +154,24 @@ fn install_local_hooks(repo_path: &Path) -> Result<()> {
 fn install_global_hooks() -> Result<()> {
     let home = dirs::home_dir().context("Cannot determine home directory")?;
     let global_hooks_dir = home.join(".tsugi").join("hooks");
+
+    // Guard against silently clobbering an existing corporate/custom global core.hooksPath
+    if let Ok(existing_out) = Command::new("git")
+        .args(["config", "--global", "--get", "core.hooksPath"])
+        .output()
+    {
+        if existing_out.status.success() {
+            let existing = String::from_utf8_lossy(&existing_out.stdout).trim().to_string();
+            let existing_norm = existing.replace('\\', "/");
+            let ours_norm = global_hooks_dir.to_string_lossy().replace('\\', "/");
+            if !existing.is_empty() && existing_norm != ours_norm {
+                anyhow::bail!(
+                    "Refusing to overwrite existing global git `core.hooksPath` ({existing}). Run `tsugi guard install` per-repository instead, or unset `core.hooksPath` manually first."
+                );
+            }
+        }
+    }
+
     fs::create_dir_all(&global_hooks_dir)?;
 
     println!("\n  {} Installing global tsugi guard hooks into: {}", "🛡".cyan().bold(), global_hooks_dir.display());
@@ -249,7 +274,7 @@ pub fn uninstall_hooks(repo_path: &Path, global: bool) -> Result<()> {
         let git_dir = find_git_dir(repo_path)?;
         let hooks_dir = git_dir.join("hooks");
 
-        for hook_name in TARGET_HOOKS {
+        for hook_name in UNINSTALL_HOOKS {
             let hook_file = hooks_dir.join(hook_name);
             if hook_file.exists() {
                 let content = fs::read_to_string(&hook_file).unwrap_or_default();
