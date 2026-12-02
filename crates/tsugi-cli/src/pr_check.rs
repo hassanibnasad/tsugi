@@ -81,12 +81,16 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
     let base_branch = custom_base
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
-            if repo.find_branch("main", git2::BranchType::Local).is_ok()
-                || repo.find_branch("origin/main", git2::BranchType::Remote).is_ok()
-            {
+            if repo.find_branch("main", git2::BranchType::Local).is_ok() {
                 "main".to_string()
-            } else {
+            } else if repo.find_branch("origin/main", git2::BranchType::Remote).is_ok() {
+                "origin/main".to_string()
+            } else if repo.find_branch("master", git2::BranchType::Local).is_ok() {
                 "master".to_string()
+            } else if repo.find_branch("origin/master", git2::BranchType::Remote).is_ok() {
+                "origin/master".to_string()
+            } else {
+                "main".to_string()
             }
         });
 
@@ -219,9 +223,10 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         }
     }
 
-    // 6. Secret scanning on diff
+    // 6. Secret scanning on three-dot merge-base diff (only changes introduced by this branch)
+    let diff_range = format!("{}...HEAD", base_branch);
     let diff_output = Command::new("git")
-        .args(["diff", &rev_range])
+        .args(["diff", &diff_range])
         .current_dir(repo_path)
         .output();
 
@@ -251,11 +256,40 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
     })
 }
 
-/// Detect common secret/credential tokens in unified diff output without regex dependencies.
+/// Detect common secret/credential tokens in added lines of unified diff output.
 pub fn scan_diff_for_secrets(diff_str: &str) -> Vec<&'static str> {
     let mut detected = Vec::new();
-    let has_aws_key = diff_str.match_indices("AKIA").any(|(idx, _)| {
-        let suffix = &diff_str[idx + 4..];
+    let mut added_buf = String::new();
+    let mut added_secret_file = false;
+
+    for line in diff_str.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            let file_name = Path::new(path.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if file_name == ".env"
+                || file_name.starts_with(".env.")
+                || file_name == "id_rsa"
+                || file_name == "id_ed25519"
+                || file_name.ends_with(".pem")
+            {
+                added_secret_file = true;
+            }
+            continue;
+        }
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added_buf.push_str(&line[1..]);
+            added_buf.push('\n');
+        }
+    }
+
+    if added_secret_file {
+        detected.push("Sensitive Environment or Key File");
+    }
+
+    let has_aws_key = added_buf.match_indices("AKIA").any(|(idx, _)| {
+        let suffix = &added_buf[idx + 4..];
         let token_chars: Vec<char> = suffix.chars().take(16).collect();
         token_chars.len() == 16
             && token_chars
@@ -272,12 +306,17 @@ pub fn scan_diff_for_secrets(diff_str: &str) -> Vec<&'static str> {
         ("GitHub Fine-Grained Token", "github_pat_"),
         ("Stripe Live API Key", "sk_live_"),
         ("API Live Secret Key", "sk-live-"),
+        ("Slack Bot/User Token", "xoxb-"),
+        ("Slack User Token", "xoxp-"),
+        ("Google API Key", "AIza"),
         ("Private Key Header", "-----BEGIN RSA PRIVATE KEY-----"),
         ("Private Key Header", "-----BEGIN OPENSSH PRIVATE KEY-----"),
         ("Private Key Header", "-----BEGIN EC PRIVATE KEY-----"),
+        ("Private Key Header", "-----BEGIN PRIVATE KEY-----"),
+        ("Private Key Header", "-----BEGIN PGP PRIVATE KEY BLOCK-----"),
     ];
     for (name, pat) in prefixes {
-        if diff_str.contains(pat) && !detected.contains(&name) {
+        if added_buf.contains(pat) && !detected.contains(&name) {
             detected.push(name);
         }
     }
@@ -327,9 +366,50 @@ mod tests {
         let clean = "+let x = \"AKIA_NOT_A_REAL_KEY\";\n";
         assert!(scan_diff_for_secrets(clean).is_empty());
 
+        // Removing a previously leaked secret must NOT fail the scan
+        let removed_only = "-const GH = \"ghp_1234567890abcdef\";\n";
+        assert!(scan_diff_for_secrets(removed_only).is_empty());
+
         let leaked = "+const AWS_KEY = \"AKIAIOSFODNN7EXAMPLE\";\n+const GH = \"ghp_1234567890abcdef\";\n";
         let hits = scan_diff_for_secrets(leaked);
         assert!(hits.contains(&"AWS Access Key"));
         assert!(hits.contains(&"GitHub Personal Token"));
+    }
+
+    #[test]
+    fn test_pr_check_uses_merge_base_three_dot_diff() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@test.com"]);
+        std::fs::write(tmp.path().join("app.txt"), "base\n").unwrap();
+        run_git(&["add", "app.txt"]);
+        run_git(&["commit", "-m", "chore: initial commit"]);
+
+        // Create feature branch with clean commit
+        run_git(&["switch", "-c", "feat/clean-pr"]);
+        std::fs::write(tmp.path().join("feat.txt"), "clean feature\n").unwrap();
+        run_git(&["add", "feat.txt"]);
+        run_git(&["commit", "-m", "feat: add clean feature"]);
+
+        // Independently commit a secret-like string onto `main` AFTER branching
+        run_git(&["switch", "main"]);
+        std::fs::write(tmp.path().join("other.txt"), "TOKEN=ghp_unrelatedMainCommitSecret123\n").unwrap();
+        run_git(&["add", "other.txt"]);
+        run_git(&["commit", "-m", "chore: unrelated main commit"]);
+
+        // PR check on feat/clean-pr must NOT flag main's commit as a leak in the PR
+        run_git(&["switch", "feat/clean-pr"]);
+        let report = run_pr_check(tmp.path(), Some("main")).unwrap();
+        assert!(report.is_ready(), "unrelated commit on main must not fail feat branch PR check");
     }
 }
