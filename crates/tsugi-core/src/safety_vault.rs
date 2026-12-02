@@ -77,15 +77,26 @@ impl SafetyVault {
         let repo_root = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
         let norm_path = normalize_repo_path(repo_path);
 
-        // 1. Capture HEAD SHA
+        // 1. Capture HEAD SHA, symbolic branch ref, and ongoing-op state
         let head_sha = repo
             .head()
             .ok()
             .and_then(|h| h.target())
             .map(|oid| oid.to_string())
             .unwrap_or_else(|| "unborn".to_string());
+        let head_symbolic_ref = if repo.head_detached().unwrap_or(false) {
+            None
+        } else {
+            repo.find_reference("HEAD")
+                .ok()
+                .and_then(|r| r.symbolic_target().ok().flatten().map(|s| s.to_string()))
+        };
+        let had_ongoing_op = repo.state() != git2::RepositoryState::Clean;
 
-        debug!("SafetyVault checkpoint: HEAD = {}", head_sha);
+        debug!(
+            "SafetyVault checkpoint: HEAD = {}, symbolic_ref = {:?}, ongoing_op = {}",
+            head_sha, head_symbolic_ref, had_ongoing_op
+        );
 
         // 2. Create stash commit object for working tree without modifying index/refs
         let stash_sha = create_stash_object(&repo_root, &head_sha)?;
@@ -121,6 +132,8 @@ impl SafetyVault {
             timestamp: Utc::now().to_rfc3339(),
             repo_path: norm_path,
             head_sha,
+            head_symbolic_ref,
+            had_ongoing_op,
             stash_sha,
             plan_summary: plan.root_cause.clone(),
             rolled_back: false,
@@ -158,8 +171,43 @@ impl SafetyVault {
     ) -> Result<(), TsugiError> {
         info!("SafetyVault: rolling back snapshot {}", snapshot.id);
 
-        // 1. Reset HEAD to recorded SHA
+        // 1. Clean up any interrupted multi-step operation introduced after snapshot
+        if !snapshot.had_ongoing_op {
+            if let Ok(repo) = Repository::discover(repo_path) {
+                let git_dir = repo.path();
+                for dir_name in ["rebase-merge", "rebase-apply"] {
+                    let p = git_dir.join(dir_name);
+                    if p.exists() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+                for file_name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "SQUASH_MSG", "MERGE_MSG"] {
+                    let p = git_dir.join(file_name);
+                    if p.exists() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+
+        // 2. Restore original branch ref or detached HEAD before resetting
         if snapshot.head_sha != "unborn" {
+            if let Some(ref sym_ref) = snapshot.head_symbolic_ref {
+                let _ = Command::new("git")
+                    .args(["update-ref", sym_ref, &snapshot.head_sha])
+                    .current_dir(repo_path)
+                    .output();
+                let _ = Command::new("git")
+                    .args(["symbolic-ref", "HEAD", sym_ref])
+                    .current_dir(repo_path)
+                    .output();
+            } else {
+                let _ = Command::new("git")
+                    .args(["checkout", "--detach", &snapshot.head_sha])
+                    .current_dir(repo_path)
+                    .output();
+            }
+
             let output = Command::new("git")
                 .args(["reset", "--hard", &snapshot.head_sha])
                 .current_dir(repo_path)
@@ -908,5 +956,49 @@ mod tests {
         // Verify conflict state was restored accurately
         let restored_content = std::fs::read_to_string(&file_path).unwrap();
         assert_eq!(restored_content, original_conflict_content);
+    }
+
+    #[test]
+    fn test_safety_vault_restores_original_branch_after_branch_switch() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("app.txt");
+        std::fs::write(&file_path, "v1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("app.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let first_commit = repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let original_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+        let db_path = tmp.path().join("vault.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+        let plan = test_plan();
+        let snapshot = vault.checkpoint(tmp.path(), &plan).unwrap();
+        assert!(snapshot.head_symbolic_ref.is_some());
+
+        // Simulate plan switching to a new branch and committing
+        let out = Command::new("git")
+            .args(["switch", "-c", "feature/temp-switch"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::fs::write(&file_path, "v2\n").unwrap();
+        Command::new("git").args(["add", "app.txt"]).current_dir(tmp.path()).output().unwrap();
+        Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "v2"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        // Roll back: must switch back to original_branch at first_commit
+        vault.rollback_latest(tmp.path()).unwrap();
+        let head = repo.head().unwrap();
+        assert_eq!(head.shorthand().unwrap(), original_branch);
+        assert_eq!(head.target().unwrap(), first_commit);
     }
 }
