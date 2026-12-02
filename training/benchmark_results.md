@@ -14,12 +14,13 @@
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Ground Truth (Oracle Plan) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 
-> **Pending GPU Retrain & GGUF Evaluation**:
+> **Pending GPU Retrain & Hugging Face Release**:
 > The 200-sample multi-task Oracle calibration above passed `--all-tasks --sandbox --gate` (`100.0%` overall, `100.0%` zero data loss).
-> Run the following on a CUDA GPU environment (Colab or local >=6 GB VRAM) to populate **Stock Qwen2.5-Coder-1.5B**, **Stage 1 SFT**, and **Stage 2 GRPO (`tsugi-1.5b-q4_k_m.gguf`)** rows and pin `CUSTOM_FINETUNE_MODEL_SHA256` in `crates/tsugi-core/src/config.rs`:
+> Run the following on a CUDA GPU environment (Colab or local >=6 GB VRAM) to populate **Zero-Shot Base**, **Stage 1 SFT**, **Stage 2 GRPO**, and **GGUF (`tsugi-1.5b-q4_k_m.gguf`)** rows, pin `CUSTOM_FINETUNE_MODEL_SHA256` in `crates/tsugi-core/src/config.rs`, and publish to Hugging Face:
 >
 > ```bash
 > python training/synthetic_generator.py
 > python training/train_unsloth.py --mode all --sft-epochs 2 --grpo-steps 300
 > python training/eval_bench.py --all-tasks --eval-ground-truth --benchmark-all --gguf-path ~/.tsugi/models/tsugi-1.5b-q4_k_m.gguf --sandbox --gate
+> python training/publish_hf.py --pin-sha --push
 > ```
