@@ -168,7 +168,16 @@ impl TsugiEngine {
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
 
-        // Path A: Natural language intent or conversational REPL session with ready LLM
+        // Path A: Deterministic Tier-0 fast-path (<2ms) for simple, non-conflicted, single-turn intents
+        if session_history.is_empty() && state.conflicts.is_empty() {
+            if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
+                info!("Tier-0 fast-path resolved canonical scenario");
+                let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                return Ok(PlanOutcome::Ready(guarded));
+            }
+        }
+
+        // Path B: Complex, conversational, or conflicted intent with ready LLM
         if has_intent && is_ready {
             info!("Invoking local LLM inference backend (primary brain)");
             match self.inference.generate_plan_with_history(state, user_intent, session_history, &self.config) {
@@ -187,7 +196,7 @@ impl TsugiEngine {
             }
         }
 
-        // Path B: Natural language intent or REPL session when LLM is NOT set up -> Tier-0 offline fallback
+        // Path C: Natural language intent or REPL session when LLM is NOT set up -> Tier-0 offline fallback
         if has_intent && !is_ready {
             info!("Local LLM not ready — using Tier-0 deterministic offline fallback");
             if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
@@ -195,13 +204,6 @@ impl TsugiEngine {
                 return Ok(PlanOutcome::Ready(guarded));
             }
             return Ok(PlanOutcome::SetupNeeded);
-        }
-
-        // Path C: Bare, zero-intent status check -> Tier-0 fast status diagnostic
-        if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
-            info!("Tier-0 fast-path matched zero-intent diagnosis");
-            let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
-            return Ok(PlanOutcome::Ready(guarded));
         }
 
         // If zero-intent has no Tier-0 rule match, consult LLM if ready or signal SetupNeeded
@@ -230,6 +232,16 @@ impl TsugiEngine {
         let mut state = self.probe(repo_path)?;
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
+
+        if session_history.is_empty() && state.conflicts.is_empty() {
+            if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                return Ok(AgentPlanOutcome::Ready {
+                    plan: guarded,
+                    observations: Vec::new(),
+                });
+            }
+        }
 
         if !has_intent || !is_ready {
             return match self.plan_with_history(&state, user_intent, session_history)? {
@@ -319,9 +331,10 @@ impl TsugiEngine {
         }
 
         // Final fallback if max inspection iterations elapsed without emitting a Plan
-        let final_plan = self.inference.generate_plan_with_history(
+        let final_plan = self.inference.generate_plan_with_context(
             &state,
             user_intent,
+            &observations,
             session_history,
             &self.config,
         )?;
@@ -647,6 +660,24 @@ impl TsugiEngine {
         let snapshot = self.vault.checkpoint(repo_path, &synth_plan)?;
         info!("Safety checkpoint {} created before split commits", snapshot.id);
 
+        // Clear any pre-staged index entries (protected by the snapshot above) so cluster 1
+        // does not accidentally sweep unrelated previously-staged files.
+        let has_head = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(repo_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let reset_args = if has_head {
+            vec!["reset", "-q"]
+        } else {
+            vec!["rm", "-r", "--cached", "-q", "."]
+        };
+        let _ = std::process::Command::new("git")
+            .args(&reset_args)
+            .current_dir(repo_path)
+            .output();
+
         let mut executed_commits = Vec::new();
 
         // 2. Execute each commit in sequence
@@ -774,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tsugi_engine_llm_primary_when_ready() {
+    fn test_tsugi_engine_tier0_fastpath_and_llm_routing() {
         let tmp = TempDir::new().unwrap();
         let repo = git2::Repository::init(tmp.path()).unwrap();
 
@@ -790,20 +821,83 @@ mod tests {
 
         let db_path = tmp.path().join("ledger.sqlite");
         let vault = SafetyVault::open(&db_path).unwrap();
-        // Backend is ready -> MUST route directly to LLM primary brain
         let inference = Box::new(MockInferenceBackend::with_default_test_plan().with_ready(true));
         let config = TsugiConfig::default();
 
         let engine = TsugiEngine::with_components(config, vault, inference);
         let state = engine.probe(tmp.path()).unwrap();
 
-        // Even for a canonical Tier-0 intent like "unstage", LLM is primary brain
-        let plan_outcome = engine.plan(&state, "unstage").unwrap();
-        assert!(matches!(plan_outcome, PlanOutcome::Ready(_)));
-        if let PlanOutcome::Ready(plan) = plan_outcome {
-            assert_eq!(plan.source, crate::types::PlanSource::LlmPrimary);
-            assert_eq!(plan.root_cause, "Mock resolution");
+        // Canonical Tier-0 intent resolves deterministically in <2ms even when LLM is ready
+        let fast_outcome = engine.plan(&state, "unstage").unwrap();
+        match fast_outcome {
+            PlanOutcome::Ready(plan) => assert_eq!(plan.source, crate::types::PlanSource::Tier0),
+            other => panic!("Expected Tier-0 Ready outcome, got {:?}", other),
         }
+
+        // Complex / file-specific intent routes directly to the LLM primary brain
+        let complex_outcome = engine
+            .plan(&state, "unstage file.txt without disturbing other staged edits")
+            .unwrap();
+        match complex_outcome {
+            PlanOutcome::Ready(plan) => {
+                assert_eq!(plan.source, crate::types::PlanSource::LlmPrimary);
+                assert_eq!(plan.root_cause, "Mock resolution");
+            }
+            other => panic!("Expected LLM Ready outcome, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_execute_split_ignores_pre_staged_unrelated_files() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        let init_file = tmp.path().join("init.txt");
+        std::fs::write(&init_file, "init\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("init.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[]).unwrap();
+
+        // User already staged docs/api.md BEFORE running split across two clusters
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/api.md"), "# API\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join("crates/tsugi-core")).unwrap();
+        std::fs::write(tmp.path().join("crates/tsugi-core/lib.rs"), "// core\n").unwrap();
+        index.add_path(Path::new("docs/api.md")).unwrap();
+        index.write().unwrap();
+
+        // Set git user config so CLI git commit works inside tmp repo
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        let db_tmp = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db_tmp.path().join("ledger.sqlite")).unwrap();
+        let engine = TsugiEngine::with_components(
+            TsugiConfig::default(),
+            vault,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+
+        let plan = engine.plan_split(tmp.path()).expect("plan split should succeed");
+        assert_eq!(plan.commits.len(), 2);
+
+        let observer = CapturingObserver::new(true);
+        let executed = engine
+            .execute_split(tmp.path(), &plan, &observer)
+            .expect("split with pre-staged files should succeed cleanly");
+        assert_eq!(executed.len(), 2);
     }
 
     #[test]
