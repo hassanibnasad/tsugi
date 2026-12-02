@@ -106,6 +106,31 @@ fn parse_conflict_spans(lines: &[&str]) -> Vec<ConflictSpan> {
     spans
 }
 
+fn is_generated_lockfile(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "poetry.lock"
+            | "go.sum"
+            | "Gemfile.lock"
+    )
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let clipped: String = text.chars().take(max_chars).collect();
+    format!("{clipped}\n... (truncated)")
+}
+
 /// Synthesize a conflict-free merged file for `conflict` using 3-way blobs and hunk splicing.
 pub fn synthesize_conflict_resolution(
     repo_path: &Path,
@@ -113,6 +138,13 @@ pub fn synthesize_conflict_resolution(
     conflict: &ConflictEntry,
     config: &TsugiConfig,
 ) -> Result<MergeSynthesis, TsugiError> {
+    if is_generated_lockfile(&conflict.path) {
+        return Err(TsugiError::InferenceError(format!(
+            "Skipping AI 3-way merge for generated lockfile '{}': choose `--ours`/`--theirs` and regenerate via your package manager",
+            conflict.path
+        )));
+    }
+
     let blobs = read_conflict_stage_blobs(repo_path, &conflict.path)?;
     let working = blobs.working.as_deref().ok_or_else(|| {
         TsugiError::InferenceError(format!(
@@ -121,6 +153,8 @@ pub fn synthesize_conflict_resolution(
         ))
     })?;
 
+    let uses_crlf = working.contains("\r\n");
+    let line_ending = if uses_crlf { "\r\n" } else { "\n" };
     let trailing_newline = working.ends_with('\n');
     let lines: Vec<&str> = working.lines().collect();
     let spans = parse_conflict_spans(&lines);
@@ -145,8 +179,8 @@ pub fn synthesize_conflict_resolution(
 
         let ctx_before_start = span.start_line.saturating_sub(15);
         let ctx_after_end = (span.end_line + 15).min(lines.len());
-        let ctx_before = lines[ctx_before_start..span.start_line].join("\n");
-        let ctx_after = lines[span.end_line..ctx_after_end].join("\n");
+        let ctx_before = clip_chars(&lines[ctx_before_start..span.start_line].join("\n"), 1200);
+        let ctx_after = clip_chars(&lines[span.end_line..ctx_after_end].join("\n"), 1200);
 
         let (sys, usr) = build_hunk_prompt(
             state,
@@ -194,9 +228,9 @@ pub fn synthesize_conflict_resolution(
         output_lines.push((*line).to_string());
     }
 
-    let mut resolved_content = output_lines.join("\n");
+    let mut resolved_content = output_lines.join(line_ending);
     if trailing_newline && !resolved_content.ends_with('\n') {
-        resolved_content.push('\n');
+        resolved_content.push_str(line_ending);
     }
 
     if contains_conflict_markers(&resolved_content) {
@@ -244,12 +278,15 @@ fn build_hunk_prompt(
     };
 
     let base_snippet = if !span.base_lines.is_empty() {
-        span.base_lines.join("\n")
+        clip_chars(&span.base_lines.join("\n"), 1200)
     } else if let Some(ref base_full) = blobs.base {
-        base_full.lines().take(40).collect::<Vec<_>>().join("\n")
+        clip_chars(&base_full.lines().take(40).collect::<Vec<_>>().join("\n"), 1200)
     } else {
         String::from("(no common ancestor snippet)")
     };
+
+    let ours_block = clip_chars(&span.ours_lines.join("\n"), 1200);
+    let theirs_block = clip_chars(&span.theirs_lines.join("\n"), 1200);
 
     let user = format!(
         "FILE: {}\nCONFLICT_TYPE: {}\nHUNK: {}/{}\nONGOING_OP: {}\nINCOMING_COMMITS: {}\n\n\
@@ -268,9 +305,9 @@ Return strict JSON with `rationale`, `resolved_code`, and `confidence`.",
         ctx_before,
         base_snippet,
         span.ours_label,
-        span.ours_lines.join("\n"),
+        ours_block,
         span.theirs_label,
-        span.theirs_lines.join("\n"),
+        theirs_block,
         ctx_after
     );
 
