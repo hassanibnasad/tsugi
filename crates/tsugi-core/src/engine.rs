@@ -68,6 +68,18 @@ pub trait InferenceBackend: Send + Sync {
         self.generate_plan(state, user_intent, config)
     }
 
+    /// Generate a resolution plan given state, intent, gathered inspection observations, and history.
+    fn generate_plan_with_context(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        _observations: &[AgentObservation],
+        history: &[SessionTurn],
+        config: &TsugiConfig,
+    ) -> Result<ResolutionPlan, TsugiError> {
+        self.generate_plan_with_history(state, user_intent, history, config)
+    }
+
     /// Perform one bounded agentic reasoning step (`INSPECT`, `RESOLVE_CONFLICT`,
     /// `ASK_CLARIFICATION`, or final `PLAN`), given accumulated read-only observations.
     fn next_agent_step(
@@ -118,6 +130,23 @@ impl InferenceBackend for LlamaCliBackend {
         config: &TsugiConfig,
     ) -> Result<ResolutionPlan, TsugiError> {
         resolve_with_llm_with_history(state, user_intent, history, config)
+    }
+
+    fn generate_plan_with_context(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        config: &TsugiConfig,
+    ) -> Result<ResolutionPlan, TsugiError> {
+        resolve_with_llm_with_history_and_observations(
+            state,
+            user_intent,
+            observations,
+            history,
+            config,
+        )
     }
 
     fn next_agent_step(
@@ -343,10 +372,21 @@ pub fn resolve_agent_step(
     let fact_sheet = state.to_fact_sheet_bounded(4500);
     let (_, user_prompt) =
         build_prompt_parts(&fact_sheet, user_intent, observations, session_history, false);
-    let chatml_prompt = format_chatml_prompt(AGENT_SYSTEM_PROMPT, &user_prompt);
+    let system_prompt = if config.use_few_shot_examples {
+        format!(
+            "{AGENT_SYSTEM_PROMPT}\n\nExamples:\n\
+[REPO_STATE]\nHEAD: ATTACHED to feature/auth (a1b2c3d)\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nTRACKING: origin/feature/auth (ahead 2, behind 3)\nUSER_INTENT: inspect commit graph before rebasing\n\
+{{\"action\":\"INSPECT\",\"thought\":\"Need merge-base and upstream log before choosing rebase strategy.\",\"inspect_cmds\":[\"git merge-base HEAD origin/main\",\"git log --oneline -n 6\"]}}\n\n\
+[REPO_STATE]\nHEAD: ATTACHED to feature/auth (a1b2c3d)\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nOBSERVATIONS:\n$ git merge-base HEAD origin/main\n9e8d7c6\nUSER_INTENT: rebase safely onto origin/main\n\
+{{\"action\":\"PLAN\",\"thought\":\"Merge base verified; replay branch onto origin/main.\",\"plan\":{{\"root_cause\":\"Local branch diverged from origin/main\",\"risk_tier\":\"HISTORY_REWRITE\",\"execution_steps\":[{{\"cmd\":\"git rebase origin/main\",\"explanation\":\"Replay local commits linearly onto origin/main\",\"requires_confirmation\":true}}],\"rollback_cmd\":\"git rebase --abort\",\"confidence\":0.94}}}}"
+        )
+    } else {
+        AGENT_SYSTEM_PROMPT.to_string()
+    };
+    let chatml_prompt = format_chatml_prompt(&system_prompt, &user_prompt);
 
     let (raw_output, tier) = query_llm_with_messages(
-        AGENT_SYSTEM_PROMPT,
+        &system_prompt,
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_agent_step.gbnf", TSUGI_AGENT_STEP_GBNF)),
