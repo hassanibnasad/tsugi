@@ -1575,12 +1575,77 @@ def incident_wip_cleanup_before_pr(rng: random.Random) -> Tuple[str, str, Dict[s
         "risk_tier": "HISTORY_REWRITE",
         "execution_steps": [
             {
-                "cmd": f"git rebase --autosquash {base_branch}",
+                "cmd": f"git rebase -i --autosquash {base_branch}",
                 "explanation": f"Automatically fold fixup!/squash! commits against {base_branch}.",
                 "requires_confirmation": True,
             }
         ],
         "rollback_cmd": "git reset --hard ORIG_HEAD",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_multi_remote_sync(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    remote = rng.choice(["upstream", "fork", "company"])
+    ahead = rng.randint(1, 3)
+    behind = rng.randint(1, 4)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        tracking=f"{remote}/{branch} (ahead {ahead}, behind {behind})",
+        remotes=[
+            f"origin:https://github.com/dev/fork.git",
+            f"{remote}:https://github.com/org/core.git",
+        ],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        f"Sync {branch} with its tracked remote {remote} without losing local commits",
+        f"Pull latest changes from {remote}/{branch} cleanly using rebase",
+    ]
+    plan = {
+        "root_cause": f"Branch '{branch}' tracks non-origin remote '{remote}/{branch}' ({ahead} ahead, {behind} behind).",
+        "risk_tier": "HISTORY_REWRITE",
+        "execution_steps": [
+            {
+                "cmd": f"git pull --rebase {remote} {branch}",
+                "explanation": f"Replay local commits onto updated {remote}/{branch}.",
+                "requires_confirmation": True,
+            }
+        ],
+        "rollback_cmd": "git rebase --abort",
+    }
+    return fact_sheet, rng.choice(intents), plan
+
+
+def incident_shallow_clone_normal_work(rng: random.Random) -> Tuple[str, str, Dict[str, Any]]:
+    branch = random_branch(rng)
+    sha = random_sha(rng)
+    target = rng.choice(FILES)
+    fact_sheet = format_repo_state(
+        head=f"ATTACHED to {branch} ({sha})",
+        is_shallow=True,
+        staged="+1 ~0 -0 R0",
+        staged_files=[f"A {target}"],
+        remotes=["origin:https://github.com/enterprise/monorepo.git"],
+        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+    )
+    intents = [
+        f"Unstage {target} without changing clone depth",
+        f"Remove {target} from staging area in this shallow repo",
+    ]
+    plan = {
+        "root_cause": f"User wants to unstage '{target}' in a shallow clone without fetching full history.",
+        "risk_tier": "MUTATING_SAFE",
+        "execution_steps": [
+            {
+                "cmd": f"git restore --staged {target}",
+                "explanation": f"Unstage {target} while preserving edits on disk and keeping shallow clone intact.",
+                "requires_confirmation": False,
+            }
+        ],
+        "rollback_cmd": f"git add {target}",
     }
     return fact_sheet, rng.choice(intents), plan
 
@@ -1620,6 +1685,8 @@ INCIDENT_GENERATORS = [
     incident_revert_conflict,
     incident_rebase_onto_moved_base,
     incident_wip_cleanup_before_pr,
+    incident_multi_remote_sync,
+    incident_shallow_clone_normal_work,
 ]
 
 
@@ -1630,21 +1697,24 @@ INCIDENT_GENERATORS = [
 def generate_split_task(rng: random.Random) -> Dict[str, Any]:
     """Generates atomic commit splitting training examples conforming to tsugi_split.gbnf."""
     num_commits = rng.randint(2, 3)
+    mod_suffix = rng.choice(["v2", "core", "service", "handler", "client", "util"])
     categories = [
-        ("feat", "auth", ["src/auth.ts", "src/services/payment.ts"], "feat(auth): implement authentication and token validation"),
-        ("docs", "readme", ["README.md", "docs/api.md"], "docs(readme): update API documentation and getting started guide"),
-        ("test", "core", ["tests/integration_test.rs", "tests/unit_test.rs"], "test(core): add unit and integration test coverage"),
-        ("chore", "deps", ["package.json", "Cargo.toml"], "chore(deps): bump dependencies and lockfiles"),
-        ("style", "ui", ["src/styles/theme.css", "src/components/Header.tsx"], "style(ui): adjust dark mode styling and theme variables"),
-        ("refactor", "storage", ["pkg/storage/s3.go", "internal/server/server.go"], "refactor(storage): modularize cloud storage client"),
-        ("ci", "actions", [".github/workflows/ci.yml", "Dockerfile"], "ci(actions): streamline build and containerization workflows"),
+        ("feat", "auth", ["src/auth.ts", "src/services/payment.ts", f"src/auth/{mod_suffix}.ts"], f"feat(auth): implement authentication and {mod_suffix} validation"),
+        ("feat", "api", [f"src/routes/{mod_suffix}.ts", "src/api/handler.rs", f"app/api/{mod_suffix}.py"], f"feat(api): add {mod_suffix} endpoint and request handling"),
+        ("docs", "readme", ["README.md", "docs/api.md", "docs/architecture.md"], "docs(readme): update API documentation and getting started guide"),
+        ("test", "core", ["tests/integration_test.rs", f"tests/{mod_suffix}_test.py", f"src/{mod_suffix}.test.ts"], f"test(core): add {mod_suffix} unit and integration test coverage"),
+        ("chore", "deps", ["package.json", "Cargo.toml", "pyproject.toml"], "chore(deps): bump dependencies and build configuration"),
+        ("style", "ui", ["src/styles/theme.css", "src/components/Header.tsx", "frontend/src/App.tsx"], "style(ui): adjust dark mode styling and theme variables"),
+        ("refactor", "storage", ["pkg/storage/s3.go", "internal/server/server.go", f"lib/{mod_suffix}.rs"], f"refactor(storage): modularize {mod_suffix} storage layer"),
+        ("ci", "actions", [".github/workflows/ci.yml", "Dockerfile", "docker-compose.yml"], "ci(actions): streamline build and containerization workflows"),
+        ("feat", "db", ["migrations/0002_add_index.sql", f"migrations/0003_{mod_suffix}.sql"], f"feat(db): add {mod_suffix} schema migration"),
     ]
     chosen = rng.sample(categories, num_commits)
     all_files = []
     commits_json = []
 
     for c_type, scope, files, msg in chosen:
-        commit_files = rng.sample(files, rng.randint(1, len(files)))
+        commit_files = rng.sample(files, rng.randint(1, min(2, len(files))))
         for f in commit_files:
             status = rng.choice(["modified", "added", "deleted"])
             adds = rng.randint(5, 50)
@@ -1654,7 +1724,7 @@ def generate_split_task(rng: random.Random) -> Dict[str, Any]:
                 "status": status,
                 "additions": adds,
                 "deletions": dels,
-                "preview": f"// Changes in {f}\n+// Added functionality\n-// Legacy code"
+                "preview": f"// Changes in {f}\n+// Added {scope} functionality\n-// Legacy code"
             })
         commits_json.append({
             "commit_type": c_type,
@@ -1662,6 +1732,16 @@ def generate_split_task(rng: random.Random) -> Dict[str, Any]:
             "message": msg,
             "explanation": f"Cluster related {c_type} changes for {scope} subsystem.",
             "files": commit_files
+        })
+
+    if rng.random() < 0.2:
+        unassigned = rng.choice([".env.local", "debug.log", "scratch.tmp"])
+        all_files.append({
+            "path": unassigned,
+            "status": "untracked",
+            "additions": 3,
+            "deletions": 0,
+            "preview": "+DEBUG=true"
         })
 
     user_lines = ["Cluster these changed files into logical, atomic commits:\n"]
@@ -1689,103 +1769,133 @@ def generate_split_task(rng: random.Random) -> Dict[str, Any]:
 # Task C: Contextual Command Explanations Generator (tsugi explain)
 # ─────────────────────────────────────────────────────────────────────────────
 
-EXPLAIN_CATALOG = [
-    (
-        "git rebase -i HEAD~3",
-        "Interactive rebase for the last 3 commits. Opens an editor allowing you to reorder, squash (combine), edit commit messages, or drop commits before pushing.",
-        "READ_ONLY",
-        "git rebase --abort"
-    ),
-    (
-        "git push --force-with-lease origin main",
-        "Safe force push to origin/main. Updates the remote branch only if the remote ref matches your local tracking ref, preventing accidental overwrite of teammate commits.",
-        "MUTATING_SAFE",
-        "git reflog / git reset"
-    ),
-    (
-        "git reset --soft HEAD~1",
-        "Soft reset moves HEAD back one commit while keeping all changes in the staging area (index), allowing you to amend or recombine commits.",
-        "MUTATING_SAFE",
-        "git commit -C ORIG_HEAD"
-    ),
-    (
-        "git reset --hard HEAD~1",
-        "Hard reset moves HEAD back one commit and discards all unstaged and staged working tree modifications. WARNING: uncommitted edits will be lost.",
-        "MUTATING_DANGEROUS",
-        "git reset --hard ORIG_HEAD"
-    ),
-    (
-        "git restore --staged src/auth.ts",
-        "Unstages changes in src/auth.ts from the Git index while keeping all your edits in the working tree.",
-        "MUTATING_SAFE",
-        "git add src/auth.ts"
-    ),
-    (
-        "git restore package.json",
-        "Discards working tree modifications in package.json, restoring it to match the current HEAD.",
-        "MUTATING_DANGEROUS",
-        "git checkout HEAD -- package.json"
-    ),
-    (
-        "git worktree add ../hotfix main",
-        "Creates a linked worktree at '../hotfix' with the 'main' branch checked out, allowing simultaneous work without switching branches or stashing.",
-        "MUTATING_SAFE",
-        "git worktree remove ../hotfix"
-    ),
-    (
-        "git clean -fd",
-        "Permanently deletes all untracked files and untracked directories from your working tree. Use with caution as this bypasses the trash.",
-        "MUTATING_DANGEROUS",
-        "None (permanently removed)"
-    ),
-    (
-        "git submodule update --init --recursive",
-        "Initializes, fetches, and checks out all registered submodules and nested submodules to the commit SHAs recorded by the parent project.",
-        "MUTATING_SAFE",
-        "git submodule deinit -f --all"
-    ),
-    (
-        "git cherry-pick 4a8b1c9",
-        "Applies the changes introduced by commit 4a8b1c9 onto your currently active branch as a new commit.",
-        "MUTATING_SAFE",
-        "git cherry-pick --abort"
-    ),
-    (
-        "git bisect start HEAD v1.2.0",
-        "Begins a binary search between bad commit HEAD and good commit v1.2.0 to locate the commit that introduced a regression.",
-        "READ_ONLY",
-        "git bisect reset"
-    ),
-    (
-        "git merge --squash feature/payments",
-        "Takes all commits from feature/payments and stages them as a single commit in your working tree without creating a merge commit.",
-        "MUTATING_SAFE",
-        "git reset --hard HEAD"
-    ),
-    (
-        "git fetch --prune origin",
-        "Fetches updates from origin and removes stale local tracking branches whose remote counterparts were deleted on the server.",
-        "MUTATING_SAFE",
-        "git fetch"
-    ),
-]
+def _generate_parametric_explain_entry(rng: random.Random) -> Tuple[str, str, str, str]:
+    """Generate diverse parameterized Git commands and explanations."""
+    branch = random_branch(rng)
+    base_branch = rng.choice(["main", "develop", "origin/main"])
+    file_path = rng.choice(FILES)
+    sha = random_sha(rng)
+    depth = rng.randint(1, 5)
+    remote = rng.choice(["origin", "upstream"])
+    tag_or_ref = rng.choice([f"v1.{rng.randint(0, 9)}.0", sha])
+    wt_dir = f"../wt-{rng.choice(['hotfix', 'review', 'patch'])}-{rng.randint(10, 99)}"
+
+    templates = [
+        (
+            f"git rebase -i HEAD~{depth}",
+            f"Interactive rebase for the last {depth} commits. Opens an editor allowing you to reorder, squash, edit commit messages, or drop commits before pushing.",
+            "HISTORY_REWRITE",
+            "git rebase --abort",
+        ),
+        (
+            f"git rebase --onto {base_branch} {branch} feature/next",
+            f"Transplants commits on feature/next created after {branch} directly onto {base_branch}, excluding intermediate {branch} commits.",
+            "HISTORY_REWRITE",
+            "git reset --hard ORIG_HEAD",
+        ),
+        (
+            f"git push --force-with-lease {remote} {branch}",
+            f"Safe force push to {remote}/{branch}. Updates the remote branch only if the remote ref still matches your last fetched ref, preventing accidental overwrites of teammate commits.",
+            "HISTORY_REWRITE",
+            "git reflog / git reset",
+        ),
+        (
+            f"git reset --soft HEAD~{depth}",
+            f"Soft reset moves HEAD back {depth} commit(s) while keeping all changes staged in the index, allowing you to amend or recombine commits.",
+            "MUTATING_SAFE",
+            "git commit -C ORIG_HEAD",
+        ),
+        (
+            f"git reset --hard HEAD~{depth}",
+            f"Hard reset moves HEAD back {depth} commit(s) and discards all staged and unstaged changes in tracked files. WARNING: uncommitted edits will be lost.",
+            "MUTATING_DANGEROUS",
+            "git reset --hard ORIG_HEAD",
+        ),
+        (
+            f"git restore --staged {file_path}",
+            f"Unstages changes in {file_path} from the Git index while preserving your edits in the working tree.",
+            "MUTATING_SAFE",
+            f"git add {file_path}",
+        ),
+        (
+            f"git restore {file_path}",
+            f"Discards unstaged working tree modifications in {file_path}, restoring it to match HEAD.",
+            "MUTATING_DANGEROUS",
+            f"git checkout HEAD -- {file_path}",
+        ),
+        (
+            f"git worktree add {wt_dir} {branch}",
+            f"Creates a linked worktree at '{wt_dir}' with '{branch}' checked out, enabling parallel work without switching branches or stashing.",
+            "MUTATING_SAFE",
+            f"git worktree remove {wt_dir}",
+        ),
+        (
+            "git clean -fd",
+            "Permanently deletes all untracked files and untracked directories from your working tree without moving them to trash.",
+            "MUTATING_DANGEROUS",
+            "None (permanently removed)",
+        ),
+        (
+            "git submodule update --init --recursive",
+            "Initializes, fetches, and checks out all registered submodules and nested submodules at the commit SHAs recorded by the parent repository.",
+            "MUTATING_SAFE",
+            "git submodule deinit -f --all",
+        ),
+        (
+            f"git cherry-pick {sha}",
+            f"Applies the exact patch introduced by commit {sha} onto your active branch as a new commit.",
+            "MUTATING_SAFE",
+            "git cherry-pick --abort",
+        ),
+        (
+            f"git bisect start HEAD {tag_or_ref}",
+            f"Begins a binary search between bad commit HEAD and known-good reference {tag_or_ref} to isolate the commit that introduced a regression.",
+            "READ_ONLY",
+            "git bisect reset",
+        ),
+        (
+            f"git merge --squash {branch}",
+            f"Applies all changes from {branch} and stages them as a single commit in your working tree without recording a merge commit.",
+            "MUTATING_SAFE",
+            "git reset --hard HEAD",
+        ),
+        (
+            f"git fetch --prune {remote}",
+            f"Fetches updates from {remote} and prunes stale remote-tracking branches deleted on the server.",
+            "MUTATING_SAFE",
+            f"git fetch {remote}",
+        ),
+    ]
+    return rng.choice(templates)
+
 
 def generate_explain_task(rng: random.Random) -> Dict[str, Any]:
-    """Generates command explanation training pairs."""
-    cmd, explanation, tier, rollback = rng.choice(EXPLAIN_CATALOG)
-    intents = [
-        f"Explain what this command does: {cmd}",
-        f"USER_INTENT: explain {cmd}",
-        f"What does `{cmd}` do and what is the risk?",
-        f"explain {cmd}",
-    ]
-    intent = rng.choice(intents)
+    """Generates contextual command explanation training pairs aligned with explain.rs."""
+    cmd, explanation, tier, rollback = _generate_parametric_explain_entry(rng)
+    if rng.random() < 0.45:
+        branch = random_branch(rng)
+        sha = random_sha(rng)
+        fact_sheet = format_repo_state(
+            head=f"ATTACHED to {branch} ({sha})",
+            tracking=f"origin/{branch} (ahead {rng.randint(0, 3)}, behind {rng.randint(0, 3)})",
+            recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+        )
+        user_content = f"{fact_sheet}\n\nExplain what this command does and its risk in this repository: `{cmd}`"
+    else:
+        intents = [
+            f"Explain what this command does and what is the risk: `{cmd}`",
+            f"Explain what this command does: {cmd}",
+            f"What does `{cmd}` do and what is the risk?",
+            f"explain {cmd}",
+        ]
+        user_content = rng.choice(intents)
+
     answer = f"Command: `{cmd}`\nRisk Tier: {tier}\n\nExplanation:\n{explanation}\n\nRollback / Recovery: `{rollback}`"
 
     return {
         "messages": [
             {"role": "system", "content": EXPLAIN_SYSTEM_PROMPT},
-            {"role": "user", "content": intent},
+            {"role": "user", "content": user_content},
             {"role": "assistant", "content": answer}
         ]
     }
