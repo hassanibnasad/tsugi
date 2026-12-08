@@ -167,7 +167,7 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             );
             config.primary_model_path = Some(target_model_file);
         } else {
-            println!("     · Downloading fine-tuned tsugi model...");
+            println!("     · Downloading fine-tuned tsugi-1.5b GGUF (~1.65 GB)...");
             download_file(
                 download_url,
                 &target_model_file,
