@@ -33,7 +33,6 @@ use crate::guardrail;
 use crate::ledger::OperationRecord;
 use crate::probe;
 use crate::safety_vault::SafetyVault;
-use crate::split_inference;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
@@ -614,7 +613,9 @@ impl TsugiEngine {
         self.vault.cleanup(repo_path, days)
     }
 
-    /// Layer 1 + 2/3: Enumerate changed files and construct an atomic split commit plan.
+    /// Layer 1 + 3/2: Enumerate changed files and construct an atomic split commit plan.
+    /// Prefers intelligent LLM semantic clustering whenever an inference backend is ready,
+    /// falling back to deterministic Tier-0 heuristics only when offline or on inference failure.
     pub fn plan_split(&self, repo_path: &Path) -> Result<SplitCommitPlan, TsugiError> {
         let changed = probe::probe_changed_files(repo_path)?;
         if changed.is_empty() {
@@ -624,14 +625,45 @@ impl TsugiEngine {
             });
         }
 
-        // Try Tier-0 deterministic heuristic clustering first
+        let mut llm_err: Option<TsugiError> = None;
+        if self.inference.is_ready(&self.config) {
+            info!("Invoking local LLM inference backend for semantic commit splitting");
+            match self.inference.split_changes(&changed, &self.config) {
+                Ok(plan) => {
+                    info!(
+                        "LLM split produced {} commit(s), {} unassigned file(s)",
+                        plan.commits.len(),
+                        plan.unassigned_files.len()
+                    );
+                    return Ok(plan);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "LLM split inference failed ({e}); attempting Tier-0 offline fallback"
+                    );
+                    llm_err = Some(e);
+                }
+            }
+        } else {
+            info!("Local LLM not ready — attempting Tier-0 offline commit partitioning");
+        }
+
         if let Some(t0_plan) = tier0_split::try_partition_changes(&changed) {
-            info!("Tier-0 split heuristics matched {} commits", t0_plan.commits.len());
+            info!(
+                "Tier-0 offline fallback partitioned {} commits",
+                t0_plan.commits.len()
+            );
             return Ok(t0_plan);
         }
 
-        // Fall back to local SLM inference
-        split_inference::split_with_llm(&changed, &self.config)
+        if let Some(err) = llm_err {
+            return Err(err);
+        }
+
+        Err(TsugiError::ConfigError(
+            "Local LLM is not configured and changes could not be partitioned offline. Run `tsugi setup` first."
+                .into(),
+        ))
     }
 
     /// Layer 4: Progressively execute the commits in a SplitCommitPlan under safety snapshot protection.
@@ -970,6 +1002,56 @@ mod tests {
         // 6. Test undo: should revert the split
         let undo_res = engine.undo(tmp.path()).expect("undo split");
         assert!(undo_res.is_some());
+    }
+
+    #[test]
+    fn test_plan_split_prefers_llm_over_tier0_when_ready() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        let init_file = tmp.path().join("init.txt");
+        std::fs::write(&init_file, "init\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("init.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
+
+        // Create files that Tier-0 *could* partition by path, verifying LLM takes precedence
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        std::fs::write(tmp.path().join("docs/api.md"), "# API\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join("crates/tsugi-core")).unwrap();
+        std::fs::write(tmp.path().join("crates/tsugi-core/lib.rs"), "// core\n").unwrap();
+
+        let llm_plan = SplitCommitPlan {
+            summary: "LLM grouped related API code and docs".to_string(),
+            commits: vec![crate::types::ProposedCommit {
+                commit_type: "feat".to_string(),
+                scope: Some("api".to_string()),
+                message: "feat(api): add core API and documentation".to_string(),
+                explanation: "Code and docs implement the same API feature.".to_string(),
+                files: vec![
+                    "crates/tsugi-core/lib.rs".to_string(),
+                    "docs/api.md".to_string(),
+                ],
+            }],
+            unassigned_files: Vec::new(),
+        };
+
+        let db_tmp = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db_tmp.path().join("ledger.sqlite")).unwrap();
+        let inference = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_split_plan(llm_plan.clone()),
+        );
+        let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
+
+        let plan = engine.plan_split(tmp.path()).expect("LLM split should succeed");
+        assert_eq!(plan.summary, llm_plan.summary);
+        assert_eq!(plan.commits.len(), 1);
+        assert_eq!(plan.commits[0].message, "feat(api): add core API and documentation");
     }
 
     #[test]

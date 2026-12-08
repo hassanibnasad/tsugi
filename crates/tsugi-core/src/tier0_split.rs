@@ -15,9 +15,12 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         return None;
     }
 
-    // Single file special-case: deterministic commit message
+    // Single file special-case: deterministic commit message (skip scratch artifacts)
     if files.len() == 1 {
         let f = &files[0];
+        if is_scratch_or_temp_file(&f.path) {
+            return None;
+        }
         let (commit_type, scope, msg) = categorize_single_file(&f.path);
         return Some(SplitCommitPlan {
             summary: format!("Single file change in {}", f.path),
@@ -40,10 +43,13 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
     let mut ci_files = Vec::new();
     let mut package_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut other_files = Vec::new();
+    let mut unassigned_files = Vec::new();
 
     for f in files {
         let p = f.path.replace('\\', "/");
-        if is_doc_file(&p) {
+        if is_scratch_or_temp_file(&p) {
+            unassigned_files.push(f.path.clone());
+        } else if is_doc_file(&p) {
             doc_files.push(f.path.clone());
         } else if is_dep_or_build_file(&p) {
             dep_files.push(f.path.clone());
@@ -115,12 +121,12 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         });
     }
 
-    // Only split if we produced 2 or more distinct commits
-    if commits.len() >= 2 {
+    // Partition when we have 2+ distinct commits, or 1 clean commit separated from scratch files
+    if commits.len() >= 2 || (!commits.is_empty() && !unassigned_files.is_empty()) {
         Some(SplitCommitPlan {
             summary: format!("Deterministically partitioned into {} atomic commits", commits.len()),
             commits,
-            unassigned_files: Vec::new(),
+            unassigned_files,
         })
     } else {
         None
@@ -206,6 +212,35 @@ fn is_ci_or_infra_file(p: &str) -> bool {
         || lower == "makefile"
 }
 
+/// Return `true` for scratch, log, or local env artifacts that should default
+/// to `unassigned_files` rather than blocking deterministic splits or entering commits.
+pub(crate) fn is_scratch_or_temp_file(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_lowercase();
+    let filename = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+
+    if filename == ".ds_store" || filename == "thumbs.db" {
+        return true;
+    }
+
+    if (filename == ".env" || filename.starts_with(".env."))
+        && !matches!(filename, ".env.example" | ".env.sample" | ".env.template")
+    {
+        return true;
+    }
+
+    lower.ends_with(".log")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".bak")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || filename.ends_with('~')
+}
+
 fn is_test_file(p: &str) -> bool {
     p.starts_with("tests/")
         || p.contains("/tests/")
@@ -286,5 +321,27 @@ mod tests {
         ];
         let plan = try_partition_changes(&files).expect("generic monorepo packages should partition");
         assert_eq!(plan.commits.len(), 3);
+    }
+
+    #[test]
+    fn test_scratch_and_log_files_left_unassigned() {
+        let files = vec![
+            mock_file("crates/tsugi-cli/src/setup.rs"),
+            mock_file("crates/tsugi-core/src/engine.rs"),
+            mock_file("training/publish_hf.py"),
+            mock_file("README.md"),
+            mock_file("excalidraw.log"),
+            mock_file(".env.local"),
+        ];
+        let plan = try_partition_changes(&files).expect("scratch files should not block Tier-0");
+        assert_eq!(plan.commits.len(), 4);
+        assert_eq!(plan.unassigned_files, vec!["excalidraw.log", ".env.local"]);
+    }
+
+    #[test]
+    fn test_env_example_is_not_treated_as_scratch() {
+        assert!(!is_scratch_or_temp_file(".env.example"));
+        assert!(is_scratch_or_temp_file(".env.local"));
+        assert!(is_scratch_or_temp_file("excalidraw.log"));
     }
 }

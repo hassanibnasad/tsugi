@@ -39,14 +39,14 @@ pub const DEFAULT_STOCK_MODEL_SHA256: &str =
 
 /// Swappable custom fine-tuned model URL constant.
 pub const CUSTOM_FINETUNE_MODEL_URL: &str =
-    "https://huggingface.co/hassanibnasad/tsugi-model/resolve/main/tsugi-1.5b-q4_k_m.gguf";
+    "https://huggingface.co/hassanibnasad/tsugi-1.5b/resolve/main/tsugi-1.5b-q4_k_m.gguf";
 
 /// Default fine-tuned model filename.
 pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "tsugi-1.5b-q4_k_m.gguf";
 
-/// Verified SHA-256 for the published fine-tuned GGUF (`None` until the retrained v1.0 GGUF
-/// passes `eval_bench.py --sandbox --gate` and is uploaded to Hugging Face).
-pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = None;
+/// Verified SHA-256 for the published fine-tuned GGUF on `hassanibnasad/tsugi-1.5b`
+/// (verified via `eval_bench.py --all-tasks --sandbox --gate`).
+pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = Some("c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51");
 
 /// Default low-memory fallback model URL (Qwen3-0.6B Q4_K_M, ~397 MB).
 pub const DEFAULT_FALLBACK_MODEL_URL: &str =
@@ -259,4 +259,19 @@ pub enum SetupStatus {
     MissingModel,
     /// llama-cli not found on PATH.
     MissingLlamaCli,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_finetuned_model_constants_point_to_live_hf_release() {
+        assert!(CUSTOM_FINETUNE_MODEL_URL.starts_with("https://huggingface.co/hassanibnasad/tsugi-1.5b/"));
+        assert!(CUSTOM_FINETUNE_MODEL_URL.ends_with(CUSTOM_FINETUNE_MODEL_FILENAME));
+        let sha = CUSTOM_FINETUNE_MODEL_SHA256.expect("fine-tuned model SHA-256 should be pinned");
+        assert_eq!(sha.len(), 64);
+        assert!(sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(DEFAULT_STOCK_MODEL_SHA256.len(), 64);
+    }
 }

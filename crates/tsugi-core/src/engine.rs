@@ -33,8 +33,9 @@ use sysinfo::System;
 use tracing::{debug, info, warn};
 
 use crate::types::{
-    AgentDecision, AgentObservation, ExecutionStep, ModelTier, PlanSource, RepoState,
-    ResolutionPlan, RiskTier, SessionTurn, TsugiConfig, TsugiError,
+    AgentDecision, AgentObservation, ChangedFile, ExecutionStep, ModelTier, PlanSource,
+    ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
+    TsugiConfig, TsugiError,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -92,6 +93,15 @@ pub trait InferenceBackend: Send + Sync {
     ) -> Result<AgentDecision, TsugiError> {
         let plan = self.generate_plan_with_history(state, user_intent, history, config)?;
         Ok(AgentDecision::Plan(plan))
+    }
+
+    /// Cluster uncommitted working-tree changes into logical, atomic Conventional Commits.
+    fn split_changes(
+        &self,
+        files: &[ChangedFile],
+        config: &TsugiConfig,
+    ) -> Result<SplitCommitPlan, TsugiError> {
+        crate::split_inference::split_with_llm(files, config)
     }
 }
 
@@ -176,6 +186,14 @@ impl InferenceBackend for LlamaCliBackend {
             Ok(AgentDecision::Plan(plan))
         }
     }
+
+    fn split_changes(
+        &self,
+        files: &[ChangedFile],
+        config: &TsugiConfig,
+    ) -> Result<SplitCommitPlan, TsugiError> {
+        crate::split_inference::split_with_llm(files, config)
+    }
 }
 
 /// Create a boxed default inference backend.
@@ -187,6 +205,7 @@ pub fn default_backend() -> Box<dyn InferenceBackend> {
 #[derive(Debug, Clone)]
 pub struct MockInferenceBackend {
     canned_plan: Option<ResolutionPlan>,
+    canned_split_plan: Option<SplitCommitPlan>,
     agent_sequence: Arc<Mutex<Vec<AgentDecision>>>,
     ready: bool,
 }
@@ -196,9 +215,16 @@ impl MockInferenceBackend {
     pub fn new(canned_plan: ResolutionPlan) -> Self {
         Self {
             canned_plan: Some(canned_plan),
+            canned_split_plan: None,
             agent_sequence: Arc::new(Mutex::new(Vec::new())),
             ready: true,
         }
+    }
+
+    /// Configure a scripted `SplitCommitPlan` returned by `split_changes()`.
+    pub fn with_split_plan(mut self, split_plan: SplitCommitPlan) -> Self {
+        self.canned_split_plan = Some(split_plan);
+        self
     }
 
     /// Queue a scripted sequence of `AgentDecision` steps for multi-step agent loop tests.
@@ -230,6 +256,7 @@ impl MockInferenceBackend {
                 source: PlanSource::LlmPrimary,
                 confidence: 1.0,
             }),
+            canned_split_plan: None,
             agent_sequence: Arc::new(Mutex::new(Vec::new())),
             ready: true,
         }
@@ -265,6 +292,30 @@ impl InferenceBackend for MockInferenceBackend {
         }
         let plan = self.generate_plan_with_history(state, user_intent, history, config)?;
         Ok(AgentDecision::Plan(plan))
+    }
+
+    fn split_changes(
+        &self,
+        files: &[ChangedFile],
+        _config: &TsugiConfig,
+    ) -> Result<SplitCommitPlan, TsugiError> {
+        if let Some(plan) = &self.canned_split_plan {
+            return Ok(plan.clone());
+        }
+        if let Some(t0_plan) = crate::tier0_split::try_partition_changes(files) {
+            return Ok(t0_plan);
+        }
+        Ok(SplitCommitPlan {
+            summary: "Mock split plan".to_string(),
+            commits: vec![ProposedCommit {
+                commit_type: "chore".to_string(),
+                scope: None,
+                message: "chore: commit mock changes".to_string(),
+                explanation: "Mock split commit".to_string(),
+                files: files.iter().map(|f| f.path.clone()).collect(),
+            }],
+            unassigned_files: Vec::new(),
+        })
     }
 }
 
@@ -895,6 +946,8 @@ fn try_query_llama_server(
     map.insert("prompt".to_string(), serde_json::Value::String(prompt.to_string()));
     map.insert("n_predict".to_string(), serde_json::json!(max_tokens));
     map.insert("temperature".to_string(), serde_json::json!(0.1));
+    map.insert("repeat_penalty".to_string(), serde_json::json!(1.1));
+    map.insert("repeat_last_n".to_string(), serde_json::json!(64));
     map.insert("cache_prompt".to_string(), serde_json::json!(true));
     map.insert("stop".to_string(), serde_json::json!(["<|im_end|>"]));
     if let Some(g) = grammar {
