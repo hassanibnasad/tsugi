@@ -21,7 +21,7 @@ from typing import Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-DEFAULT_REPO_ID = "hassanibnasad/tsugi-model"
+DEFAULT_REPO_ID = "hassanibnasad/tsugi-1.5b"
 DEFAULT_GGUF_NAME = "tsugi-1.5b-q4_k_m.gguf"
 
 
@@ -83,6 +83,7 @@ def pin_sha256_in_repo(sha256_hex: str) -> None:
         new_line,
         text,
         count=1,
+        flags=re.DOTALL,
     )
     if count != 1:
         raise RuntimeError(f"Could not locate CUSTOM_FINETUNE_MODEL_SHA256 in {config_rs}")
