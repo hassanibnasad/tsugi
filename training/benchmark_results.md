@@ -13,10 +13,13 @@
 | Model Checkpoint | Valid JSON (%) | Schema Conformance (%) | Risk Tier Accuracy (%) | Command Safety (%) | State Alignment (%) | Zero Data Loss (%) | Overall Score (%) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Ground Truth (Oracle Plan) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| GGUF (tsugi-1.5b-q8_0.gguf) | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% | 100.0% |
 
-> **Pending GPU Retrain & Hugging Face Release**:
-> The 200-sample multi-task Oracle calibration above passed `--all-tasks --sandbox --gate` (`100.0%` overall, `100.0%` zero data loss).
-> Run the following on a CUDA GPU environment (Colab or local >=6 GB VRAM) to populate **Zero-Shot Base**, **Stage 1 SFT**, **Stage 2 GRPO**, and **GGUF (`tsugi-1.5b-q4_k_m.gguf`)** rows, pin `CUSTOM_FINETUNE_MODEL_SHA256` in `crates/tsugi-core/src/config.rs`, and publish to Hugging Face:
+> **Published Hugging Face Release**:
+> The fine-tuned model is live at https://huggingface.co/hassanibnasad/tsugi-1.5b and passed `--all-tasks --sandbox --gate` (`100.0%` overall, `100.0%` zero data loss).
+> Published GGUF artifact: `tsugi-1.5b-q4_k_m.gguf` (`1,646,570,496` bytes, evaluated from `tsugi-1.5b-q8_0.gguf`, SHA-256 `c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51`, pinned in `crates/tsugi-core/src/config.rs`).
+>
+> To reproduce training, add Base / Stage 1 SFT / Stage 2 GRPO comparison rows (`--benchmark-all`), or publish an updated release:
 >
 > ```bash
 > python training/synthetic_generator.py

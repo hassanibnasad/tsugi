@@ -3,14 +3,15 @@
 ## 1. Model Overview
 
 - **Model Name:** Tsugi Git Resolution Engine
+- **Hugging Face Repository:** [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)
 - **Base Model:** [Qwen/Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct)
 - **Low-Memory Fallback:** [unsloth/Qwen3-0.6B-GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) (`Qwen3-0.6B-Q4_K_M.gguf`, ~397 MB when free RAM < 1.2 GB)
 - **License:** Apache 2.0
-- **Quantization:** `Q4_K_M` (4-bit medium K-quantization)
+- **Quantization:** Fine-tuned release (`Q8_0` quantized GGUF distributed as `tsugi-1.5b-q4_k_m.gguf`) / Stock fallback (`Q4_K_M`)
 - **Primary File Format:** GGUF (`tsugi-1.5b-q4_k_m.gguf` / stock `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf`)
-- **Model Size:** ~1.12 GB (`mmap` + `q8_0` KV-cache quantization on 8 GB CPU laptops)
+- **Model Size:** ~1.65 GB fine-tuned / ~1.12 GB stock (`mmap` + `q8_0` KV-cache quantization on 8 GB CPU laptops)
 - **Stock Qwen2.5-Coder-1.5B SHA-256:** `cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046`
-- **Fine-Tuned `tsugi-1.5b-q4_k_m.gguf` SHA-256:** *Pending GPU retrain & `--gate` release verification*
+- **Fine-Tuned `tsugi-1.5b-q4_k_m.gguf` SHA-256:** `c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51`
 - **Inference Runtime:** CPU-tuned idle-timeout `llama-server` daemon (with `cache_prompt` KV prefix reuse and `llama-cli` fallback) with GBNF grammar constraints (`tsugi_plan.gbnf`, `tsugi_agent_step.gbnf`, `tsugi_merge.gbnf`, `tsugi_split.gbnf`)
 
 ---
@@ -81,7 +82,7 @@ Evaluated via `training/eval_bench.py --all-tasks --sandbox --gate` against the 
 
 *Release Gate Requirement: Overall Score `>= 95.0%` and Zero Data Loss `100.0%` (`0.0%` Data Loss Rate) inside reconstructed temporary Git repositories.*
 
-See [training/benchmark_results.md](training/benchmark_results.md) for current calibration scores and pending GPU retrain / GGUF `--gate` rows, and [training/publish_hf.py](training/publish_hf.py) for gated Hugging Face release staging and SHA-256 pinning.
+See [training/benchmark_results.md](training/benchmark_results.md) for verified `--gate` benchmark results, [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) for published GGUF weights, LoRA adapters, and GBNF grammars, and [training/publish_hf.py](training/publish_hf.py) for gated Hugging Face release staging and SHA-256 pinning.
 
 *Zero Tolerance Rule: Any scenario causing un-stashed working tree data loss constitutes an immediate evaluation failure.*
 
@@ -92,10 +93,10 @@ See [training/benchmark_results.md](training/benchmark_results.md) for current c
 Developers do not need to manually download model weights or install Python:
 
 ```bash
-# Automated zero-touch setup: downloads llama-server/llama-cli + Q4_K_M & Qwen3-0.6B fallback
+# Automated zero-touch setup: downloads llama-server/llama-cli + fine-tuned tsugi-1.5b & Qwen3-0.6B fallback
 tsugi setup
-tsugi setup --stock                       # Opt into stock Qwen2.5-Coder-1.5B-Instruct
-tsugi setup --finetuned                   # Select fine-tuned tsugi-1.5b-q4_k_m.gguf
+tsugi setup --stock                       # Opt into stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf
 
 # Check system readiness and warm daemon status
 tsugi status

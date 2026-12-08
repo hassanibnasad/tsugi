@@ -68,10 +68,10 @@ tsugi undo
 tsugi split --dry-run                     # Preview proposed commit clusters
 tsugi split                               # Interactive review & progressive commit
 
-# Automated zero-touch setup (downloads llama-server/llama-cli + Q4_K_M & Qwen3-0.6B fallback into ~/.tsugi/)
+# Automated zero-touch setup (downloads llama-server/llama-cli + fine-tuned tsugi-1.5b & Qwen3-0.6B fallback into ~/.tsugi/)
 tsugi setup
-tsugi setup --stock                       # Explicitly use stock Qwen2.5-Coder-1.5B-Instruct
-tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf
+tsugi setup --stock                       # Explicitly use stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf (~1.65 GB)
 
 # Check system readiness, CPU threading, and daemon status
 tsugi status
@@ -104,13 +104,14 @@ tsugi history
 | Disk | 1 GB free | 2 GB free |
 | GPU | Not required | Not required |
 
-The primary model (1.5B `Q4_K_M`) uses ~1.12 GB on disk (~1.3–1.5 GB RAM during active inference with `mmap` + `q8_0` KV-cache quantization) and exits automatically after 5 minutes of idle time. When free RAM drops below 1.2 GB, `tsugi` automatically selects the `Qwen3-0.6B` (`Q4_K_M`, ~397 MB) low-memory fallback.
+The primary fine-tuned model ([hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)) uses ~1.65 GB on disk (~1.8–2.0 GB RAM during active inference with `mmap` + `q8_0` KV-cache quantization) and exits automatically after 5 minutes of idle time (the optional `--stock` `Q4_K_M` model uses ~1.12 GB on disk). When free RAM drops below 1.2 GB, `tsugi` automatically selects the `Qwen3-0.6B` (`Q4_K_M`, ~397 MB) low-memory fallback.
 
 ## Models
 
 | Model | Quantization | Size / RAM | Role |
 |-------|-------------|------------|------|
-| tsugi-1.5b / Qwen2.5-Coder-1.5B-Instruct | `Q4_K_M` | ~1.12 GB | Primary (≥ 1.2 GB free RAM) |
+| [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) (fine-tuned) | `Q8_0` GGUF (`tsugi-1.5b-q4_k_m.gguf`) | ~1.65 GB | Default Primary (≥ 1.2 GB free RAM) |
+| Qwen2.5-Coder-1.5B-Instruct (`--stock`) | `Q4_K_M` | ~1.12 GB | Stock Primary fallback |
 | Qwen3-0.6B | `Q4_K_M` | ~397 MB | Low-memory fallback (< 1.2 GB free RAM) |
 
 ## Building
