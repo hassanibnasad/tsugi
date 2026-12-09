@@ -15,7 +15,7 @@ use crate::types::{ChangedFile, ProposedCommit, SplitCommitPlan, TsugiConfig, Ts
 
 const TSUGI_SPLIT_GBNF: &str = include_str!("../../../grammars/tsugi_split.gbnf");
 const SPLIT_SYSTEM_PROMPT: &str = "You are tsugi (次), an expert Git assistant. Your task is to inspect uncommitted changes and cluster them into atomic, cohesive Conventional Commits (feat, fix, docs, test, refactor, chore, style, perf, ci).\nOutput strictly conforms to the JSON schema with summary and commits array.";
-const MAX_SUBJECT_CHARS: usize = 72;
+const MAX_SUBJECT_CHARS: usize = 88;
 
 /// Default path for the split GBNF grammar file.
 pub fn default_split_grammar_path() -> PathBuf {
@@ -42,7 +42,7 @@ pub fn split_with_llm(
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
-        config.max_generation_tokens.max(1024),
+        config.max_generation_tokens.max(768),
         config,
     )?;
 
@@ -62,31 +62,52 @@ pub fn split_with_llm(
 
 fn build_split_user_prompt(files: &[ChangedFile]) -> String {
     const MAX_FILES: usize = 30;
-    const MAX_PROMPT_CHARS: usize = 4500;
+    const MAX_PROMPT_CHARS: usize = 3600;
+    const EXAMPLE: &str = "\nExample format (illustrating compact multi-file grouping only):\n\
+        {\"summary\":\"Split auth refactor and docs updates\",\"commits\":[{\"commit_type\":\"feat\",\"scope\":\"auth\",\"message\":\"feat(auth): add token validation and session guards\",\"explanation\":\"Group related authentication code changes together\",\"files\":[\"src/auth.rs\",\"src/session.rs\"]},{\"commit_type\":\"docs\",\"scope\":null,\"message\":\"docs: update authentication setup guide\",\"explanation\":\"Document new auth configuration\",\"files\":[\"README.md\"]}]}\n";
+    const RULES: &str = "\nRules:\n\
+         - Cluster the actual files above into 2-4 multi-file commits by feature or layer (do NOT create a separate 1-file commit for every file).\n\
+         - Every entry in `files` must match one of the actual changed files above verbatim, and each real file should appear in only one commit.\n\
+         - Write a descriptive Conventional Commit `message` (`<type>(<scope>): <imperative summary>`, <= 88 chars) based on the diffs; do not invent issue numbers.\n\
+         - Output compact single-line JSON with a short 1-sentence `summary` and 1-sentence `explanation` (<15 words) per commit.\n\
+         - Leave scratch, log, or local env files (such as `*.log`, `*.tmp`, `.env.local`) out of `commits`.\n";
+
     let mut prompt = String::from("Cluster these changed files into logical, atomic commits:\n\n");
+    let capped_files: Vec<&ChangedFile> = files.iter().take(MAX_FILES).collect();
+
+    // Reserve enough budget so all file paths appear even when diffs are large
+    let header_estimate: usize = capped_files.iter().map(|f| f.path.len() + 36).sum();
+    let mut preview_budget = MAX_PROMPT_CHARS
+        .saturating_sub(prompt.len() + header_estimate + EXAMPLE.len() + RULES.len());
 
     let mut included = 0usize;
-    for f in files.iter().take(MAX_FILES) {
+    for f in &capped_files {
         let mut entry = format!(
             "- file: \"{}\" ({}, +{}, -{})\n",
             f.path, f.status, f.additions, f.deletions
         );
-        if files.len() <= 20 {
+        if capped_files.len() <= 20 && preview_budget > 80 {
             let preview_lines: Vec<&str> = f
                 .diff_preview
                 .lines()
                 .filter(|l| !matches!(l.trim(), "+" | "-" | ""))
-                .take(5)
+                .take(2)
                 .collect();
             if !preview_lines.is_empty() {
-                entry.push_str("  diff preview:\n");
+                let mut preview_block = String::from("  diff preview:\n");
                 for line in preview_lines {
-                    let clipped: String = line.chars().take(120).collect();
-                    entry.push_str(&format!("    {clipped}\n"));
+                    let clipped: String = line.chars().take(90).collect();
+                    preview_block.push_str(&format!("    {clipped}\n"));
+                }
+                if preview_block.len() <= preview_budget {
+                    preview_budget -= preview_block.len();
+                    entry.push_str(&preview_block);
                 }
             }
         }
-        if prompt.len() + entry.len() > MAX_PROMPT_CHARS && included > 0 {
+        if prompt.len() + entry.len() + EXAMPLE.len() + RULES.len() > MAX_PROMPT_CHARS
+            && included > 0
+        {
             break;
         }
         prompt.push_str(&entry);
@@ -100,15 +121,8 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
         ));
     }
 
-    prompt.push_str(
-        "\nRules:\n\
-         - Group files by semantic purpose or feature (for example, setup/config changes together, inference fixes together, docs updates together, training scripts separate). Do NOT collapse unrelated changes into one catch-all commit.\n\
-         - Every entry in `files` must match an input file path verbatim, and each committed file should appear in only one commit.\n\
-         - Format each commit `message` as a single-line Conventional Commit subject (`<type>(<scope>): <imperative summary>`, <= 72 chars) describing what actually changed; do not invent issue numbers.\n\
-         - Put concise multi-file reasoning in `explanation`, not in `message`.\n\
-         - Leave scratch, log, or local env files (such as `*.log`, `*.tmp`, `.env.local`) out of `commits`.\n",
-    );
-
+    prompt.push_str(RULES);
+    prompt.push_str(EXAMPLE);
     prompt
 }
 
@@ -308,8 +322,9 @@ mod tests {
         let prompt = build_split_prompt(&files);
         assert!(prompt.contains("src/lib.rs"));
         assert!(prompt.contains("+fn new()"));
-        assert!(prompt.contains("<= 72 chars"));
-        assert!(prompt.contains("Group files by semantic purpose"));
+        assert!(prompt.contains("<= 88 chars"));
+        assert!(prompt.contains("Cluster the actual files above"));
+        assert!(prompt.contains("Example format"));
     }
 
     #[test]
