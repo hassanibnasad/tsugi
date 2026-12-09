@@ -254,6 +254,7 @@ impl TsugiEngine {
 
         let max_steps = self.config.max_agent_steps.clamp(1, 6);
         let mut observations: Vec<AgentObservation> = Vec::new();
+        let mut guardrail_retried = false;
 
         for step_idx in 0..max_steps {
             let decision = match self.inference.next_agent_step(
@@ -320,11 +321,37 @@ impl TsugiEngine {
                     });
                 }
                 AgentDecision::Plan(raw_plan) => {
-                    let guarded = guardrail::apply_guardrails(raw_plan, &self.config)?;
-                    return Ok(AgentPlanOutcome::Ready {
-                        plan: guarded,
-                        observations,
-                    });
+                    match guardrail::apply_guardrails(raw_plan, &self.config) {
+                        Ok(guarded) => {
+                            return Ok(AgentPlanOutcome::Ready {
+                                plan: guarded,
+                                observations,
+                            });
+                        }
+                        Err(e) => {
+                            let is_syntax_err = is_shell_syntax_policy_error(&e);
+                            if is_syntax_err && !guardrail_retried && step_idx + 1 < max_steps {
+                                guardrail_retried = true;
+                                observations.push(AgentObservation {
+                                    cmd: "guardrail_check".to_string(),
+                                    output: format!(
+                                        "Previous plan rejected ({e}). Re-plan strictly for USER_INTENT='{user_intent}' with one valid git command per step and no ';' operator."
+                                    ),
+                                });
+                                continue;
+                            }
+                            if is_syntax_err {
+                                if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                                    let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                                    return Ok(AgentPlanOutcome::Ready {
+                                        plan: guarded,
+                                        observations,
+                                    });
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }
@@ -337,11 +364,24 @@ impl TsugiEngine {
             session_history,
             &self.config,
         )?;
-        let guarded = guardrail::apply_guardrails(final_plan, &self.config)?;
-        Ok(AgentPlanOutcome::Ready {
-            plan: guarded,
-            observations,
-        })
+        match guardrail::apply_guardrails(final_plan, &self.config) {
+            Ok(guarded) => Ok(AgentPlanOutcome::Ready {
+                plan: guarded,
+                observations,
+            }),
+            Err(e) => {
+                if is_shell_syntax_policy_error(&e) {
+                    if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                        let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                        return Ok(AgentPlanOutcome::Ready {
+                            plan: guarded,
+                            observations,
+                        });
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Execute a plan under `SafetyVault` protection and, on non-abort Git error, re-probe
@@ -392,8 +432,9 @@ impl TsugiEngine {
                 })
             }
             Err((initial_commands, TsugiError::ExecutionFailed { cmd: failed_cmd, reason })) => {
-                if self.inference.is_ready(&self.config) {
+                if self.inference.is_ready(&self.config) && !reason.contains("Timed out") {
                     if let Ok(mut new_state) = self.probe(repo_path) {
+                        observer.on_step_output("Step failed — checking AI recovery options...");
                         let mut err_obs = vec![AgentObservation {
                             cmd: failed_cmd.clone(),
                             output: format!(
@@ -401,7 +442,7 @@ impl TsugiEngine {
                                 if initial_commands.is_empty() {
                                     "none".to_string()
                                 } else {
-                                    initial_commands.join(" ; ")
+                                    initial_commands.join(" && ")
                                 }
                             ),
                         }];
@@ -782,6 +823,14 @@ impl TsugiEngine {
     pub fn config(&self) -> &TsugiConfig {
         &self.config
     }
+}
+
+fn is_shell_syntax_policy_error(err: &TsugiError) -> bool {
+    matches!(
+        err,
+        TsugiError::PolicyViolation(msg)
+            if msg.contains("forbidden shell operator") || msg.contains("invalid quoting")
+    )
 }
 
 #[cfg(test)]
@@ -1187,6 +1236,77 @@ mod tests {
                 assert_eq!(recovery_commands, vec!["git status".to_string()]);
             }
             other => panic!("Expected Recovered outcome, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_plan_agentic_self_corrects_semicolon_chain_via_observation() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("a.txt");
+        std::fs::write(&file_path, "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
+
+        let bad_plan = ResolutionPlan {
+            root_cause: "Stale merge command".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git checkout develop ; git merge main".to_string(),
+                explanation: "Bad chained command".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.9,
+        };
+        let fixed_plan = ResolutionPlan {
+            root_cause: "Push branch to origin".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git push origin main".to_string(),
+                explanation: "Push local commits".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.95,
+        };
+
+        let db_path = tmp.path().join("ledger.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+        let inference = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::Plan(bad_plan),
+                AgentDecision::Plan(fixed_plan),
+            ]),
+        );
+        let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
+
+        let history = vec![SessionTurn {
+            user_prompt: "merge develop into main".to_string(),
+            assistant_response: "Merged develop".to_string(),
+            executed: true,
+            commands_executed: vec!["git checkout main".to_string()],
+            outcome_note: None,
+        }];
+        let outcome = engine
+            .plan_agentic(tmp.path(), "push this branch", &history)
+            .expect("agentic loop should self-correct semicolon error");
+
+        match outcome {
+            AgentPlanOutcome::Ready { plan, observations } => {
+                assert_eq!(plan.execution_steps[0].cmd, "git push origin main");
+                assert_eq!(observations.len(), 1);
+                assert!(observations[0].output.contains("forbidden shell operator"));
+            }
+            other => panic!("Expected Ready outcome, got {:?}", other),
         }
     }
 }
