@@ -27,7 +27,11 @@ pub struct ReplSession {
 
 impl ReplSession {
     pub fn new(repo_path: PathBuf, engine: TsugiEngine) -> Self {
-        if let Ok(Some(endpoint)) = tsugi_core::daemon::ensure_daemon_ready(engine.config()) {
+        if let Ok(Some(endpoint)) = crate::spinner::with_spinner(
+            true,
+            "Warming local AI daemon...",
+            || tsugi_core::daemon::ensure_daemon_ready(engine.config()),
+        ) {
             println!("  {} Warm KV-cached daemon ready at {}", "⚡".cyan(), endpoint.dimmed());
         }
         Self {
@@ -91,9 +95,32 @@ impl ReplSession {
                     self.print_help();
                     continue;
                 }
-                "status" => {
+                "status" | "diagnose" => {
                     if let Ok(state) = self.engine.probe(&self.repo_path) {
                         formatter::print_diagnosis(&state);
+                    }
+                    continue;
+                }
+                "split" | "split --dry-run" => {
+                    let dry_run = query.to_lowercase().contains("--dry-run");
+                    match crate::split_ui::run_split_workflow(
+                        &self.engine,
+                        &self.repo_path,
+                        dry_run,
+                        false,
+                        false,
+                    ) {
+                        Ok(Some(executed)) => {
+                            self.record_turn(
+                                query,
+                                &format!("Split working tree into {} commit(s)", executed.len()),
+                                true,
+                                executed,
+                                None,
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("\n  {} {}\n", "✖".red().bold(), e),
                     }
                     continue;
                 }
@@ -124,13 +151,17 @@ impl ReplSession {
             // Handle explain prefix
             if query.starts_with("explain") {
                 let target = query.trim_start_matches("explain").trim();
-                let explanation = explain_command(target, None, self.engine.config())?;
-                println!("\n  {} {}\n", "💡".cyan(), explanation);
+                match explain_command(target, None, self.engine.config()) {
+                    Ok(explanation) => println!("\n  {} {}\n", "💡".cyan(), explanation),
+                    Err(e) => eprintln!("\n  {} {}\n", "✖".red().bold(), e),
+                }
                 continue;
             }
 
             // Regular conversational Git request
-            self.handle_turn(query)?;
+            if let Err(e) = self.handle_turn(query) {
+                eprintln!("\n  {} {}\n", "✖".red().bold(), e);
+            }
         }
 
         Ok(())
@@ -139,9 +170,10 @@ impl ReplSession {
     fn handle_turn(&mut self, query: &str) -> Result<()> {
         let mut effective_query = query.to_string();
         let history: Vec<SessionTurn> = self.turns.iter().cloned().collect();
-        let mut plan_outcome =
+        let mut plan_outcome = crate::spinner::with_spinner(true, "Thinking...", || {
             self.engine
-                .plan_agentic(&self.repo_path, &effective_query, &history)?;
+                .plan_agentic(&self.repo_path, &effective_query, &history)
+        })?;
 
         if let AgentPlanOutcome::ClarificationNeeded { question, .. } = plan_outcome {
             println!("\n  {} {}", "❓ Clarification needed:".yellow().bold(), question);
@@ -150,9 +182,10 @@ impl ReplSession {
             let mut clar_ans = String::new();
             io::stdin().read_line(&mut clar_ans)?;
             effective_query = format!("{} (Clarification: {})", effective_query, clar_ans.trim());
-            plan_outcome =
+            plan_outcome = crate::spinner::with_spinner(true, "Thinking...", || {
                 self.engine
-                    .plan_agentic(&self.repo_path, &effective_query, &history)?;
+                    .plan_agentic(&self.repo_path, &effective_query, &history)
+            })?;
         }
 
         match plan_outcome {
@@ -291,6 +324,7 @@ impl ReplSession {
         println!("\n  {} Interactive Co-Pilot Capabilities:", "💬".cyan().bold());
         println!("    {} Diagnose & resolve rebase, merge, or tracking issues", "• Describe problem:".bold());
         println!("    {} Explain what a command does", "• explain <cmd>:   ".bold());
+        println!("    {} Split uncommitted changes into atomic commits", "• split [--dry-run]:".bold());
         println!("    {} Audit active branch before opening PR", "• pr-ready:        ".bold());
         println!("    {} Hunt for lost or dangling commits", "• recover:         ".bold());
         println!("    {} Show repository health status", "• status:          ".bold());
