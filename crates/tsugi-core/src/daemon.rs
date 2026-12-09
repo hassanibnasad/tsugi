@@ -42,6 +42,7 @@ pub struct DaemonStatusReport {
 #[derive(Debug, Clone, Copy, Default)]
 struct ServerCapabilities {
     kv_cache_type: bool,
+    parallel: bool,
 }
 
 static SERVER_CAPS_CACHE: OnceLock<Mutex<Option<(PathBuf, ServerCapabilities)>>> = OnceLock::new();
@@ -182,6 +183,7 @@ fn detect_server_capabilities(server_bin: &Path) -> ServerCapabilities {
         );
         caps.kv_cache_type =
             help_text.contains("--cache-type-k") && help_text.contains("--cache-type-v");
+        caps.parallel = help_text.contains("--parallel");
     }
 
     if let Ok(mut guard) = cache.lock() {
@@ -380,6 +382,11 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    // Dedicate full ctx_size to a single request slot (avoid 4-slot KV splitting)
+    if caps.parallel {
+        cmd.arg("--parallel").arg("1");
+    }
 
     // Keep mmap active (default) on 8 GB laptops; quantize KV cache if supported
     if config.enable_kv_cache_quant && caps.kv_cache_type {
