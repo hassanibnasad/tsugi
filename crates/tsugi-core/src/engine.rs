@@ -358,7 +358,8 @@ Choose the next action as strict JSON:
 Safety rules:
 - Never use `git push --force` — always use `git push --force-with-lease`.
 - Never use `git reset --hard` without a prior backup branch or stash.
-- Stash uncommitted changes before destructive operations."#;
+- Stash uncommitted changes before destructive operations.
+- Put a single git command per execution step (never use `;`, `|`, or newlines in `cmd`), and fulfill only the current USER_INTENT against the current [REPO_STATE]."#;
 
 /// Resolve a Git issue with previous conversation turns included in context.
 pub fn resolve_with_llm_with_history(
@@ -396,7 +397,7 @@ pub fn resolve_with_llm_with_history_and_observations(
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_plan.gbnf", TSUGI_PLAN_GBNF)),
-        config.max_generation_tokens.max(384),
+        config.max_generation_tokens.min(384).max(256),
         config,
     )?;
 
@@ -441,7 +442,7 @@ pub fn resolve_agent_step(
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_agent_step.gbnf", TSUGI_AGENT_STEP_GBNF)),
-        config.max_generation_tokens.max(512),
+        config.max_generation_tokens.min(384).max(256),
         config,
     )?;
 
@@ -495,14 +496,28 @@ pub fn query_llm_with_messages(
         }
     };
 
-    if let Some(server_resp) = try_query_llama_server(
+    match try_query_llama_server(
         managed_url.as_deref(),
         chatml_prompt,
         grammar_spec.map(|(_, g)| g),
         max_tokens,
     ) {
-        info!("Received inference from local llama-server HTTP endpoint");
-        return Ok((server_resp, tier));
+        ServerQueryOutcome::Response(server_resp) => {
+            info!("Received inference from local llama-server HTTP endpoint");
+            return Ok((server_resp, tier));
+        }
+        ServerQueryOutcome::Failed(reason) => {
+            let has_openai = config
+                .openai_api_base
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_openai {
+                return Err(TsugiError::InferenceError(reason));
+            }
+            warn!("llama-server inference failed ({reason}); trying OpenAI-compatible fallback");
+        }
+        ServerQueryOutcome::Unavailable => {}
     }
 
     // 2. Check optional OpenAI-compatible HTTP endpoint (Ollama, vLLM, or enterprise gateway)
@@ -628,7 +643,8 @@ fn build_prompt_parts(
             let cmd_info = if turn.commands_executed.is_empty() {
                 String::new()
             } else {
-                format!(" [cmds: {}]", turn.commands_executed.join(" ; "))
+                let label = if turn.executed { "completed" } else { "cmds" };
+                format!(" [{label}: {}]", turn.commands_executed.join(" && "))
             };
             let outcome_info = turn
                 .outcome_note
@@ -877,7 +893,7 @@ fn invoke_llama_cli(
         .arg("--temp")
         .arg("0.1") // Low temperature for deterministic Git commands
         .arg("--repeat-penalty")
-        .arg("1.1")
+        .arg("1.15")
         .arg("--no-display-prompt") // Don't echo the prompt back
         .arg("--log-disable"); // Suppress llama.cpp logs
 
@@ -931,48 +947,158 @@ fn shared_http_client() -> Option<&'static reqwest::blocking::Client> {
         .as_ref()
 }
 
-/// Attempt to query a configured local llama-server HTTP endpoint.
+fn streaming_http_client() -> Option<&'static reqwest::blocking::Client> {
+    static STREAM_CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+    STREAM_CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(500))
+                .timeout(std::time::Duration::from_secs(240))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+enum ServerQueryOutcome {
+    Response(String),
+    Unavailable,
+    Failed(String),
+}
+
+/// Attempt to query a configured local llama-server HTTP endpoint using streaming SSE
+/// so long CPU generations don't time out mid-stream.
 fn try_query_llama_server(
     server_url: Option<&str>,
     prompt: &str,
     grammar: Option<&str>,
     max_tokens: usize,
-) -> Option<String> {
-    let url_str = server_url?.trim().trim_end_matches('/');
+) -> ServerQueryOutcome {
+    let Some(raw_url) = server_url else {
+        return ServerQueryOutcome::Unavailable;
+    };
+    let url_str = raw_url.trim().trim_end_matches('/');
+    if url_str.is_empty() {
+        return ServerQueryOutcome::Unavailable;
+    }
     let endpoint = format!("{url_str}/completion");
-    let client = shared_http_client()?;
+    let Some(client) = streaming_http_client() else {
+        return ServerQueryOutcome::Unavailable;
+    };
 
     let mut map = serde_json::Map::new();
     map.insert("prompt".to_string(), serde_json::Value::String(prompt.to_string()));
     map.insert("n_predict".to_string(), serde_json::json!(max_tokens));
     map.insert("temperature".to_string(), serde_json::json!(0.1));
-    map.insert("repeat_penalty".to_string(), serde_json::json!(1.1));
-    map.insert("repeat_last_n".to_string(), serde_json::json!(64));
+    map.insert("repeat_penalty".to_string(), serde_json::json!(1.15));
+    map.insert("repeat_last_n".to_string(), serde_json::json!(256));
     map.insert("cache_prompt".to_string(), serde_json::json!(true));
+    map.insert("stream".to_string(), serde_json::json!(true));
     map.insert("stop".to_string(), serde_json::json!(["<|im_end|>"]));
     if let Some(g) = grammar {
         map.insert("grammar".to_string(), serde_json::Value::String(g.to_string()));
     }
-    let body = serde_json::to_string(&map).ok()?;
+    let Ok(body) = serde_json::to_string(&map) else {
+        return ServerQueryOutcome::Unavailable;
+    };
 
-    let resp = client
+    let resp = match client
         .post(&endpoint)
         .header("Content-Type", "application/json")
         .body(body)
         .send()
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => {
+            warn!("llama-server unavailable at {endpoint}: {e}");
+            return ServerQueryOutcome::Unavailable;
+        }
+        Err(e) => {
+            return ServerQueryOutcome::Failed(format!(
+                "Local llama-server request failed/timed out: {e}"
+            ));
+        }
+    };
 
     if !resp.status().is_success() {
         let status = resp.status();
         let err_body = resp.text().unwrap_or_default();
         warn!("llama-server /completion returned HTTP {}: {}", status, err_body);
-        return None;
+        return ServerQueryOutcome::Failed(format!(
+            "Local llama-server returned HTTP {status}: {err_body}"
+        ));
     }
 
-    let val: serde_json::Value = serde_json::from_str(&resp.text().ok()?).ok()?;
-    val.get("content")
-        .and_then(|c| c.as_str())
-        .map(|s| s.to_string())
+    read_llama_server_stream(resp)
+}
+
+fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
+    use std::io::BufRead;
+
+    let mut buf_reader = std::io::BufReader::new(reader);
+    let mut accumulated = String::new();
+    let mut raw_json_fallback = String::new();
+    let mut saw_sse = false;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match buf_reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !saw_sse && trimmed.starts_with('{') {
+                    raw_json_fallback.push_str(trimmed);
+                    let _ = std::io::Read::read_to_string(&mut buf_reader, &mut raw_json_fallback);
+                    return parse_llama_completion_json(&raw_json_fallback);
+                }
+                if let Some(payload) = trimmed.strip_prefix("data:") {
+                    saw_sse = true;
+                    let payload = payload.trim();
+                    if payload == "[DONE]" {
+                        break;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                        if let Some(chunk) = val.get("content").and_then(|c| c.as_str()) {
+                            accumulated.push_str(chunk);
+                        }
+                        if val.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if !accumulated.is_empty() {
+                    break;
+                }
+                return ServerQueryOutcome::Failed(format!(
+                    "Failed reading llama-server stream: {e}"
+                ));
+            }
+        }
+    }
+
+    if saw_sse && !accumulated.is_empty() {
+        ServerQueryOutcome::Response(accumulated)
+    } else if !raw_json_fallback.is_empty() {
+        parse_llama_completion_json(&raw_json_fallback)
+    } else {
+        ServerQueryOutcome::Failed("llama-server returned empty completion stream".into())
+    }
+}
+
+fn parse_llama_completion_json(text: &str) -> ServerQueryOutcome {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ServerQueryOutcome::Failed("Failed to parse llama-server JSON response".into());
+    };
+    match val.get("content").and_then(|c| c.as_str()) {
+        Some(content) => ServerQueryOutcome::Response(content.to_string()),
+        None => ServerQueryOutcome::Failed("llama-server response missing `content` field".into()),
+    }
 }
 
 /// Query an OpenAI-compatible `/v1/chat/completions` endpoint (Ollama, vLLM, or enterprise gateway).
@@ -1361,6 +1487,69 @@ Done!"#;
                     "Non-comment GBNF line lacks `::=` (llama.cpp rejects multi-line rule continuations): {trimmed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_build_prompt_parts_never_injects_semicolon_in_history() {
+        let state = RepoState {
+            repo_root: std::path::PathBuf::from("/tmp"),
+            head: crate::types::HeadState::Attached {
+                branch: "main".to_string(),
+                commit_sha: "f0f8592".to_string(),
+            },
+            ongoing_operation: None,
+            conflicts: vec![],
+            working_tree: crate::types::WorkingTreeSummary::default(),
+            recent_commits: vec![],
+            recent_reflog: vec![],
+            tracking: Some(crate::types::TrackingInfo {
+                upstream: "origin/main".to_string(),
+                ahead: 1,
+                behind: 0,
+            }),
+            stash_count: 0,
+            has_submodules: false,
+            safe_rollback_ref: None,
+            worktrees: vec![],
+            remotes: vec![],
+            submodules: vec![],
+            is_shallow: false,
+            large_files: vec![],
+            installed_hooks: vec![],
+            graph_metrics: None,
+            incoming_commits: vec![],
+            branches: vec![],
+        };
+        let history = vec![SessionTurn {
+            user_prompt: "merge develop into main".to_string(),
+            assistant_response: "Merged develop".to_string(),
+            executed: true,
+            commands_executed: vec![
+                "git checkout main".to_string(),
+                "git merge develop".to_string(),
+            ],
+            outcome_note: None,
+        }];
+
+        let (_, user_prompt) =
+            build_prompt_parts(&state.to_fact_sheet(), "push this branch", &[], &history, false);
+        assert!(user_prompt.contains("[completed: git checkout main && git merge develop]"));
+        assert!(!user_prompt.contains(" ; "));
+    }
+
+    #[test]
+    fn test_read_llama_server_stream_handles_sse_and_plain_json() {
+        let sse = "data: {\"content\":\"{\\\"ok\\\":\",\"stop\":false}\n\ndata: {\"content\":\"true}\",\"stop\":true}\n\n";
+        match read_llama_server_stream(sse.as_bytes()) {
+            ServerQueryOutcome::Response(s) => assert_eq!(s, "{\"ok\":true}"),
+            _ => panic!("expected SSE response"),
+        }
+
+        let plain = "{\"content\":\"{\\\"ok\\\":false}\"}";
+        match read_llama_server_stream(plain.as_bytes()) {
+            ServerQueryOutcome::Response(s) => assert_eq!(s, "{\"ok\":false}"),
+            _ => panic!("expected plain JSON response"),
         }
     }
 }
