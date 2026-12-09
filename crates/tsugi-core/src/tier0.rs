@@ -435,8 +435,8 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
         ));
     }
 
-    // Push with no upstream tracking
-    if intent_matches_any(&intent, &["push", "publish", "upload"]) {
+    // Push branch (with or without upstream tracking; skip tag pushes handled below)
+    if !intent.contains("tag") && intent_matches_any(&intent, &["push", "publish", "upload"]) {
         if state.tracking.is_none() {
             return Some(plan(
                 &format!("Branch '{current_branch}' has no upstream tracking branch"),
@@ -486,6 +486,29 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                     "git reset --hard ORIG_HEAD",
                 ));
             }
+
+            // Ahead only or up-to-date: standard fast-forward push
+            let push_reason = if tracking.ahead > 0 {
+                format!(
+                    "Branch '{current_branch}' is {} commit(s) ahead of '{}'",
+                    tracking.ahead, tracking.upstream
+                )
+            } else {
+                format!(
+                    "Push '{current_branch}' to '{}' (already up to date)",
+                    tracking.upstream
+                )
+            };
+            return Some(plan(
+                &push_reason,
+                RiskTier::MutatingSafe,
+                vec![step(
+                    &format!("git push {remote} {current_branch}"),
+                    &format!("Push local commits on '{current_branch}' to '{remote}'"),
+                    false,
+                )],
+                "git status",
+            ));
         }
     }
 
@@ -1196,5 +1219,20 @@ mod tests {
         let plan = try_resolve(&state, "push").expect("diverged push should match");
         assert!(plan.execution_steps[0].cmd.contains("upstream"));
         assert!(!plan.execution_steps[0].cmd.contains(" origin "));
+    }
+
+    #[test]
+    fn test_ahead_only_push_matches_clean_push() {
+        let mut state = empty_state();
+        state.tracking = Some(TrackingInfo {
+            upstream: "origin/main".to_string(),
+            ahead: 3,
+            behind: 0,
+        });
+
+        let plan = try_resolve(&state, "push this branch").expect("ahead push should match");
+        assert_eq!(plan.execution_steps.len(), 1);
+        assert_eq!(plan.execution_steps[0].cmd, "git push origin main");
+        assert_eq!(plan.risk_tier, RiskTier::MutatingSafe);
     }
 }
