@@ -3,10 +3,12 @@
 //! Executes the resolved Git commands from a [`ResolutionPlan`], one step at a time,
 //! reporting progress and requesting confirmations across the [`ExecutionObserver`] seam.
 
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use colored::Colorize;
 use tracing::{debug, error};
@@ -209,14 +211,9 @@ pub fn execute_plan_with_observer_partial(
             }
         }
 
-        // Execute command
-        match execute_git_command(&step.cmd, repo_path) {
-            Ok(output) => {
-                if !output.is_empty() {
-                    for line in output.lines() {
-                        observer.on_step_output(line);
-                    }
-                }
+        // Execute command (stream output live to observer with timeout protection)
+        match execute_git_command_with_observer(&step.cmd, repo_path, Some(observer)) {
+            Ok(_output) => {
                 observer.on_step_complete(step_num, step, true);
                 executed_commands.push(step.cmd.clone());
             }
@@ -248,8 +245,20 @@ pub fn execute_plan(
     execute_plan_with_observer(plan, repo_path, &observer)
 }
 
+const GIT_COMMAND_TIMEOUT_SECS: u64 = 120;
+
 /// Execute a single Git command (or an `&&`-chained sequence of Git commands) and return stdout.
 pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiError> {
+    execute_git_command_with_observer(cmd, repo_path, None)
+}
+
+/// Execute a single Git command (or `&&` chain), optionally streaming stdout/stderr live
+/// to an [`ExecutionObserver`] and enforcing a non-hanging timeout.
+pub fn execute_git_command_with_observer(
+    cmd: &str,
+    repo_path: &Path,
+    observer: Option<&dyn ExecutionObserver>,
+) -> Result<String, TsugiError> {
     debug!("Executing: {cmd} in {}", repo_path.display());
 
     let segments = crate::guardrail::split_git_command_chain(cmd).map_err(|e| {
@@ -260,28 +269,113 @@ pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiE
     })?;
 
     let mut combined_stdout = Vec::new();
+    let timeout = Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS);
+
     for parts in segments {
-        let output = Command::new(&parts[0])
+        let mut child = Command::new(&parts[0])
             .args(&parts[1..])
             .current_dir(repo_path)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .env("GCM_INTERACTIVE", "never")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .spawn()
             .map_err(|e| TsugiError::ExecutionFailed {
                 cmd: cmd.to_string(),
                 reason: format!("Failed to spawn process: {e}"),
             })?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let (tx, rx) = mpsc::channel::<(bool, String)>();
+        let stdout_handle = child.stdout.take().map(|out| {
+            let tx_out = tx.clone();
+            std::thread::spawn(move || pump_stream(out, false, tx_out))
+        });
+        let stderr_handle = child.stderr.take().map(|err| {
+            let tx_err = tx.clone();
+            std::thread::spawn(move || pump_stream(err, true, tx_err))
+        });
+        drop(tx);
 
-        if !output.status.success() {
-            let error_msg = if !stderr.is_empty() {
+        let started = Instant::now();
+        let mut stdout_lines = Vec::new();
+        let mut stderr_lines = Vec::new();
+        let mut status_opt = None;
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((is_stderr, line)) => {
+                    if is_stderr {
+                        stderr_lines.push(line.clone());
+                    } else {
+                        stdout_lines.push(line.clone());
+                    }
+                    if let Some(obs) = observer {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            obs.on_step_output(trimmed);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if status_opt.is_none() {
+                        status_opt = child.wait().ok();
+                    }
+                    break;
+                }
+            }
+
+            if status_opt.is_none() {
+                if let Ok(Some(st)) = child.try_wait() {
+                    status_opt = Some(st);
+                }
+            }
+
+            if status_opt.is_none() && started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(TsugiError::ExecutionFailed {
+                    cmd: cmd.to_string(),
+                    reason: format!(
+                        "Timed out after {}s (check network, SSH passphrase, or credential helper)",
+                        timeout.as_secs()
+                    ),
+                });
+            }
+        }
+
+        if let Some(h) = stdout_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+
+        let status = status_opt.ok_or_else(|| TsugiError::ExecutionFailed {
+            cmd: cmd.to_string(),
+            reason: "Failed to collect git process exit status".to_string(),
+        })?;
+
+        let stdout = stdout_lines.join("\n");
+        let stderr = stderr_lines.join("\n");
+
+        if !status.success() {
+            let error_msg = if !stderr.trim().is_empty() {
                 stderr.trim().to_string()
+            } else if !stdout.trim().is_empty() {
+                stdout.trim().to_string()
             } else {
-                format!("Exit code: {}", output.status)
+                format!("Exit code: {status}")
             };
 
             return Err(TsugiError::ExecutionFailed {
@@ -290,7 +384,7 @@ pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiE
             });
         }
 
-        if !stderr.is_empty() {
+        if !stderr.trim().is_empty() {
             debug!("stderr (non-fatal): {}", stderr.trim());
         }
 
@@ -300,6 +394,38 @@ pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiE
     }
 
     Ok(combined_stdout.join("\n"))
+}
+
+fn pump_stream<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, String)>) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut byte_buf = Vec::new();
+    let mut chunk = [0u8; 512];
+
+    loop {
+        match buf_reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        let line = String::from_utf8_lossy(&byte_buf).to_string();
+                        byte_buf.clear();
+                        if !line.trim().is_empty() && tx.send((is_stderr, line)).is_err() {
+                            return;
+                        }
+                    } else {
+                        byte_buf.push(b);
+                    }
+                }
+            }
+        }
+    }
+
+    if !byte_buf.is_empty() {
+        let line = String::from_utf8_lossy(&byte_buf).to_string();
+        if !line.trim().is_empty() {
+            let _ = tx.send((is_stderr, line));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -456,5 +582,27 @@ mod tests {
             .expect("chained git commands should execute cleanly without shell");
         let _ = out;
         assert_eq!(repo.head().unwrap().shorthand().unwrap(), "feat-chain");
+    }
+
+    #[test]
+    fn test_execute_git_command_with_observer_streams_output() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let test_file = tmp.path().join("stream.txt");
+        std::fs::write(&test_file, "hello\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("stream.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let observer = CapturingObserver::new(true);
+        let out = execute_git_command_with_observer("git log --oneline -n 1", tmp.path(), Some(&observer))
+            .expect("streaming log command should succeed");
+        assert!(out.contains("Initial"));
+        let captured = observer.output_lines.lock().unwrap();
+        assert!(captured.iter().any(|l| l.contains("Initial")));
     }
 }
