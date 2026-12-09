@@ -37,6 +37,7 @@ mod recover;
 mod repl;
 mod setup;
 mod shell;
+mod spinner;
 mod split_ui;
 
 use tsugi_core::{
@@ -444,7 +445,9 @@ fn cmd_fix(
     };
 
     // Layer 2 & 3: Bounded agentic loop (Observe -> Inspect -> Plan)
-    let plan = match engine.plan_agentic(repo_path, effective_intent, &[])? {
+    let plan = match spinner::with_spinner(!json_output, "Analyzing repository & planning...", || {
+        engine.plan_agentic(repo_path, effective_intent, &[])
+    })? {
         AgentPlanOutcome::Ready { plan, observations } => {
             if !json_output && !observations.is_empty() {
                 println!(
@@ -814,44 +817,7 @@ fn cmd_split(repo_path: &PathBuf, dry_run: bool, auto_confirm: bool, json_output
 
     let config = load_config().context("Failed to load configuration")?;
     let engine = TsugiEngine::new(config)?;
-
-    let plan = engine.plan_split(repo_path)?;
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-        return Ok(());
-    }
-
-    split_ui::print_split_plan(&plan);
-
-    if dry_run {
-        println!("  {} Dry run mode enabled. No commits were created.", "ℹ".cyan());
-        return Ok(());
-    }
-
-    if !auto_confirm {
-        let confirmed = split_ui::prompt_split_confirmation()?;
-        if !confirmed {
-            println!("  {} Commit split cancelled. Working tree untouched.", "✖".red());
-            return Ok(());
-        }
-    }
-
-    println!("\n{}", "─── Executing Progressive Commits ─────────".dimmed());
-
-    let observer = TerminalObserver::new(auto_confirm);
-    let executed = engine.execute_split(repo_path, &plan, &observer)?;
-
-    println!(
-        "\n  {} Successfully created {} atomic commit(s)!",
-        "✔".green().bold(),
-        executed.len().to_string().cyan().bold()
-    );
-    for msg in &executed {
-        println!("    · {}", msg.green());
-    }
-    println!("\n  {} Run 'tsugi undo' if you want to revert these commits.", "💡".cyan());
-
+    split_ui::run_split_workflow(&engine, repo_path, dry_run, auto_confirm, json_output)?;
     Ok(())
 }
 
@@ -867,7 +833,9 @@ fn cmd_explain(repo_path: &PathBuf, cmd_str: &str) -> Result<()> {
     formatter::print_banner();
     let config = load_config().unwrap_or_default();
     let state = probe::probe_repo_state(repo_path).ok();
-    let explanation = tsugi_core::explain::explain_command(cmd_str, state.as_ref(), &config)?;
+    let explanation = spinner::with_spinner(true, "Explaining command...", || {
+        tsugi_core::explain::explain_command(cmd_str, state.as_ref(), &config)
+    })?;
     println!("\n  {} Command Explanation:\n", "💡".cyan().bold());
     println!("  {}\n", explanation.white());
     Ok(())
