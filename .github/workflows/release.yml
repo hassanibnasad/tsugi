@@ -9,7 +9,21 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    name: Verify Tag & Cargo Version Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Check tag matches Cargo.toml and CHANGELOG.md
+        run: python scripts/bump_version.py --check --tag "${{ github.ref_name }}"
+
   build-release:
+    needs: verify-version
     name: Build (${{ matrix.target }})
     strategy:
       fail-fast: false
@@ -24,7 +38,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tsugi-macos-arm64.tar.gz
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tsugi-macos-x86_64.tar.gz
 
@@ -67,6 +81,7 @@ jobs:
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256

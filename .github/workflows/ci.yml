@@ -60,8 +60,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Compile-check training scripts
-        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py
+      - name: Compile-check Python scripts
+        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py scripts/bump_version.py
+
+      - name: Verify SemVer & changelog parity
+        run: python scripts/bump_version.py --check
 
       - name: Run ground-truth sandbox calibration
         run: python training/eval_bench.py --force --all-tasks --eval-ground-truth --sandbox --gate --max-samples 50 --output-md /tmp/ci_bench.md
