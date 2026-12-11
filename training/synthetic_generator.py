@@ -150,7 +150,8 @@ def format_repo_state(
     lines = ["[REPO_STATE]"]
     lines.append(f"HEAD: {head}")
     if branches:
-        lines.append(f"BRANCHES: [{', '.join(f'\"{b}\"' for b in branches[:20])}]")
+        branch_strs = ", ".join(f'"{b}"' for b in branches[:20])
+        lines.append(f"BRANCHES: [{branch_strs}]")
     lines.append(f"ONGOING_OP: {ongoing_op}")
 
     if not conflicts:
