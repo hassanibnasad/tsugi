@@ -173,6 +173,18 @@ tsugi/
 └── README.md
 ```
 
+## Versioning & Releases
+
+- CLI and core crates share `[workspace.package].version` in [Cargo.toml](Cargo.toml) (`tsugi --version`) and track release history in [CHANGELOG.md](CHANGELOG.md).
+- Hugging Face fine-tuned weights ([hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)) are pinned by immutable SHA-256 digest in `crates/tsugi-core/src/config.rs` and [MODEL_CARD.md](MODEL_CARD.md).
+- To verify or bump versions cleanly before tagging (`vX.Y.Z`):
+
+```bash
+python scripts/bump_version.py --check
+python scripts/bump_version.py 0.2.0
+git tag -a v0.2.0 -m "Release v0.2.0" && git push origin v0.2.0
+```
+
 ## License
 
 Apache-2.0

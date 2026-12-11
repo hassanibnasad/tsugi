@@ -17,6 +17,7 @@ desktop.ini
 
 # Local config
 .tsugi/
+*.log
 
 # Python & training artifacts
 __pycache__/
