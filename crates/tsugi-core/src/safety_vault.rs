@@ -370,6 +370,43 @@ impl SafetyVault {
     }
 }
 
+/// Build a `git` command for internal `SafetyVault` shadow snapshot commits (`git stash create`
+/// and `git commit-tree`), injecting a fallback identity when neither git config nor env sets one.
+fn snapshot_git_command(repo_path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_path);
+
+    let has_user_identity = Command::new("git")
+        .args(["config", "user.name"])
+        .current_dir(repo_path)
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+        && Command::new("git")
+            .args(["config", "user.email"])
+            .current_dir(repo_path)
+            .output()
+            .map(|o| o.status.success() && !o.stdout.is_empty())
+            .unwrap_or(false);
+
+    if !has_user_identity {
+        if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+            cmd.env("GIT_AUTHOR_NAME", "tsugi");
+        }
+        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+            cmd.env("GIT_AUTHOR_EMAIL", "tsugi@local");
+        }
+        if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
+            cmd.env("GIT_COMMITTER_NAME", "tsugi");
+        }
+        if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+            cmd.env("GIT_COMMITTER_EMAIL", "tsugi@local");
+        }
+    }
+
+    cmd
+}
+
 /// Helper to create a stash commit object using `git stash create` and untracked file capture.
 fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String>, TsugiError> {
     if head_sha == "unborn" {
@@ -378,9 +415,8 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
     }
 
     // 1. Run git stash create to capture staged and unstaged tracked changes
-    let output = Command::new("git")
+    let output = snapshot_git_command(repo_path)
         .args(["stash", "create"])
-        .current_dir(repo_path)
         .output()
         .map_err(|e| {
             TsugiError::SnapshotFailed(format!("Failed to spawn git stash create: {e}"))
@@ -502,9 +538,8 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
     let u_tree = String::from_utf8_lossy(&write_tree_output.stdout).trim().to_string();
 
     // Commit tree for untracked files
-    let u_commit_output = Command::new("git")
+    let u_commit_output = snapshot_git_command(repo_path)
         .args(["commit-tree", "-m", "untracked files on tsugi snapshot", &u_tree])
-        .current_dir(repo_path)
         .output()
         .map_err(|e| {
             TsugiError::SnapshotFailed(format!("Failed to commit tree for untracked files: {e}"))
@@ -531,16 +566,15 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
     } else {
         let head_commit = rev_parse(repo_path, "HEAD")?;
         let head_tree = rev_parse(repo_path, "HEAD^{tree}")?;
-        let i_commit_output = Command::new("git")
+        let i_commit_output = snapshot_git_command(repo_path)
             .args(["commit-tree", "-m", "index on tsugi snapshot", "-p", &head_commit, &head_tree])
-            .current_dir(repo_path)
             .output()
             .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create index commit: {e}")))?;
         let i_commit = String::from_utf8_lossy(&i_commit_output.stdout).trim().to_string();
         (head_tree, head_commit, i_commit)
     };
 
-    let stash_commit_output = Command::new("git")
+    let stash_commit_output = snapshot_git_command(repo_path)
         .args([
             "commit-tree",
             "-m",
@@ -553,7 +587,6 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
             &u_commit,
             &tree_sha,
         ])
-        .current_dir(repo_path)
         .output()
         .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create 3-parent stash commit: {e}")))?;
 
@@ -639,7 +672,7 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
         }
 
     // Create a commit object for the conflict state pointing to HEAD
-    let commit_output = Command::new("git")
+    let commit_output = snapshot_git_command(repo_path)
         .args([
             "commit-tree",
             "-m",
@@ -648,7 +681,6 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
             head_sha,
             &tree_sha,
         ])
-        .current_dir(repo_path)
         .output()
         .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to commit conflict snapshot: {e}")))?;
 

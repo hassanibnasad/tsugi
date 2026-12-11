@@ -170,12 +170,12 @@ pub fn extract_archive(archive_path: &Path, dest_dir: &Path, is_zip: bool) -> Re
         use std::os::unix::fs::PermissionsExt;
         if let Ok(entries) = fs::read_dir(dest_dir) {
             for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        let mut perms = meta.permissions();
-                        perms.set_mode(0o755);
-                        let _ = fs::set_permissions(entry.path(), perms);
-                    }
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(entry.path(), perms);
                 }
             }
         }
