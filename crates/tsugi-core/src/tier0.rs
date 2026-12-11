@@ -55,7 +55,7 @@ pub fn is_complex_or_conversational(intent: &str) -> bool {
         }
         // File path with dot: auth.rs, .env, index.ts
         if word.contains('.') && word.len() > 1 && !word.ends_with("...") {
-            let after_dot = word.split('.').last().unwrap_or("");
+            let after_dot = word.split('.').next_back().unwrap_or("");
             if !after_dot.is_empty() && after_dot.chars().all(|c| c.is_alphanumeric()) {
                 return true;
             }
@@ -68,11 +68,10 @@ pub fn is_complex_or_conversational(intent: &str) -> bool {
             return true;
         }
         let clean_hex = word.trim_matches(|c: char| !c.is_ascii_hexdigit());
-        if clean_hex.len() >= 6 && clean_hex.chars().all(|c| c.is_ascii_hexdigit()) {
-            if clean_hex.chars().any(|c| c.is_ascii_digit()) {
+        if clean_hex.len() >= 6 && clean_hex.chars().all(|c| c.is_ascii_hexdigit())
+            && clean_hex.chars().any(|c| c.is_ascii_digit()) {
                 return true;
             }
-        }
     }
 
     false
@@ -375,8 +374,8 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
 
     // ─── 6. LARGE FILES / LFS PATTERNS ────────────────────────────────────────
 
-    if !state.large_files.is_empty() {
-        if intent_matches_any(&intent, &["unstage large", "remove large", "fix large file", "lfs"]) {
+    if !state.large_files.is_empty()
+        && intent_matches_any(&intent, &["unstage large", "remove large", "fix large file", "lfs"]) {
             let files = state.large_files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>().join(" ");
             return Some(plan(
                 "Unstaging large file(s) (>5MB) to prevent repository bloat",
@@ -387,7 +386,6 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                 "git status",
             ));
         }
-    }
 
     if intent_matches_any(&intent, &["lfs pull", "download lfs", "lfs download", "pointer file"]) {
         return Some(plan(
@@ -718,8 +716,8 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
     }
 
     // Discard all changes
-    if intent_matches_any(&intent, &["discard", "throw away", "clean all", "reset all", "revert all changes"]) {
-        if state.working_tree.has_changes() {
+    if intent_matches_any(&intent, &["discard", "throw away", "clean all", "reset all", "revert all changes"])
+        && state.working_tree.has_changes() {
             return Some(plan(
                 "Discarding all uncommitted changes with automatic safety snapshot backup",
                 RiskTier::MutatingDangerous,
@@ -732,7 +730,6 @@ pub fn try_resolve(state: &RepoState, user_intent: &str) -> Option<ResolutionPla
                 "git stash pop",
             ));
         }
-    }
 
     // ─── 12. TAG PATTERNS ─────────────────────────────────────────────────────
 
@@ -860,29 +857,25 @@ fn resolve_delete_merged_branches(state: &RepoState, current_branch: &str) -> Re
             None
         };
 
-        if let Some(base) = base_branch {
-            if let Ok(Some(base_oid)) = repo
+        if let Some(base) = base_branch
+            && let Ok(Some(base_oid)) = repo
                 .find_branch(base, git2::BranchType::Local)
                 .map(|b| b.get().target())
-            {
-                if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+                && let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
                     for item in branches.flatten() {
                         if let Ok(Some(name)) = item.0.name() {
                             if name == "main" || name == "master" || name == current_branch {
                                 continue;
                             }
-                            if let Some(tip) = item.0.get().target() {
-                                if tip == base_oid
-                                    || repo.graph_descendant_of(base_oid, tip).unwrap_or(false)
+                            if let Some(tip) = item.0.get().target()
+                                && (tip == base_oid
+                                    || repo.graph_descendant_of(base_oid, tip).unwrap_or(false))
                                 {
                                     merged_branches.push(name.to_string());
                                 }
-                            }
                         }
                     }
                 }
-            }
-        }
     }
 
     if merged_branches.is_empty() {
@@ -968,11 +961,10 @@ fn primary_remote_name(state: &RepoState) -> &str {
         {
             return matched.name.as_str();
         }
-        if let Some((remote, _)) = up.split_once('/') {
-            if !remote.is_empty() {
+        if let Some((remote, _)) = up.split_once('/')
+            && !remote.is_empty() {
                 return remote;
             }
-        }
     }
     state
         .remotes

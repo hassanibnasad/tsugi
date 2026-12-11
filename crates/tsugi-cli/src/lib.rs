@@ -21,7 +21,7 @@
 //! tsugi status
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use anyhow::{Context, Result};
@@ -356,7 +356,7 @@ pub fn validate_auto_confirm_policy(
 }
 
 fn cmd_fix(
-    repo_path: &PathBuf,
+    repo_path: &Path,
     user_intent: &str,
     auto_confirm: bool,
     force_dangerous: bool,
@@ -510,9 +510,8 @@ fn cmd_fix(
                 if !json_output {
                     formatter::print_setup_needed();
                     println!(
-                        "\n  {} {}",
-                        "Hint:".cyan().bold(),
-                        "Tier-0 fast-path couldn't match this issue. A local AI model is needed."
+                        "\n  {} Tier-0 fast-path couldn't match this issue. A local AI model is needed.",
+                        "Hint:".cyan().bold()
                     );
                     println!(
                         "  Run {} to set up the AI engine.",
@@ -579,7 +578,7 @@ fn cmd_fix(
     Ok(())
 }
 
-fn cmd_diagnose(repo_path: &PathBuf, json_output: bool) -> Result<()> {
+fn cmd_diagnose(repo_path: &Path, json_output: bool) -> Result<()> {
     let state = probe::probe_repo_state(repo_path)
         .context("Failed to probe repository state")?;
 
@@ -592,8 +591,7 @@ fn cmd_diagnose(repo_path: &PathBuf, json_output: bool) -> Result<()> {
         // Also show what Tier-0 would do (without user intent)
         if let Some(plan) = tier0::try_resolve(&state, "") {
             println!(
-                "\n  {} {}",
-                "💡".to_string(),
+                "\n  💡 {}",
                 "Tier-0 auto-detected a known issue:".cyan().bold()
             );
             formatter::print_plan(&plan);
@@ -603,8 +601,7 @@ fn cmd_diagnose(repo_path: &PathBuf, json_output: bool) -> Result<()> {
             );
         } else if state.ongoing_operation.is_some() || !state.conflicts.is_empty() {
             println!(
-                "\n  {} {}",
-                "💡".to_string(),
+                "\n  💡 {}",
                 "Issue detected but requires AI analysis. Run:".cyan()
             );
             println!(
@@ -623,7 +620,7 @@ fn cmd_diagnose(repo_path: &PathBuf, json_output: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_undo(repo_path: &PathBuf) -> Result<()> {
+fn cmd_undo(repo_path: &Path) -> Result<()> {
     formatter::print_banner();
 
     let config = load_config().unwrap_or_default();
@@ -671,7 +668,7 @@ fn cmd_undo(repo_path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn cmd_history(repo_path: &PathBuf, limit: usize) -> Result<()> {
+fn cmd_history(repo_path: &Path, limit: usize) -> Result<()> {
     formatter::print_banner();
 
     let config = load_config().unwrap_or_default();
@@ -791,7 +788,7 @@ fn cmd_daemon_stop() -> Result<()> {
 }
 
 
-fn cmd_cleanup(repo_path: &PathBuf, days: u32) -> Result<()> {
+fn cmd_cleanup(repo_path: &Path, days: u32) -> Result<()> {
     formatter::print_banner();
 
     let config = load_config().unwrap_or_default();
@@ -801,8 +798,7 @@ fn cmd_cleanup(repo_path: &PathBuf, days: u32) -> Result<()> {
         .context("Cleanup failed")?;
 
     println!(
-        "\n  {} Cleaned up {} old snapshot(s) (older than {} days)",
-        "🧹".to_string(),
+        "\n  🧹 Cleaned up {} old snapshot(s) (older than {} days)",
         cleaned,
         days
     );
@@ -810,7 +806,7 @@ fn cmd_cleanup(repo_path: &PathBuf, days: u32) -> Result<()> {
     Ok(())
 }
 
-fn cmd_split(repo_path: &PathBuf, dry_run: bool, auto_confirm: bool, json_output: bool) -> Result<()> {
+fn cmd_split(repo_path: &Path, dry_run: bool, auto_confirm: bool, json_output: bool) -> Result<()> {
     if !json_output {
         formatter::print_banner();
     }
@@ -821,15 +817,15 @@ fn cmd_split(repo_path: &PathBuf, dry_run: bool, auto_confirm: bool, json_output
     Ok(())
 }
 
-fn cmd_chat(repo_path: &PathBuf) -> Result<()> {
+fn cmd_chat(repo_path: &Path) -> Result<()> {
     formatter::print_banner();
     let config = load_config().context("Failed to load configuration")?;
     let engine = TsugiEngine::new(config)?;
-    let mut session = repl::ReplSession::new(repo_path.clone(), engine);
+    let mut session = repl::ReplSession::new(repo_path.to_path_buf(), engine);
     session.start()
 }
 
-fn cmd_explain(repo_path: &PathBuf, cmd_str: &str) -> Result<()> {
+fn cmd_explain(repo_path: &Path, cmd_str: &str) -> Result<()> {
     formatter::print_banner();
     let config = load_config().unwrap_or_default();
     let state = probe::probe_repo_state(repo_path).ok();
@@ -841,21 +837,21 @@ fn cmd_explain(repo_path: &PathBuf, cmd_str: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_pr_ready(repo_path: &PathBuf, base: Option<&str>) -> Result<()> {
+fn cmd_pr_ready(repo_path: &Path, base: Option<&str>) -> Result<()> {
     formatter::print_banner();
     let report = pr_check::run_pr_check(repo_path, base)?;
     report.print_summary();
     Ok(())
 }
 
-fn cmd_recover(repo_path: &PathBuf, limit: usize) -> Result<()> {
+fn cmd_recover(repo_path: &Path, limit: usize) -> Result<()> {
     formatter::print_banner();
     let commits = recover::find_lost_commits(repo_path, limit)?;
     recover::print_recovery_list(&commits);
     Ok(())
 }
 
-fn cmd_log(repo_path: &PathBuf, limit: usize, analyze: bool) -> Result<()> {
+fn cmd_log(repo_path: &Path, limit: usize, analyze: bool) -> Result<()> {
     formatter::print_banner();
     let state = probe::probe_repo_state(repo_path)?;
     println!("\n  {} Recent Commits (last {}):", "📜".cyan().bold(), state.recent_commits.len().min(limit));

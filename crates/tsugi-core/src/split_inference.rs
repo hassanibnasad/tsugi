@@ -68,13 +68,12 @@ pub fn split_with_llm(
             Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
             config.max_generation_tokens.max(768),
             config,
-        ) {
-            if let Ok(mut retry_plan) = parse_split_json(&retry_raw) {
+        )
+            && let Ok(mut retry_plan) = parse_split_json(&retry_raw) {
                 normalize_split_plan(&mut retry_plan, &missing_after_pass1);
                 plan.commits.extend(retry_plan.commits);
                 normalize_split_plan(&mut plan, files);
             }
-        }
     }
 
     reconcile_unassigned_non_scratch(&mut plan, files);
@@ -319,13 +318,11 @@ fn clip_subject_line(msg: &str, max_chars: usize) -> String {
 
     let budget = max_chars.saturating_sub(3);
     let clipped_prefix: String = candidate.chars().take(budget).collect();
-    if clipped_prefix.len() > prefix.len() {
-        if let Some(last_space) = clipped_prefix.rfind(' ') {
-            if last_space > prefix.len() {
+    if clipped_prefix.len() > prefix.len()
+        && let Some(last_space) = clipped_prefix.rfind(' ')
+            && last_space > prefix.len() {
                 return format!("{}...", &clipped_prefix[..last_space]);
             }
-        }
-    }
     format!("{clipped_prefix}...")
 }
 

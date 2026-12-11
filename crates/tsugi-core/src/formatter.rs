@@ -245,7 +245,7 @@ pub fn print_history(operations: &[OperationRecord]) {
 
     println!("\n{}", "─── Operation History ──────────────────────".dimmed());
 
-    for (_i, op) in operations.iter().enumerate() {
+    for op in operations.iter() {
         let status_icon = if op.undo_triggered {
             "↩".yellow().to_string()
         } else if op.success {

@@ -306,11 +306,10 @@ pub fn resolve_all_conflicts_with_ai(
 
     let mut resolved = 0usize;
     for conflict in &state.conflicts {
-        if let Some(targets) = target_files {
-            if !targets.is_empty() && !targets.iter().any(|t| t == &conflict.path) {
+        if let Some(targets) = target_files
+            && !targets.is_empty() && !targets.iter().any(|t| t == &conflict.path) {
                 continue;
             }
-        }
 
         let is_tree_only = matches!(
             conflict.conflict_type,

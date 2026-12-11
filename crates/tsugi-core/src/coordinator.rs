@@ -168,13 +168,12 @@ impl TsugiEngine {
         let is_ready = self.inference.is_ready(&self.config);
 
         // Path A: Deterministic Tier-0 fast-path (<2ms) for simple, non-conflicted, single-turn intents
-        if session_history.is_empty() && state.conflicts.is_empty() {
-            if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
+        if session_history.is_empty() && state.conflicts.is_empty()
+            && let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
                 info!("Tier-0 fast-path resolved canonical scenario");
                 let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
                 return Ok(PlanOutcome::Ready(guarded));
             }
-        }
 
         // Path B: Complex, conversational, or conflicted intent with ready LLM
         if has_intent && is_ready {
@@ -244,15 +243,14 @@ impl TsugiEngine {
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
 
-        if session_history.is_empty() && state.conflicts.is_empty() {
-            if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+        if session_history.is_empty() && state.conflicts.is_empty()
+            && let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
                 let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
                 return Ok(AgentPlanOutcome::Ready {
                     plan: guarded,
                     observations: Vec::new(),
                 });
             }
-        }
 
         if !has_intent || !is_ready {
             return match self.plan_with_history(&state, user_intent, session_history)? {
@@ -356,8 +354,8 @@ impl TsugiEngine {
                                 });
                                 continue;
                             }
-                            if is_syntax_err {
-                                if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                            if is_syntax_err
+                                && let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
                                     let guarded =
                                         guardrail::apply_guardrails(t0_plan, &self.config)?;
                                     return Ok(AgentPlanOutcome::Ready {
@@ -365,7 +363,6 @@ impl TsugiEngine {
                                         observations,
                                     });
                                 }
-                            }
                             return Err(e);
                         }
                     }
@@ -387,15 +384,14 @@ impl TsugiEngine {
                 observations,
             }),
             Err(e) => {
-                if is_shell_syntax_policy_error(&e) {
-                    if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
+                if is_shell_syntax_policy_error(&e)
+                    && let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
                         let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
                         return Ok(AgentPlanOutcome::Ready {
                             plan: guarded,
                             observations,
                         });
                     }
-                }
                 Err(e)
             }
         }
@@ -459,8 +455,8 @@ impl TsugiEngine {
                     reason,
                 },
             )) => {
-                if self.inference.is_ready(&self.config) && !reason.contains("Timed out") {
-                    if let Ok(mut new_state) = self.probe(repo_path) {
+                if self.inference.is_ready(&self.config) && !reason.contains("Timed out")
+                    && let Ok(mut new_state) = self.probe(repo_path) {
                         observer.on_step_output("Step failed — checking AI recovery options...");
                         let mut err_obs = vec![AgentObservation {
                             cmd: failed_cmd.clone(),
@@ -521,8 +517,7 @@ impl TsugiEngine {
                                 AgentDecision::Plan(raw_recovery) => {
                                     if let Ok(guarded_recovery) =
                                         guardrail::apply_guardrails(raw_recovery, &self.config)
-                                    {
-                                        if let Ok(rec_cmds) = execute_plan_with_observer(
+                                        && let Ok(rec_cmds) = execute_plan_with_observer(
                                             &guarded_recovery,
                                             repo_path,
                                             observer,
@@ -544,7 +539,6 @@ impl TsugiEngine {
                                                 snapshot,
                                             });
                                         }
-                                    }
                                     break;
                                 }
                                 AgentDecision::ResolveConflict { .. }
@@ -552,7 +546,6 @@ impl TsugiEngine {
                             }
                         }
                     }
-                }
 
                 self.vault.record_execution(
                     &repo_path.to_string_lossy(),
@@ -1051,8 +1044,10 @@ mod tests {
         let db_path = tmp.path().join("ledger.sqlite");
         let vault = SafetyVault::open(&db_path).unwrap();
         let inference = Box::new(MockInferenceBackend::with_default_test_plan());
-        let mut config = TsugiConfig::default();
-        config.primary_model_path = Some(tmp.path().join("dummy.gguf"));
+        let config = TsugiConfig {
+            primary_model_path: Some(tmp.path().join("dummy.gguf")),
+            ..Default::default()
+        };
 
         let engine = TsugiEngine::with_components(config, vault, inference);
         let state = engine.probe(tmp.path()).unwrap();

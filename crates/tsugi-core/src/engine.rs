@@ -397,7 +397,7 @@ pub fn resolve_with_llm_with_history_and_observations(
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_plan.gbnf", TSUGI_PLAN_GBNF)),
-        config.max_generation_tokens.min(384).max(256),
+        config.max_generation_tokens.clamp(256, 384),
         config,
     )?;
 
@@ -442,7 +442,7 @@ pub fn resolve_agent_step(
         &user_prompt,
         &chatml_prompt,
         Some(("tsugi_agent_step.gbnf", TSUGI_AGENT_STEP_GBNF)),
-        config.max_generation_tokens.min(384).max(256),
+        config.max_generation_tokens.clamp(256, 384),
         config,
     )?;
 
@@ -521,8 +521,8 @@ pub fn query_llm_with_messages(
     }
 
     // 2. Check optional OpenAI-compatible HTTP endpoint (Ollama, vLLM, or enterprise gateway)
-    if let Some(ref base_url) = config.openai_api_base {
-        if !base_url.trim().is_empty() {
+    if let Some(ref base_url) = config.openai_api_base
+        && !base_url.trim().is_empty() {
             match query_openai_compatible(base_url, system_prompt, user_prompt, max_tokens, config) {
                 Ok(resp) => {
                     info!("Received inference from OpenAI-compatible endpoint");
@@ -533,7 +533,6 @@ pub fn query_llm_with_messages(
                 }
             }
         }
-    }
 
     // 3. Local llama-cli subprocess
     let model_path = match tier {
@@ -707,11 +706,10 @@ pub fn find_binary_recursive(dir: &Path, target_names: &[&str], depth: usize) ->
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file() {
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if target_names.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && target_names.iter().any(|t| name.eq_ignore_ascii_case(t)) {
                     return Some(p);
                 }
-            }
         } else if p.is_dir() {
             subdirs.push(p);
         }
@@ -729,24 +727,21 @@ fn find_llama_binary(
     explicit: Option<&PathBuf>,
     err_msg: &str,
 ) -> Result<PathBuf, TsugiError> {
-    if let Some(p) = explicit {
-        if p.exists() {
+    if let Some(p) = explicit
+        && p.exists() {
             return Ok(p.clone());
         }
-    }
 
-    if let Ok(output) = Command::new(bin_base).arg("--version").output() {
-        if output.status.success() {
+    if let Ok(output) = Command::new(bin_base).arg("--version").output()
+        && output.status.success() {
             return Ok(PathBuf::from(bin_base));
         }
-    }
 
     let exe_name = format!("{bin_base}.exe");
-    if let Some(tsugi_bin) = dirs::home_dir().map(|h| h.join(".tsugi").join("bin")) {
-        if let Some(found) = find_binary_recursive(&tsugi_bin, &[bin_base, &exe_name], 4) {
+    if let Some(tsugi_bin) = dirs::home_dir().map(|h| h.join(".tsugi").join("bin"))
+        && let Some(found) = find_binary_recursive(&tsugi_bin, &[bin_base, &exe_name], 4) {
             return Ok(found);
         }
-    }
 
     let candidates = vec![
         dirs::home_dir().map(|h| h.join(".tsugi").join(&exe_name)),
@@ -767,18 +762,16 @@ fn find_llama_binary(
 
     if let Some(local_app_data) = dirs::data_local_dir() {
         let winget_packages = local_app_data.join("Microsoft").join("WinGet").join("Packages");
-        if winget_packages.exists() {
-            if let Ok(entries) = std::fs::read_dir(&winget_packages) {
+        if winget_packages.exists()
+            && let Ok(entries) = std::fs::read_dir(&winget_packages) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_dir() && path.file_name().map(|n| n.to_string_lossy().contains("llamacpp")).unwrap_or(false) {
-                        if let Some(found) = find_binary_recursive(&path, &[bin_base, &exe_name], 3) {
+                    if path.is_dir() && path.file_name().map(|n| n.to_string_lossy().contains("llamacpp")).unwrap_or(false)
+                        && let Some(found) = find_binary_recursive(&path, &[bin_base, &exe_name], 3) {
                             return Ok(found);
                         }
-                    }
                 }
             }
-        }
     }
 
     Err(TsugiError::ConfigError(err_msg.to_string()))
@@ -822,13 +815,11 @@ static CLI_CAPS_CACHE: OnceLock<Mutex<Option<(PathBuf, CliCapabilities)>>> = Onc
 
 fn detect_cli_capabilities(cli_bin: &Path) -> CliCapabilities {
     let cache = CLI_CAPS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ref cached_path, caps)) = *guard {
-            if cached_path == cli_bin {
+    if let Ok(guard) = cache.lock()
+        && let Some((ref cached_path, caps)) = *guard
+            && cached_path == cli_bin {
                 return caps;
             }
-        }
-    }
 
     let mut caps = CliCapabilities::default();
     if let Ok(out) = Command::new(cli_bin)
@@ -865,6 +856,7 @@ fn strip_cli_prompt_echo(stdout: &str) -> String {
 }
 
 /// Invoke `llama-cli` with optional GBNF grammar constraints and return the raw output.
+#[allow(clippy::too_many_arguments)]
 fn invoke_llama_cli(
     model_path: &Path,
     prompt: &str,
@@ -1140,13 +1132,11 @@ fn query_openai_compatible(
         .header("Content-Type", "application/json")
         .body(payload.to_string());
 
-    if let Some(ref env_var) = config.openai_api_key_env {
-        if let Ok(key) = std::env::var(env_var) {
-            if !key.trim().is_empty() {
+    if let Some(ref env_var) = config.openai_api_key_env
+        && let Ok(key) = std::env::var(env_var)
+            && !key.trim().is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", key.trim()));
             }
-        }
-    }
 
     let resp = req
         .send()
@@ -1223,7 +1213,7 @@ fn llm_output_to_plan(output: LlmOutput) -> ResolutionPlan {
         .execution_steps
         .into_iter()
         .map(|s| {
-            let requires_confirmation = s.requires_confirmation.unwrap_or_else(|| {
+            let requires_confirmation = s.requires_confirmation.unwrap_or({
                 matches!(risk_tier, RiskTier::MutatingDangerous | RiskTier::HistoryRewrite)
             });
             ExecutionStep {
@@ -1328,11 +1318,10 @@ fn default_grammar_path() -> PathBuf {
 
 /// Write or update a GBNF grammar file when missing or out of sync with the embedded schema.
 pub fn ensure_grammar_content(path: &Path, content: &str) -> Result<(), TsugiError> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        if existing == content {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content {
             return Ok(());
         }
-    }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -1394,7 +1383,7 @@ Done!"#;
         let plan = parse_llm_output(json).unwrap();
         assert_eq!(plan.risk_tier, RiskTier::MutatingDangerous);
         assert_eq!(plan.confidence, 0.98);
-        assert_eq!(plan.execution_steps[0].requires_confirmation, true);
+        assert!(plan.execution_steps[0].requires_confirmation);
     }
 
     #[test]

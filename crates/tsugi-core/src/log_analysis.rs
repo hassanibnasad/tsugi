@@ -84,7 +84,7 @@ pub fn analyze_commits(commits: &[CommitEntry]) -> LogAnalysisReport {
     let conventional_compliance_pct = (conventional_count as f32 / total as f32) * 100.0;
 
     let mut author_distribution: Vec<(String, usize)> = authors.into_iter().collect();
-    author_distribution.sort_by(|a, b| b.1.cmp(&a.1));
+    author_distribution.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let mut recommendations = Vec::new();
 

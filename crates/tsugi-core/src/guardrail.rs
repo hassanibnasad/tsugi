@@ -1016,8 +1016,10 @@ mod tests {
     fn test_push_plus_refspec_rewritten_and_escalates() {
         let mut plan = test_plan(vec![test_step("git push origin +main")]);
         plan.risk_tier = RiskTier::MutatingSafe;
-        let mut config = TsugiConfig::default();
-        config.allow_protected_branch_rewrite = true;
+        let config = TsugiConfig {
+            allow_protected_branch_rewrite: true,
+            ..Default::default()
+        };
         let result = apply_guardrails(plan, &config).unwrap();
         assert_eq!(result.risk_tier, RiskTier::HistoryRewrite);
         assert!(result.execution_steps[0].cmd.contains("--force-with-lease"));

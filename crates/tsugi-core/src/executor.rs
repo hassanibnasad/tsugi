@@ -65,9 +65,8 @@ impl ExecutionObserver for TerminalObserver {
     fn on_step_start(&self, step_num: usize, total: usize, step: &ExecutionStep) {
         if step.cmd.starts_with('#') {
             println!(
-                "\n{} {} {}",
+                "\n{} 📝 {}",
                 format!("[{step_num}/{total}]").dimmed(),
-                "📝",
                 step.explanation.yellow()
             );
         } else {
@@ -329,11 +328,10 @@ pub fn execute_git_command_with_observer(
                 }
             }
 
-            if status_opt.is_none() {
-                if let Ok(Some(st)) = child.try_wait() {
+            if status_opt.is_none()
+                && let Ok(Some(st)) = child.try_wait() {
                     status_opt = Some(st);
                 }
-            }
 
             if status_opt.is_none() && started.elapsed() >= timeout {
                 let _ = child.kill();

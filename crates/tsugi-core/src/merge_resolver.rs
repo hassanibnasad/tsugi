@@ -316,13 +316,11 @@ Return strict JSON with `rationale`, `resolved_code`, and `confidence`.",
 
 fn parse_merge_llm_output(raw: &str) -> Result<MergeLlmJson, TsugiError> {
     let trimmed = raw.trim();
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if end >= start {
-            if let Ok(parsed) = serde_json::from_str::<MergeLlmJson>(&trimmed[start..=end]) {
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && end >= start
+            && let Ok(parsed) = serde_json::from_str::<MergeLlmJson>(&trimmed[start..=end]) {
                 return Ok(parsed);
             }
-        }
-    }
 
     // Fallback: extract fenced code block if model emitted markdown code instead of JSON
     if let Some(code_start) = trimmed.find("```") {
@@ -393,9 +391,9 @@ pub fn apply_resolved_file(
         reason: e.to_string(),
     })?;
 
-    if let Some(cmd_str) = verify_cmd.filter(|s| !s.trim().is_empty()) {
-        if let Some(parts) = shlex::split(cmd_str) {
-            if !parts.is_empty() {
+    if let Some(cmd_str) = verify_cmd.filter(|s| !s.trim().is_empty())
+        && let Some(parts) = shlex::split(cmd_str)
+            && !parts.is_empty() {
                 let verify_out = Command::new(&parts[0])
                     .args(&parts[1..])
                     .current_dir(repo_path)
@@ -416,8 +414,6 @@ pub fn apply_resolved_file(
                     });
                 }
             }
-        }
-    }
 
     let add_out = Command::new("git")
         .args(["add", "--", rel_path])

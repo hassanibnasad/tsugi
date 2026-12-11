@@ -212,6 +212,7 @@ impl Ledger {
     }
 
     /// Record a completed operation.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_operation(
         &self,
         repo_path: &str,

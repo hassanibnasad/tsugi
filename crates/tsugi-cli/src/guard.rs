@@ -91,8 +91,7 @@ pub fn cmd_checkpoint(repo_path: &Path, quiet: bool) -> Result<()> {
         let snapshot = engine.vault().checkpoint(repo_path, &plan)?;
         if !quiet {
             println!(
-                "  {} Guard checkpoint created: {}",
-                "🛡".to_string(),
+                "  🛡 Guard checkpoint created: {}",
                 snapshot.id[..8.min(snapshot.id.len())].cyan()
             );
         }
@@ -159,8 +158,7 @@ fn install_global_hooks() -> Result<()> {
     if let Ok(existing_out) = Command::new("git")
         .args(["config", "--global", "--get", "core.hooksPath"])
         .output()
-    {
-        if existing_out.status.success() {
+        && existing_out.status.success() {
             let existing = String::from_utf8_lossy(&existing_out.stdout).trim().to_string();
             let existing_norm = existing.replace('\\', "/");
             let ours_norm = global_hooks_dir.to_string_lossy().replace('\\', "/");
@@ -170,7 +168,6 @@ fn install_global_hooks() -> Result<()> {
                 );
             }
         }
-    }
 
     fs::create_dir_all(&global_hooks_dir)?;
 
@@ -278,8 +275,8 @@ pub fn uninstall_hooks(repo_path: &Path, global: bool) -> Result<()> {
             let hook_file = hooks_dir.join(hook_name);
             if hook_file.exists() {
                 let content = fs::read_to_string(&hook_file).unwrap_or_default();
-                if content.contains(HOOK_MARKER_START) {
-                    if let (Some(start), Some(end)) = (content.find(HOOK_MARKER_START), content.find(HOOK_MARKER_END)) {
+                if content.contains(HOOK_MARKER_START)
+                    && let (Some(start), Some(end)) = (content.find(HOOK_MARKER_START), content.find(HOOK_MARKER_END)) {
                         let end_pos = end + HOOK_MARKER_END.len();
                         let remaining = format!("{}{}", &content[..start], &content[end_pos..]).trim().to_string();
                         if remaining.is_empty() || remaining == "#!/bin/sh" {
@@ -288,7 +285,6 @@ pub fn uninstall_hooks(repo_path: &Path, global: bool) -> Result<()> {
                             let _ = fs::write(&hook_file, remaining);
                         }
                     }
-                }
                 // Restore backup if present
                 let backup_file = hook_file.with_extension("tsugi-bak");
                 if backup_file.exists() {

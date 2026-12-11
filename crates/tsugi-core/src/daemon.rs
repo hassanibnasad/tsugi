@@ -91,14 +91,12 @@ fn acquire_spawn_lock() -> Result<SpawnLockGuard, TsugiError> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Clear stale lock files older than 30s (e.g. after hard crash)
-                if let Ok(meta) = fs::metadata(&lock_path) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
+                if let Ok(meta) = fs::metadata(&lock_path)
+                    && let Ok(modified) = meta.modified()
+                        && modified.elapsed().unwrap_or_default() > Duration::from_secs(30) {
                             let _ = fs::remove_file(&lock_path);
                             continue;
                         }
-                    }
-                }
                 if Instant::now() >= deadline {
                     return Err(TsugiError::InferenceError(
                         "Timed out waiting for daemon spawn lock".to_string(),
@@ -162,13 +160,11 @@ pub fn probe_server_health(port: u16) -> (bool, bool) {
 
 fn detect_server_capabilities(server_bin: &Path) -> ServerCapabilities {
     let cache = SERVER_CAPS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ref cached_path, caps)) = *guard {
-            if cached_path == server_bin {
+    if let Ok(guard) = cache.lock()
+        && let Some((ref cached_path, caps)) = *guard
+            && cached_path == server_bin {
                 return caps;
             }
-        }
-    }
 
     let mut caps = ServerCapabilities::default();
     if let Ok(out) = Command::new(server_bin)
@@ -257,8 +253,8 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 /// Inspect current daemon status without spawning anything.
 pub fn daemon_status(config: &TsugiConfig) -> DaemonStatusReport {
-    if let Some(ref url) = config.llama_server_url {
-        if crate::config::is_llama_server_running(Some(url)) {
+    if let Some(ref url) = config.llama_server_url
+        && crate::config::is_llama_server_running(Some(url)) {
             return DaemonStatusReport {
                 running: true,
                 healthy: true,
@@ -266,7 +262,6 @@ pub fn daemon_status(config: &TsugiConfig) -> DaemonStatusReport {
                 endpoint: Some(url.clone()),
             };
         }
-    }
 
     if let Some(state) = read_daemon_state() {
         let (tcp_open, healthy) = probe_server_health(state.port);
@@ -312,11 +307,10 @@ pub fn stop_daemon() -> Result<bool, TsugiError> {
 /// Returns `Ok(None)` if `llama-server` or no GGUF model is installed (allowing `llama-cli` fallback).
 pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, TsugiError> {
     // 1. Respect explicit user-configured endpoint
-    if let Some(ref url) = config.llama_server_url {
-        if crate::config::is_llama_server_running(Some(url)) {
+    if let Some(ref url) = config.llama_server_url
+        && crate::config::is_llama_server_running(Some(url)) {
             return Ok(Some(url.trim_end_matches('/').to_string()));
         }
-    }
 
     let desired_tier = select_model_tier(config);
     let Some(model_path) = resolve_model_for_tier(config, desired_tier) else {
@@ -493,11 +487,10 @@ pub fn run_idle_watchdog(server_pid: u32, idle_secs: u64) {
     loop {
         std::thread::sleep(Duration::from_secs(15));
         if !is_pid_alive(server_pid) {
-            if let Some(state) = read_daemon_state() {
-                if state.pid == server_pid {
+            if let Some(state) = read_daemon_state()
+                && state.pid == server_pid {
                     let _ = fs::remove_file(daemon_state_path());
                 }
-            }
             break;
         }
         if let Some(state) = read_daemon_state() {
@@ -530,9 +523,11 @@ mod tests {
         fs::write(&primary, "primary").unwrap();
         fs::write(&fallback, "fallback").unwrap();
 
-        let mut cfg = TsugiConfig::default();
-        cfg.primary_model_path = Some(primary.clone());
-        cfg.fallback_model_path = Some(fallback.clone());
+        let mut cfg = TsugiConfig {
+            primary_model_path: Some(primary.clone()),
+            fallback_model_path: Some(fallback.clone()),
+            ..Default::default()
+        };
 
         assert_eq!(
             resolve_model_for_tier(&cfg, ModelTier::Primary),

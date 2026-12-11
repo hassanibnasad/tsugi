@@ -118,13 +118,12 @@ impl SafetyVault {
         }
 
         // Pin HEAD ref even on a clean tree so git gc never collects pre-reset commit
-        if head_sha != "unborn" {
-            if let Ok(head_oid) = git2::Oid::from_str(&head_sha) {
+        if head_sha != "unborn"
+            && let Ok(head_oid) = git2::Oid::from_str(&head_sha) {
                 let head_ref_name = format!("refs/tsugi/snapshots/{timestamp}_{id}_head", id = &snapshot_id[..8]);
                 let _ = repo.reference(&head_ref_name, head_oid, true, "tsugi head snapshot");
                 info!("SafetyVault: pinned head ref {} -> {}", head_ref_name, head_sha);
             }
-        }
 
         // 4. Record snapshot in audit ledger with normalized repository path
         let record = SnapshotRecord {
@@ -172,8 +171,8 @@ impl SafetyVault {
         info!("SafetyVault: rolling back snapshot {}", snapshot.id);
 
         // 1. Clean up any interrupted multi-step operation introduced after snapshot
-        if !snapshot.had_ongoing_op {
-            if let Ok(repo) = Repository::discover(repo_path) {
+        if !snapshot.had_ongoing_op
+            && let Ok(repo) = Repository::discover(repo_path) {
                 let git_dir = repo.path();
                 for dir_name in ["rebase-merge", "rebase-apply"] {
                     let p = git_dir.join(dir_name);
@@ -188,7 +187,6 @@ impl SafetyVault {
                     }
                 }
             }
-        }
 
         // 2. Restore original branch ref or detached HEAD before resetting
         if snapshot.head_sha != "unborn" {
@@ -235,12 +233,11 @@ impl SafetyVault {
                     .args(["checkout", &u_parent, "--", "."])
                     .current_dir(repo_path)
                     .output();
-                if let Ok(out) = u_out {
-                    if !out.status.success() {
+                if let Ok(out) = u_out
+                    && !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         warn!("SafetyVault: checkout untracked files warning: {stderr}");
                     }
-                }
             }
 
             // Check if this is a standard stash (has at least 2 parents)
@@ -635,12 +632,11 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
     let tree_sha = String::from_utf8_lossy(&write_tree_output.stdout).trim().to_string();
 
     // If working tree matches HEAD tree, no snapshot is needed
-    if let Ok(head_tree) = rev_parse(repo_path, "HEAD^{tree}") {
-        if head_tree == tree_sha {
+    if let Ok(head_tree) = rev_parse(repo_path, "HEAD^{tree}")
+        && head_tree == tree_sha {
             debug!("SafetyVault: conflict snapshot tree matches HEAD, no snapshot needed");
             return Ok(None);
         }
-    }
 
     // Create a commit object for the conflict state pointing to HEAD
     let commit_output = Command::new("git")

@@ -271,7 +271,7 @@ pub enum ConflictType {
 }
 
 /// Compact summary of the working tree status.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkingTreeSummary {
     pub staged_new: usize,
     pub staged_modified: usize,
@@ -762,7 +762,7 @@ impl RepoState {
     pub fn to_fact_sheet(&self) -> String {
         let mut lines = Vec::with_capacity(16);
 
-        lines.push(format!("[REPO_STATE]"));
+        lines.push("[REPO_STATE]".to_string());
         lines.push(format!("HEAD: {}", self.head));
 
         if !self.branches.is_empty() {
@@ -884,11 +884,10 @@ impl RepoState {
             lines.push(format!("LARGE_FILES_STAGED: [{}]", file_names.join(", ")));
         }
 
-        if let Some(ref gm) = self.graph_metrics {
-            if gm.has_wip_commits {
+        if let Some(ref gm) = self.graph_metrics
+            && gm.has_wip_commits {
                 lines.push("GRAPH_SIGNAL: WIP/fixup commits detected in recent history".to_string());
             }
-        }
 
         // Append incoming commits from upstream or ongoing rebase/merge
         if !self.incoming_commits.is_empty() {

@@ -173,11 +173,10 @@ pub fn explain_command(
             None,
             256,
             config,
-        ) {
-            if !answer.trim().is_empty() {
+        )
+            && !answer.trim().is_empty() {
                 return Ok(answer.trim().to_string());
             }
-        }
     }
 
     // Deterministic offline fallback if no LLM is configured or inference failed

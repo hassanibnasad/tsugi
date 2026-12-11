@@ -176,7 +176,7 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         let conventional_prefixes = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"];
         let mut non_conventional = 0;
         for line in &commit_lines {
-            let msg_part = line.splitn(2, ' ').nth(1).unwrap_or("");
+            let msg_part = line.split_once(' ').map(|x| x.1).unwrap_or("");
             let is_conv = conventional_prefixes.iter().any(|&p| {
                 msg_part.starts_with(&format!("{}:", p)) || msg_part.starts_with(&format!("{}(", p))
             });
@@ -203,7 +203,7 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         let merge_commits: Vec<&String> = commit_lines
             .iter()
             .filter(|c| {
-                let msg_part = c.splitn(2, ' ').nth(1).unwrap_or("").to_lowercase();
+                let msg_part = c.split_once(' ').map(|x| x.1).unwrap_or("").to_lowercase();
                 msg_part.starts_with("merge ")
             })
             .collect();

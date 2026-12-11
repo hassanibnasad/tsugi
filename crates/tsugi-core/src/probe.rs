@@ -527,24 +527,6 @@ fn probe_working_tree(repo: &Repository) -> WorkingTreeSummary {
     summary
 }
 
-impl Default for WorkingTreeSummary {
-    fn default() -> Self {
-        Self {
-            staged_new: 0,
-            staged_modified: 0,
-            staged_deleted: 0,
-            staged_renamed: 0,
-            unstaged_modified: 0,
-            unstaged_deleted: 0,
-            untracked: 0,
-            ignored_but_tracked: 0,
-            staged_files: Vec::new(),
-            unstaged_files: Vec::new(),
-            untracked_files: Vec::new(),
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Recent Commits & Incoming Commits
 // ─────────────────────────────────────────────────────────────────────────────
@@ -620,24 +602,18 @@ fn probe_incoming_commits(
     let head_oid = repo.head().ok().and_then(|h| h.target());
 
     // Case 1: Active branch tracking upstream with behind > 0
-    if let Some(tr) = tracking {
-        if tr.behind > 0 {
-            if let Ok(head) = repo.head() {
-                if let Ok(branch_name) = head.shorthand() {
-                    if let Ok(local_branch) = repo.find_branch(branch_name, git2::BranchType::Local) {
-                        if let Ok(upstream) = local_branch.upstream() {
-                            if let Some(upstream_oid) = upstream.get().target() {
+    if let Some(tr) = tracking
+        && tr.behind > 0
+            && let Ok(head) = repo.head()
+                && let Ok(branch_name) = head.shorthand()
+                    && let Ok(local_branch) = repo.find_branch(branch_name, git2::BranchType::Local)
+                        && let Ok(upstream) = local_branch.upstream()
+                            && let Some(upstream_oid) = upstream.get().target() {
                                 let commits = walk_commits(repo, upstream_oid, head_oid, 5);
                                 if !commits.is_empty() {
                                     return commits;
                                 }
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     // Case 2: Ongoing Merge or Rebase operation
     if let Some(op) = ongoing_operation {
@@ -679,16 +655,14 @@ fn build_decoration_map(repo: &Repository) -> std::collections::HashMap<git2::Oi
 
     if let Ok(refs) = repo.references() {
         for reference in refs.flatten() {
-            if let Ok(name) = reference.name() {
-                if name.starts_with("refs/tsugi/") {
+            if let Ok(name) = reference.name()
+                && name.starts_with("refs/tsugi/") {
                     continue;
                 }
-            }
-            if let Some(target) = reference.target() {
-                if let Ok(shorthand) = reference.shorthand() {
+            if let Some(target) = reference.target()
+                && let Ok(shorthand) = reference.shorthand() {
                     map.entry(target).or_default().push(shorthand.to_string());
                 }
-            }
         }
     }
 
@@ -781,8 +755,8 @@ fn probe_worktrees(repo: &Repository) -> Vec<WorktreeInfo> {
     let mut result = Vec::new();
     if let Ok(worktrees) = repo.worktrees() {
         for i in 0..worktrees.len() {
-            if let Ok(Some(name)) = worktrees.get(i) {
-                if let Ok(wt) = repo.find_worktree(name) {
+            if let Ok(Some(name)) = worktrees.get(i)
+                && let Ok(wt) = repo.find_worktree(name) {
                     let is_locked = wt.is_locked().is_ok();
                     let is_prunable = wt.is_prunable(None).unwrap_or(false);
                     result.push(WorktreeInfo {
@@ -793,7 +767,6 @@ fn probe_worktrees(repo: &Repository) -> Vec<WorktreeInfo> {
                         head_branch: None,
                     });
                 }
-            }
         }
     }
     result
@@ -803,8 +776,8 @@ fn probe_remotes(repo: &Repository) -> Vec<RemoteInfo> {
     let mut result = Vec::new();
     if let Ok(remotes) = repo.remotes() {
         for i in 0..remotes.len() {
-            if let Ok(Some(name)) = remotes.get(i) {
-                if let Ok(remote) = repo.find_remote(name) {
+            if let Ok(Some(name)) = remotes.get(i)
+                && let Ok(remote) = repo.find_remote(name) {
                     let fetch_url = remote.url().ok().map(|s| s.to_string());
                     let push_url = remote.pushurl().ok().flatten().map(|s| s.to_string()).or_else(|| fetch_url.clone());
                     result.push(RemoteInfo {
@@ -813,7 +786,6 @@ fn probe_remotes(repo: &Repository) -> Vec<RemoteInfo> {
                         push_url,
                     });
                 }
-            }
         }
     }
     result
@@ -979,11 +951,10 @@ fn compute_safe_rollback(
     ongoing_op: &Option<OngoingOperation>,
 ) -> Option<String> {
     // ORIG_HEAD is set by merge, rebase, and reset operations.
-    if ongoing_op.is_some() {
-        if let Some(orig_head) = read_git_file(repo, "ORIG_HEAD") {
+    if ongoing_op.is_some()
+        && let Some(orig_head) = read_git_file(repo, "ORIG_HEAD") {
             return Some(format!("ORIG_HEAD ({sha})", sha = &orig_head[..7.min(orig_head.len())]));
         }
-    }
 
     // Fall back to the reflog: find the most recent entry that represents a clean state.
     let reflog = repo.reflog("HEAD").ok()?;
