@@ -24,10 +24,10 @@ use std::path::Path;
 
 use tracing::info;
 
-use crate::engine::{default_backend, InferenceBackend};
+use crate::engine::{InferenceBackend, default_backend};
 use crate::executor::{
-    execute_git_command, execute_plan_with_observer, execute_plan_with_observer_partial,
-    ExecutionObserver,
+    ExecutionObserver, execute_git_command, execute_plan_with_observer,
+    execute_plan_with_observer_partial,
 };
 use crate::guardrail;
 use crate::ledger::OperationRecord;
@@ -179,13 +179,20 @@ impl TsugiEngine {
         // Path B: Complex, conversational, or conflicted intent with ready LLM
         if has_intent && is_ready {
             info!("Invoking local LLM inference backend (primary brain)");
-            match self.inference.generate_plan_with_history(state, user_intent, session_history, &self.config) {
+            match self.inference.generate_plan_with_history(
+                state,
+                user_intent,
+                session_history,
+                &self.config,
+            ) {
                 Ok(raw_plan) => {
                     let guarded = guardrail::apply_guardrails(raw_plan, &self.config)?;
                     return Ok(PlanOutcome::Ready(guarded));
                 }
                 Err(e) => {
-                    tracing::warn!("Local LLM inference encountered error ({e}); attempting Tier-0 offline fallback");
+                    tracing::warn!(
+                        "Local LLM inference encountered error ({e}); attempting Tier-0 offline fallback"
+                    );
                     if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
                         let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
                         return Ok(PlanOutcome::Ready(guarded));
@@ -207,7 +214,12 @@ impl TsugiEngine {
 
         // If zero-intent has no Tier-0 rule match, consult LLM if ready or signal SetupNeeded
         if is_ready {
-            match self.inference.generate_plan_with_history(state, user_intent, session_history, &self.config) {
+            match self.inference.generate_plan_with_history(
+                state,
+                user_intent,
+                session_history,
+                &self.config,
+            ) {
                 Ok(raw_plan) => {
                     let guarded = guardrail::apply_guardrails(raw_plan, &self.config)?;
                     return Ok(PlanOutcome::Ready(guarded));
@@ -279,7 +291,11 @@ impl TsugiEngine {
 
             match decision {
                 AgentDecision::Inspect { cmds, .. } => {
-                    info!("Agent step {}: running {} read-only inspect command(s)", step_idx + 1, cmds.len());
+                    info!(
+                        "Agent step {}: running {} read-only inspect command(s)",
+                        step_idx + 1,
+                        cmds.len()
+                    );
                     if cmds.is_empty() {
                         break;
                     }
@@ -342,7 +358,8 @@ impl TsugiEngine {
                             }
                             if is_syntax_err {
                                 if let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
-                                    let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+                                    let guarded =
+                                        guardrail::apply_guardrails(t0_plan, &self.config)?;
                                     return Ok(AgentPlanOutcome::Ready {
                                         plan: guarded,
                                         observations,
@@ -415,9 +432,13 @@ impl TsugiEngine {
                     snapshot,
                 })
             }
-            Err((initial_commands, TsugiError::ExecutionFailed { cmd: failed_cmd, reason }))
-                if reason == "Aborted by user" =>
-            {
+            Err((
+                initial_commands,
+                TsugiError::ExecutionFailed {
+                    cmd: failed_cmd,
+                    reason,
+                },
+            )) if reason == "Aborted by user" => {
                 self.vault.record_execution(
                     &repo_path.to_string_lossy(),
                     user_intent,
@@ -431,7 +452,13 @@ impl TsugiEngine {
                     reason,
                 })
             }
-            Err((initial_commands, TsugiError::ExecutionFailed { cmd: failed_cmd, reason })) => {
+            Err((
+                initial_commands,
+                TsugiError::ExecutionFailed {
+                    cmd: failed_cmd,
+                    reason,
+                },
+            )) => {
                 if self.inference.is_ready(&self.config) && !reason.contains("Timed out") {
                     if let Ok(mut new_state) = self.probe(repo_path) {
                         observer.on_step_output("Step failed — checking AI recovery options...");
@@ -479,9 +506,13 @@ impl TsugiEngine {
                                                 })
                                                 .unwrap_or_else(|e| format!("(failed: {e})"))
                                         } else {
-                                            "(blocked by read-only inspection guardrail)".to_string()
+                                            "(blocked by read-only inspection guardrail)"
+                                                .to_string()
                                         };
-                                        err_obs.push(AgentObservation { cmd, output: obs_out });
+                                        err_obs.push(AgentObservation {
+                                            cmd,
+                                            output: obs_out,
+                                        });
                                     }
                                     if let Ok(reprobed) = self.probe(repo_path) {
                                         new_state = reprobed;
@@ -601,7 +632,8 @@ impl TsugiEngine {
 
         match self.plan(&state, user_intent)? {
             PlanOutcome::Ready(plan) => {
-                let snapshot = if self.config.auto_snapshot && plan.risk_tier != RiskTier::ReadOnly {
+                let snapshot = if self.config.auto_snapshot && plan.risk_tier != RiskTier::ReadOnly
+                {
                     Some(self.vault.checkpoint(repo_path, &plan)?)
                 } else {
                     None
@@ -625,7 +657,9 @@ impl TsugiEngine {
                             snapshot,
                         })
                     }
-                    Err(TsugiError::ExecutionFailed { reason, .. }) if reason == "Aborted by user" => {
+                    Err(TsugiError::ExecutionFailed { reason, .. })
+                        if reason == "Aborted by user" =>
+                    {
                         Ok(ResolutionOutcome::Aborted { plan, reason })
                     }
                     Err(e) => Err(e),
@@ -670,13 +704,19 @@ impl TsugiEngine {
         if self.inference.is_ready(&self.config) {
             info!("Invoking local LLM inference backend for semantic commit splitting");
             match self.inference.split_changes(&changed, &self.config) {
-                Ok(plan) => {
-                    info!(
-                        "LLM split produced {} commit(s), {} unassigned file(s)",
-                        plan.commits.len(),
-                        plan.unassigned_files.len()
+                Ok(mut plan) => {
+                    crate::split_inference::reconcile_unassigned_non_scratch(&mut plan, &changed);
+                    if !plan.commits.is_empty() {
+                        info!(
+                            "LLM split produced {} commit(s), {} unassigned file(s)",
+                            plan.commits.len(),
+                            plan.unassigned_files.len()
+                        );
+                        return Ok(plan);
+                    }
+                    tracing::warn!(
+                        "LLM split produced 0 commits after normalization; falling back to Tier-0 partitioning"
                     );
-                    return Ok(plan);
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -731,7 +771,10 @@ impl TsugiEngine {
             confidence: 1.0,
         };
         let snapshot = self.vault.checkpoint(repo_path, &synth_plan)?;
-        info!("Safety checkpoint {} created before split commits", snapshot.id);
+        info!(
+            "Safety checkpoint {} created before split commits",
+            snapshot.id
+        );
 
         // Clear any pre-staged index entries (protected by the snapshot above) so cluster 1
         // does not accidentally sweep unrelated previously-staged files.
@@ -755,7 +798,12 @@ impl TsugiEngine {
 
         // 2. Execute each commit in sequence
         for (idx, commit) in plan.commits.iter().enumerate() {
-            info!("Staging and committing cluster {}/{}: {}", idx + 1, plan.commits.len(), commit.message);
+            info!(
+                "Staging and committing cluster {}/{}: {}",
+                idx + 1,
+                plan.commits.len(),
+                commit.message
+            );
 
             // Stage only the files for this commit
             let mut add_cmd = std::process::Command::new("git");
@@ -867,7 +915,10 @@ mod tests {
 
         // Probe repository
         let state = engine.probe(tmp.path()).unwrap();
-        assert!(matches!(state.head, crate::types::HeadState::Attached { .. }));
+        assert!(matches!(
+            state.head,
+            crate::types::HeadState::Attached { .. }
+        ));
 
         // Plan fix using Tier-0 pattern matching (unstage intent as offline fallback)
         let plan_outcome = engine.plan(&state, "unstage").unwrap();
@@ -876,10 +927,14 @@ mod tests {
         if let PlanOutcome::Ready(plan) = plan_outcome {
             assert_eq!(plan.source, crate::types::PlanSource::Tier0);
             let observer = CapturingObserver::new(true);
-            let executed = engine.execute(tmp.path(), &plan, "unstage", &observer).unwrap();
+            let executed = engine
+                .execute(tmp.path(), &plan, "unstage", &observer)
+                .unwrap();
             assert!(!executed.is_empty());
 
-            let history = engine.history(Some(&tmp.path().to_string_lossy()), 10).unwrap();
+            let history = engine
+                .history(Some(&tmp.path().to_string_lossy()), 10)
+                .unwrap();
             assert_eq!(history.len(), 1);
             assert_eq!(history[0].user_intent, "unstage");
         }
@@ -898,7 +953,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
 
         let db_path = tmp.path().join("ledger.sqlite");
         let vault = SafetyVault::open(&db_path).unwrap();
@@ -917,7 +973,10 @@ mod tests {
 
         // Complex / file-specific intent routes directly to the LLM primary brain
         let complex_outcome = engine
-            .plan(&state, "unstage file.txt without disturbing other staged edits")
+            .plan(
+                &state,
+                "unstage file.txt without disturbing other staged edits",
+            )
             .unwrap();
         match complex_outcome {
             PlanOutcome::Ready(plan) => {
@@ -941,7 +1000,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Test", "test@test.com").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
 
         // User already staged docs/api.md BEFORE running split across two clusters
         std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
@@ -971,7 +1031,9 @@ mod tests {
             Box::new(MockInferenceBackend::with_default_test_plan()),
         );
 
-        let plan = engine.plan_split(tmp.path()).expect("plan split should succeed");
+        let plan = engine
+            .plan_split(tmp.path())
+            .expect("plan split should succeed");
         assert_eq!(plan.commits.len(), 2);
 
         let observer = CapturingObserver::new(true);
@@ -999,7 +1061,10 @@ mod tests {
         let plan_outcome = engine.plan(&state, "unusual custom problem").unwrap();
         // Since dummy.gguf doesn't exist, check_setup() reports SetupNeeded or Ready
         // If SetupNeeded, outcome is SetupNeeded
-        assert!(matches!(plan_outcome, PlanOutcome::Ready(_) | PlanOutcome::SetupNeeded));
+        assert!(matches!(
+            plan_outcome,
+            PlanOutcome::Ready(_) | PlanOutcome::SetupNeeded
+        ));
     }
 
     #[test]
@@ -1016,7 +1081,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Test", "test@test.com").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
 
         // 2. Add two files across two distinct subsystems
         let doc_dir = tmp.path().join("docs");
@@ -1035,12 +1101,16 @@ mod tests {
         let engine = TsugiEngine::with_components(config, vault, inference);
 
         // 3. Plan split (should match Tier-0)
-        let plan = engine.plan_split(tmp.path()).expect("plan split should succeed");
+        let plan = engine
+            .plan_split(tmp.path())
+            .expect("plan split should succeed");
         assert_eq!(plan.commits.len(), 2);
 
         // 4. Execute split
         let observer = CapturingObserver::new(true);
-        let executed = engine.execute_split(tmp.path(), &plan, &observer).expect("execute split");
+        let executed = engine
+            .execute_split(tmp.path(), &plan, &observer)
+            .expect("execute split");
         assert_eq!(executed.len(), 2);
 
         // 5. Verify commits in git
@@ -1097,10 +1167,15 @@ mod tests {
         );
         let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
 
-        let plan = engine.plan_split(tmp.path()).expect("LLM split should succeed");
+        let plan = engine
+            .plan_split(tmp.path())
+            .expect("LLM split should succeed");
         assert_eq!(plan.summary, llm_plan.summary);
         assert_eq!(plan.commits.len(), 1);
-        assert_eq!(plan.commits[0].message, "feat(api): add core API and documentation");
+        assert_eq!(
+            plan.commits[0].message,
+            "feat(api): add core API and documentation"
+        );
     }
 
     #[test]
@@ -1115,7 +1190,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Test", "test@test.com").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
 
         let db_path = tmp.path().join("ledger.sqlite");
         let vault = SafetyVault::open(&db_path).unwrap();
@@ -1151,7 +1227,10 @@ mod tests {
 
         match outcome {
             AgentPlanOutcome::Ready { plan, observations } => {
-                assert_eq!(plan.root_cause, "Inspected history and confirmed clean branch");
+                assert_eq!(
+                    plan.root_cause,
+                    "Inspected history and confirmed clean branch"
+                );
                 assert_eq!(observations.len(), 2);
                 assert!(observations[0].output.contains("Initial"));
                 assert!(observations[1].output.contains("blocked by read-only"));
@@ -1172,7 +1251,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("Test", "test@example.com").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
 
         let db_path = tmp.path().join("ledger.sqlite");
         let vault = SafetyVault::open(&db_path).unwrap();
@@ -1308,5 +1388,70 @@ mod tests {
             }
             other => panic!("Expected Ready outcome, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_plan_split_reconciles_partial_llm_plan() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        let init_file = tmp.path().join("init.txt");
+        std::fs::write(&init_file, "init\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("init.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial commit", &tree, &[])
+            .unwrap();
+
+        std::fs::create_dir_all(tmp.path().join("crates/tsugi-cli/src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("crates/tsugi-core/src")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("grammars")).unwrap();
+        std::fs::write(tmp.path().join("crates/tsugi-cli/src/lib.rs"), "// lib\n").unwrap();
+        std::fs::write(
+            tmp.path().join("crates/tsugi-core/src/engine.rs"),
+            "// engine\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("grammars/tsugi_split.gbnf"), "# gbnf\n").unwrap();
+        std::fs::write(tmp.path().join("debug.log"), "noise\n").unwrap();
+
+        // Simulate LLM backend returning only 1 of the 3 non-scratch files
+        let partial_plan = crate::types::SplitCommitPlan {
+            summary: "CLI update".to_string(),
+            commits: vec![crate::types::ProposedCommit {
+                commit_type: "feat".to_string(),
+                scope: Some("cli".to_string()),
+                message: "feat(cli): update CLI module".to_string(),
+                explanation: "Update CLI entry point".to_string(),
+                files: vec!["crates/tsugi-cli/src/lib.rs".to_string()],
+            }],
+            unassigned_files: Vec::new(),
+        };
+
+        let db_path = tmp.path().join("ledger.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+        let inference = Box::new(
+            MockInferenceBackend::with_default_test_plan()
+                .with_ready(true)
+                .with_split_plan(partial_plan),
+        );
+        let engine = TsugiEngine::with_components(TsugiConfig::default(), vault, inference);
+
+        let plan = engine
+            .plan_split(tmp.path())
+            .expect("plan_split should succeed");
+        let committed: std::collections::HashSet<String> = plan
+            .commits
+            .iter()
+            .flat_map(|c| c.files.iter().cloned())
+            .collect();
+
+        assert!(committed.contains("crates/tsugi-cli/src/lib.rs"));
+        assert!(committed.contains("crates/tsugi-core/src/engine.rs"));
+        assert!(committed.contains("grammars/tsugi_split.gbnf"));
+        assert_eq!(plan.unassigned_files, vec!["debug.log".to_string()]);
     }
 }

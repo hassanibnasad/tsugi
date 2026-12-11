@@ -35,6 +35,56 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         });
     }
 
+    let (commits, unassigned_files) = build_partition_commits(files, false)?;
+
+    // Partition when we have 2+ distinct commits, or 1 clean commit separated from scratch files
+    if commits.len() >= 2 || (!commits.is_empty() && !unassigned_files.is_empty()) {
+        Some(SplitCommitPlan {
+            summary: format!(
+                "Deterministically partitioned into {} atomic commits",
+                commits.len()
+            ),
+            commits,
+            unassigned_files,
+        })
+    } else {
+        None
+    }
+}
+
+/// Deterministically cluster all non-scratch files omitted from an LLM split plan so no
+/// source, test, config, or doc file is silently left uncommitted.
+pub(crate) fn partition_remainder_files(
+    files: &[ChangedFile],
+) -> (Vec<ProposedCommit>, Vec<String>) {
+    if files.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if files.len() == 1 {
+        let f = &files[0];
+        if is_scratch_or_temp_file(&f.path) {
+            return (Vec::new(), vec![f.path.clone()]);
+        }
+        let (commit_type, scope, msg) = categorize_single_file(&f.path);
+        return (
+            vec![ProposedCommit {
+                commit_type,
+                scope,
+                message: msg,
+                explanation: format!("Isolated modification to {}", f.path),
+                files: vec![f.path.clone()],
+            }],
+            Vec::new(),
+        );
+    }
+
+    build_partition_commits(files, true).unwrap_or_default()
+}
+
+fn build_partition_commits(
+    files: &[ChangedFile],
+    allow_other_fallback: bool,
+) -> Option<(Vec<ProposedCommit>, Vec<String>)> {
     use std::collections::BTreeMap;
 
     let mut doc_files = Vec::new();
@@ -42,7 +92,8 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
     let mut test_files = Vec::new();
     let mut ci_files = Vec::new();
     let mut package_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut other_files = Vec::new();
+    let mut other_dir_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut root_other_files = Vec::new();
     let mut unassigned_files = Vec::new();
 
     for f in files {
@@ -59,14 +110,22 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             ci_files.push(f.path.clone());
         } else if let Some(pkg) = extract_workspace_package(&p) {
             package_groups.entry(pkg).or_default().push(f.path.clone());
+        } else if !allow_other_fallback {
+            // Defer ambiguous multi-directory changes to semantic SLM clustering
+            return None;
+        } else if let Some((top_dir, _)) = p.split_once('/') {
+            let scope = top_dir.trim_start_matches('.').to_string();
+            if scope.is_empty() {
+                root_other_files.push(f.path.clone());
+            } else {
+                other_dir_groups
+                    .entry(scope)
+                    .or_default()
+                    .push(f.path.clone());
+            }
         } else {
-            other_files.push(f.path.clone());
+            root_other_files.push(f.path.clone());
         }
-    }
-
-    // If there are unclassifiable "other" files, defer to semantic SLM clustering
-    if !other_files.is_empty() {
-        return None;
     }
 
     let mut commits = Vec::new();
@@ -76,7 +135,23 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             commit_type: "feat".to_string(),
             scope: Some(scope.clone()),
             message: format!("feat({scope}): update {scope} module components"),
-            explanation: format!("Changes scoped to {scope} across {} file(s)", group_files.len()),
+            explanation: format!(
+                "Changes scoped to {scope} across {} file(s)",
+                group_files.len()
+            ),
+            files: group_files,
+        });
+    }
+
+    for (scope, group_files) in other_dir_groups {
+        commits.push(ProposedCommit {
+            commit_type: "feat".to_string(),
+            scope: Some(scope.clone()),
+            message: format!("feat({scope}): update {scope} files"),
+            explanation: format!(
+                "Changes under {scope}/ across {} file(s)",
+                group_files.len()
+            ),
             files: group_files,
         });
     }
@@ -86,7 +161,10 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             commit_type: "ci".to_string(),
             scope: None,
             message: "ci: update build, container, and pipeline workflows".to_string(),
-            explanation: format!("CI/CD and build automation files ({} files)", ci_files.len()),
+            explanation: format!(
+                "CI/CD and build automation files ({} files)",
+                ci_files.len()
+            ),
             files: ci_files,
         });
     }
@@ -96,7 +174,10 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
             commit_type: "chore".to_string(),
             scope: Some("deps".to_string()),
             message: "chore(deps): update project dependencies and build configuration".to_string(),
-            explanation: format!("Dependency and manifest changes across {} files", dep_files.len()),
+            explanation: format!(
+                "Dependency and manifest changes across {} files",
+                dep_files.len()
+            ),
             files: dep_files,
         });
     }
@@ -121,16 +202,20 @@ pub fn try_partition_changes(files: &[ChangedFile]) -> Option<SplitCommitPlan> {
         });
     }
 
-    // Partition when we have 2+ distinct commits, or 1 clean commit separated from scratch files
-    if commits.len() >= 2 || (!commits.is_empty() && !unassigned_files.is_empty()) {
-        Some(SplitCommitPlan {
-            summary: format!("Deterministically partitioned into {} atomic commits", commits.len()),
-            commits,
-            unassigned_files,
-        })
-    } else {
-        None
+    if !root_other_files.is_empty() {
+        commits.push(ProposedCommit {
+            commit_type: "chore".to_string(),
+            scope: None,
+            message: "chore: update remaining project files".to_string(),
+            explanation: format!(
+                "Project configuration or top-level updates ({} file(s))",
+                root_other_files.len()
+            ),
+            files: root_other_files,
+        });
     }
+
+    Some((commits, unassigned_files))
 }
 
 fn extract_workspace_package(p: &str) -> Option<String> {
@@ -138,7 +223,16 @@ fn extract_workspace_package(p: &str) -> Option<String> {
     if parts.len() >= 3
         && matches!(
             parts[0],
-            "crates" | "packages" | "apps" | "services" | "modules" | "libs" | "src" | "lib" | "internal" | "pkg"
+            "crates"
+                | "packages"
+                | "apps"
+                | "services"
+                | "modules"
+                | "libs"
+                | "src"
+                | "lib"
+                | "internal"
+                | "pkg"
         )
     {
         let raw = parts[1];
@@ -164,16 +258,27 @@ fn extract_workspace_package(p: &str) -> Option<String> {
 
 fn categorize_single_file(path_str: &str) -> (String, Option<String>, String) {
     let p = path_str.replace('\\', "/");
-    let filename = Path::new(&p).file_name().and_then(|s| s.to_str()).unwrap_or(&p);
+    let filename = Path::new(&p)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&p);
 
     if is_doc_file(&p) {
         ("docs".to_string(), None, format!("docs: update {filename}"))
     } else if is_dep_or_build_file(&p) {
-        ("chore".to_string(), Some("deps".to_string()), format!("chore(deps): update {filename}"))
+        (
+            "chore".to_string(),
+            Some("deps".to_string()),
+            format!("chore(deps): update {filename}"),
+        )
     } else if is_test_file(&p) {
         ("test".to_string(), None, format!("test: update {filename}"))
     } else if let Some(scope) = extract_workspace_package(&p) {
-        ("feat".to_string(), Some(scope.clone()), format!("feat({scope}): update {filename}"))
+        (
+            "feat".to_string(),
+            Some(scope.clone()),
+            format!("feat({scope}): update {filename}"),
+        )
     } else {
         ("feat".to_string(), None, format!("feat: update {filename}"))
     }
@@ -305,10 +410,7 @@ mod tests {
     #[test]
     fn test_ambiguous_files_returns_none() {
         // Files in an unknown directory root
-        let files = vec![
-            mock_file("app/index.js"),
-            mock_file("server/main.go"),
-        ];
+        let files = vec![mock_file("app/index.js"), mock_file("server/main.go")];
         assert!(try_partition_changes(&files).is_none());
     }
 
@@ -319,7 +421,8 @@ mod tests {
             mock_file("services/billing/main.go"),
             mock_file("docs/api.md"),
         ];
-        let plan = try_partition_changes(&files).expect("generic monorepo packages should partition");
+        let plan =
+            try_partition_changes(&files).expect("generic monorepo packages should partition");
         assert_eq!(plan.commits.len(), 3);
     }
 
@@ -343,5 +446,22 @@ mod tests {
         assert!(!is_scratch_or_temp_file(".env.example"));
         assert!(is_scratch_or_temp_file(".env.local"));
         assert!(is_scratch_or_temp_file("excalidraw.log"));
+    }
+
+    #[test]
+    fn test_partition_remainder_files_covers_all_non_scratch_and_unknown_roots() {
+        let files = vec![
+            mock_file("crates/tsugi-core/src/engine.rs"),
+            mock_file("app/index.js"),
+            mock_file(".gitignore"),
+            mock_file("excalidraw.log"),
+        ];
+        let (commits, unassigned) = partition_remainder_files(&files);
+        let committed: Vec<String> = commits.iter().flat_map(|c| c.files.clone()).collect();
+        assert_eq!(committed.len(), 3);
+        assert!(committed.contains(&"crates/tsugi-core/src/engine.rs".to_string()));
+        assert!(committed.contains(&"app/index.js".to_string()));
+        assert!(committed.contains(&".gitignore".to_string()));
+        assert_eq!(unassigned, vec!["excalidraw.log"]);
     }
 }

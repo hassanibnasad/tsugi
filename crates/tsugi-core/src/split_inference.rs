@@ -51,6 +51,34 @@ pub fn split_with_llm(
     let mut plan = parse_split_json(&raw_output)?;
     normalize_split_plan(&mut plan, files);
 
+    // Retry once with just omitted non-scratch files so the SLM can assign semantic
+    // messages to files missed due to output truncation or few-shot anchoring.
+    let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
+    if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
+        let retry_user_prompt = build_split_user_prompt(&missing_after_pass1);
+        let retry_chatml = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &retry_user_prompt);
+        debug!(
+            "Retrying split inference for {} omitted non-scratch file(s)",
+            missing_after_pass1.len()
+        );
+        if let Ok((retry_raw, _)) = query_llm_with_messages(
+            SPLIT_SYSTEM_PROMPT,
+            &retry_user_prompt,
+            &retry_chatml,
+            Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
+            config.max_generation_tokens.max(768),
+            config,
+        ) {
+            if let Ok(mut retry_plan) = parse_split_json(&retry_raw) {
+                normalize_split_plan(&mut retry_plan, &missing_after_pass1);
+                plan.commits.extend(retry_plan.commits);
+                normalize_split_plan(&mut plan, files);
+            }
+        }
+    }
+
+    reconcile_unassigned_non_scratch(&mut plan, files);
+
     info!(
         "Split inference complete: {} commits produced, {} unassigned files",
         plan.commits.len(),
@@ -65,12 +93,19 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
     const MAX_PROMPT_CHARS: usize = 3600;
     const EXAMPLE: &str = "\nExample format (illustrating compact multi-file grouping only):\n\
         {\"summary\":\"Split auth refactor and docs updates\",\"commits\":[{\"commit_type\":\"feat\",\"scope\":\"auth\",\"message\":\"feat(auth): add token validation and session guards\",\"explanation\":\"Group related authentication code changes together\",\"files\":[\"src/auth.rs\",\"src/session.rs\"]},{\"commit_type\":\"docs\",\"scope\":null,\"message\":\"docs: update authentication setup guide\",\"explanation\":\"Document new auth configuration\",\"files\":[\"README.md\"]}]}\n";
-    const RULES: &str = "\nRules:\n\
-         - Cluster the actual files above into 2-4 multi-file commits by feature or layer (do NOT create a separate 1-file commit for every file).\n\
-         - Every entry in `files` must match one of the actual changed files above verbatim, and each real file should appear in only one commit.\n\
+    let non_scratch_count = files
+        .iter()
+        .take(MAX_FILES)
+        .filter(|f| !is_scratch_or_temp_file(&f.path))
+        .count();
+    let rules = format!(
+        "\nRules:\n\
+         - Cluster the actual files above (all {non_scratch_count} non-scratch files) into cohesive multi-file commits by feature or layer (do NOT create a separate 1-file commit for every file).\n\
+         - EVERY non-scratch file above MUST appear verbatim in `files` of exactly one commit (0 source, test, config, grammar, or doc files omitted).\n\
          - Write a descriptive Conventional Commit `message` (`<type>(<scope>): <imperative summary>`, <= 88 chars) based on the diffs; do not invent issue numbers.\n\
          - Output compact single-line JSON with a short 1-sentence `summary` and 1-sentence `explanation` (<15 words) per commit.\n\
-         - Leave scratch, log, or local env files (such as `*.log`, `*.tmp`, `.env.local`) out of `commits`.\n";
+         - Leave only scratch, log, or local env files (such as `*.log`, `*.tmp`, `.env.local`) out of `commits`.\n"
+    );
 
     let mut prompt = String::from("Cluster these changed files into logical, atomic commits:\n\n");
     let capped_files: Vec<&ChangedFile> = files.iter().take(MAX_FILES).collect();
@@ -78,7 +113,7 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
     // Reserve enough budget so all file paths appear even when diffs are large
     let header_estimate: usize = capped_files.iter().map(|f| f.path.len() + 36).sum();
     let mut preview_budget = MAX_PROMPT_CHARS
-        .saturating_sub(prompt.len() + header_estimate + EXAMPLE.len() + RULES.len());
+        .saturating_sub(prompt.len() + header_estimate + EXAMPLE.len() + rules.len());
 
     let mut included = 0usize;
     for f in &capped_files {
@@ -105,7 +140,7 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
                 }
             }
         }
-        if prompt.len() + entry.len() + EXAMPLE.len() + RULES.len() > MAX_PROMPT_CHARS
+        if prompt.len() + entry.len() + EXAMPLE.len() + rules.len() > MAX_PROMPT_CHARS
             && included > 0
         {
             break;
@@ -121,7 +156,7 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
         ));
     }
 
-    prompt.push_str(RULES);
+    prompt.push_str(&rules);
     prompt.push_str(EXAMPLE);
     prompt
 }
@@ -156,6 +191,41 @@ pub fn normalize_split_plan(plan: &mut SplitCommitPlan, files: &[ChangedFile]) {
         .collect();
     unassigned.sort();
     plan.unassigned_files = unassigned;
+}
+
+fn collect_unassigned_non_scratch(
+    plan: &SplitCommitPlan,
+    files: &[ChangedFile],
+) -> Vec<ChangedFile> {
+    let unassigned_set: HashSet<&str> = plan.unassigned_files.iter().map(String::as_str).collect();
+    files
+        .iter()
+        .filter(|f| unassigned_set.contains(f.path.as_str()) && !is_scratch_or_temp_file(&f.path))
+        .cloned()
+        .collect()
+}
+
+/// Ensure every non-scratch changed file in `files` is assigned to a commit in `plan`.
+/// Any real files omitted by the SLM are deterministically grouped via `tier0_split`,
+/// leaving only scratch/log/local-env files in `plan.unassigned_files`.
+pub fn reconcile_unassigned_non_scratch(plan: &mut SplitCommitPlan, files: &[ChangedFile]) {
+    normalize_split_plan(plan, files);
+    let had_llm_commits = !plan.commits.is_empty();
+    let missing = collect_unassigned_non_scratch(plan, files);
+    if missing.is_empty() {
+        return;
+    }
+
+    let (extra_commits, _) = crate::tier0_split::partition_remainder_files(&missing);
+    plan.commits.extend(extra_commits);
+    normalize_split_plan(plan, files);
+
+    if (!had_llm_commits || plan.summary.trim().is_empty()) && !plan.commits.is_empty() {
+        plan.summary = format!(
+            "Deterministically partitioned into {} atomic commits",
+            plan.commits.len()
+        );
+    }
 }
 
 fn normalize_commit_subject(commit: &mut ProposedCommit) {
@@ -383,12 +453,107 @@ mod tests {
         normalize_split_plan(&mut plan, &files);
 
         assert_eq!(plan.commits.len(), 2);
-        assert!(plan.commits[0].message.starts_with("feat(cli): update setup"));
+        assert!(
+            plan.commits[0]
+                .message
+                .starts_with("feat(cli): update setup")
+        );
         assert!(plan.commits[0].message.chars().count() <= MAX_SUBJECT_CHARS);
-        assert!(plan.commits[0].explanation.contains("remove old fallback paths"));
+        assert!(
+            plan.commits[0]
+                .explanation
+                .contains("remove old fallback paths")
+        );
         assert_eq!(plan.commits[0].files, vec!["crates/tsugi-cli/src/setup.rs"]);
         assert_eq!(plan.commits[1].message, "docs: update README setup guide");
         assert_eq!(plan.commits[1].files, vec!["README.md"]);
         assert_eq!(plan.unassigned_files, vec!["excalidraw.log"]);
+    }
+
+    #[test]
+    fn test_reconcile_unassigned_non_scratch_clusters_omitted_files_and_keeps_scratch() {
+        let changed = vec![
+            ("crates/tsugi-cli/src/lib.rs", FileDeltaStatus::Modified),
+            (
+                "crates/tsugi-cli/src/spinner.rs",
+                FileDeltaStatus::Untracked,
+            ),
+            (
+                "crates/tsugi-cli/src/split_ui.rs",
+                FileDeltaStatus::Modified,
+            ),
+            ("crates/tsugi-core/src/engine.rs", FileDeltaStatus::Modified),
+            (
+                "crates/tsugi-core/src/coordinator.rs",
+                FileDeltaStatus::Modified,
+            ),
+            ("grammars/tsugi_split.gbnf", FileDeltaStatus::Modified),
+            ("excalidraw.log", FileDeltaStatus::Untracked),
+        ]
+        .into_iter()
+        .map(|(path, status)| ChangedFile {
+            path: path.to_string(),
+            status,
+            additions: 10,
+            deletions: 2,
+            diff_preview: String::new(),
+        })
+        .collect::<Vec<_>>();
+
+        // Simulate partial LLM plan covering only lib.rs and spinner.rs
+        let mut plan = SplitCommitPlan {
+            summary: "Refactor CLI spinner".to_string(),
+            commits: vec![ProposedCommit {
+                commit_type: "refactor".to_string(),
+                scope: Some("cli".to_string()),
+                message: "refactor(cli): extract spinner utility".to_string(),
+                explanation: "Extract terminal spinner helper".to_string(),
+                files: vec![
+                    "crates/tsugi-cli/src/lib.rs".to_string(),
+                    "crates/tsugi-cli/src/spinner.rs".to_string(),
+                ],
+            }],
+            unassigned_files: Vec::new(),
+        };
+
+        reconcile_unassigned_non_scratch(&mut plan, &changed);
+
+        let committed: HashSet<String> = plan
+            .commits
+            .iter()
+            .flat_map(|c| c.files.iter().cloned())
+            .collect();
+        for f in &changed {
+            if f.path == "excalidraw.log" {
+                assert!(!committed.contains(&f.path));
+            } else {
+                assert!(
+                    committed.contains(&f.path),
+                    "Expected {} to be committed",
+                    f.path
+                );
+            }
+        }
+        assert_eq!(plan.unassigned_files, vec!["excalidraw.log"]);
+
+        // If all LLM commits were invalid/hallucinated, stale summary is replaced accurately
+        let mut stale_plan = SplitCommitPlan {
+            summary: "Hallucinated summary for nonexistent files".to_string(),
+            commits: vec![ProposedCommit {
+                commit_type: "feat".to_string(),
+                scope: None,
+                message: "feat: hallucinated commit".to_string(),
+                explanation: "Does not match changed files".to_string(),
+                files: vec!["src/does_not_exist.rs".to_string()],
+            }],
+            unassigned_files: Vec::new(),
+        };
+        reconcile_unassigned_non_scratch(&mut stale_plan, &changed);
+        assert!(
+            stale_plan
+                .summary
+                .starts_with("Deterministically partitioned into")
+        );
+        assert_eq!(stale_plan.unassigned_files, vec!["excalidraw.log"]);
     }
 }
