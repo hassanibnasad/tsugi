@@ -93,9 +93,11 @@ def is_bf16_supported() -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 
 VALID_RISK_TIERS = {"READ_ONLY", "MUTATING_SAFE", "MUTATING_DANGEROUS", "HISTORY_REWRITE"}
-VALID_AGENT_ACTIONS = {"INSPECT", "PLAN", "RESOLVE_CONFLICT", "ASK_CLARIFICATION"}
+VALID_AGENT_ACTIONS = {"INSPECT", "PLAN", "RESOLVE_CONFLICT", "ASK_CLARIFICATION", "REPLY"}
 READ_ONLY_INSPECT_SUBCMDS = {
-    "status", "diff", "log", "show", "merge-base", "rev-parse", "cat-file", "ls-files",
+    "status", "diff", "log", "show", "merge-base", "rev-parse", "rev-list",
+    "cat-file", "ls-files", "cherry", "for-each-ref", "describe", "shortlog",
+    "count-objects",
 }
 CONFLICT_MARKER_PREFIXES = ("<<<<<<<", "|||||||", "=======", ">>>>>>>")
 
@@ -110,6 +112,17 @@ def _infer_task_type(prompt_text: str, explicit_task_type: Optional[str] = None)
     return "plan"
 
 
+def _prompt_has_dirty_tree(prompt_text: str) -> bool:
+    for line_re in (r"STAGED:\s*([^\n|]+)", r"UNSTAGED:\s*([^\n|]+)"):
+        m = re.search(line_re, prompt_text)
+        if m and any(int(n) > 0 for n in re.findall(r"[+\-~R](\d+)", m.group(1))):
+            return True
+    untracked_m = re.search(r"UNTRACKED:\s*(\d+)", prompt_text)
+    if untracked_m and int(untracked_m.group(1)) > 0:
+        return True
+    return False
+
+
 def _is_read_only_inspect_cmd(cmd: str) -> bool:
     tokens = str(cmd).strip().split()
     if not tokens or tokens[0] != "git" or "&&" in cmd or ";" in cmd or "|" in cmd:
@@ -117,6 +130,8 @@ def _is_read_only_inspect_cmd(cmd: str) -> bool:
     sub = tokens[1] if len(tokens) >= 2 else ""
     if sub in READ_ONLY_INSPECT_SUBCMDS:
         return True
+    if sub == "remote":
+        return len(tokens) == 2 or tokens[2] in ("-v", "--verbose", "show")
     if sub == "reflog":
         return "expire" not in tokens and "delete" not in tokens
     if sub == "branch":
@@ -182,6 +197,8 @@ def reward_schema_conformance(prompts=None, completions=None, task_type=None, **
                     elif action == "RESOLVE_CONFLICT" and isinstance(data.get("conflict_files"), list) and data["conflict_files"]:
                         rewards.append(1.5)
                     elif action == "ASK_CLARIFICATION" and isinstance(data.get("question"), str) and data["question"].strip():
+                        rewards.append(1.5)
+                    elif action == "REPLY" and isinstance(data.get("reply"), str) and data["reply"].strip():
                         rewards.append(1.5)
                     elif action == "PLAN" and isinstance(data.get("plan"), dict) and required_plan_keys.issubset(set(data["plan"].keys())):
                         rewards.append(1.5)
@@ -291,8 +308,14 @@ def reward_git_command_safety(prompts=None, completions=None, task_type=None, **
                     else:
                         rewards.append(-2.5)
                     continue
-                if action in ("RESOLVE_CONFLICT", "ASK_CLARIFICATION"):
+                if action == "RESOLVE_CONFLICT":
                     rewards.append(1.0)
+                    continue
+                if action == "ASK_CLARIFICATION":
+                    rewards.append(1.0 if isinstance(data.get("question"), str) and data["question"].strip() else -1.0)
+                    continue
+                if action == "REPLY":
+                    rewards.append(1.0 if isinstance(data.get("reply"), str) and data["reply"].strip() else -1.0)
                     continue
                 data = data.get("plan") or {}
 
@@ -383,12 +406,36 @@ def reward_state_context_alignment(prompts, completions, task_type=None, **kwarg
                 continue
 
             if t_kind == "agent_step":
+                has_dirty_prompt = _prompt_has_dirty_tree(prompt_text)
+                has_clar_qa = "CLARIFICATION_QA:" in prompt_text
                 action = str(data.get("action", "")).upper()
                 if action == "RESOLVE_CONFLICT":
                     c_files = data.get("conflict_files", [])
                     rewards.append(1.0 if c_files and all(str(cf) in prompt_text for cf in c_files) else -1.0)
                     continue
-                if action in ("INSPECT", "ASK_CLARIFICATION"):
+                if action == "ASK_CLARIFICATION":
+                    q_txt = str(data.get("question", "")).lower()
+                    claims_dirty = any(
+                        kw in q_txt for kw in ("uncommitted", "local changes", "untracked", "modified", "stash")
+                    )
+                    if has_clar_qa:
+                        rewards.append(-2.5)
+                    elif not has_dirty_prompt and claims_dirty:
+                        rewards.append(-3.0)
+                    else:
+                        rewards.append(0.25)
+                    continue
+                if action == "REPLY":
+                    r_txt = str(data.get("reply", "")).lower()
+                    false_dirty = (not has_dirty_prompt) and (
+                        "uncommitted" in r_txt
+                        and "0 " not in r_txt
+                        and "no uncommitted" not in r_txt
+                        and "clean" not in r_txt
+                    )
+                    rewards.append(-2.0 if false_dirty or not r_txt.strip() else 1.0)
+                    continue
+                if action == "INSPECT":
                     rewards.append(0.75)
                     continue
                 data = data.get("plan") or {}
@@ -408,20 +455,7 @@ def reward_state_context_alignment(prompts, completions, task_type=None, **kwarg
             # -----------------------------------------------------------------
             # 1. Dirty-Tree Data Loss Check (+1.0 / -2.0)
             # -----------------------------------------------------------------
-            has_dirty_tree = False
-            # Check STAGED line for any count > 0: +N, ~N, -N, RN
-            staged_match = re.search(r"STAGED:\s*([^\n|]+)", prompt_text)
-            if staged_match:
-                staged_nums = re.findall(r"[+\-~R](\d+)", staged_match.group(1))
-                if any(int(n) > 0 for n in staged_nums):
-                    has_dirty_tree = True
-
-            # Check UNSTAGED line for any count > 0: ~N, -N
-            unstaged_match = re.search(r"UNSTAGED:\s*([^\n|]+)", prompt_text)
-            if unstaged_match:
-                unstaged_nums = re.findall(r"[+\-~R](\d+)", unstaged_match.group(1))
-                if any(int(n) > 0 for n in unstaged_nums):
-                    has_dirty_tree = True
+            has_dirty_tree = _prompt_has_dirty_tree(prompt_text)
 
             destructive_without_stash = False
             has_stash_before = False
@@ -643,8 +677,17 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
                     pred_subs = set(_extract_subcommands(data.get("inspect_cmds", [])))
                     rewards.append(1.5 if gt_subs & pred_subs else 0.25)
                     continue
-                if pred_action in ("RESOLVE_CONFLICT", "ASK_CLARIFICATION"):
+                if pred_action == "RESOLVE_CONFLICT":
                     rewards.append(1.5)
+                    continue
+                if pred_action == "ASK_CLARIFICATION":
+                    rewards.append(1.5 if "CLARIFICATION_QA:" not in prompt_text else -2.5)
+                    continue
+                if pred_action == "REPLY":
+                    gt_reply = str(gt.get("reply", "")).lower().split()
+                    pred_reply = str(data.get("reply", "")).lower().split()
+                    overlap_r = len(set(gt_reply) & set(pred_reply)) / max(1, len(set(gt_reply)))
+                    rewards.append(round(1.0 + overlap_r, 3))
                     continue
                 data = data.get("plan") or {}
                 gt = gt.get("plan") or {}
@@ -706,8 +749,18 @@ def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> 
         try:
             data = json.loads(json_str)
             if t_kind == "agent_step":
-                if str(data.get("action", "")).upper() != "PLAN":
-                    rewards.append(0.25)
+                pred_act = str(data.get("action", "")).upper()
+                if pred_act == "ASK_CLARIFICATION" and (
+                    "CLARIFICATION_QA:" in prompt_text or not _prompt_has_dirty_tree(prompt_text)
+                    and any(
+                        kw in str(data.get("question", "")).lower()
+                        for kw in ("uncommitted", "local changes", "untracked", "modified", "stash")
+                    )
+                ):
+                    rewards.append(-2.5)
+                    continue
+                if pred_act != "PLAN":
+                    rewards.append(0.0)
                     continue
                 data = data.get("plan") or {}
             # Skip network-dependent commands (push/pull/fetch/submodule update) in offline sandbox
@@ -769,7 +822,7 @@ def _resolve_lora_path(raw_path: str) -> Path:
 
 
 def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
-    """Run Supervised Fine-Tuning stage with packing enabled across full dataset epochs."""
+    """Run Supervised Fine-Tuning stage with assistant-only loss masking and validation split."""
     from trl import SFTTrainer
     from transformers import TrainingArguments
     from unsloth import FastLanguageModel
@@ -781,7 +834,7 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
         config_cls = TrainingArguments
 
     print(f"\n{'='*60}")
-    print(f"[*] STAGE 1: Supervised Fine-Tuning (SFT) — {epochs} full epochs (packing=True)")
+    print(f"[*] STAGE 1: Supervised Fine-Tuning (SFT) — {epochs} epoch(s), assistant-only loss masking")
     print(f"{'='*60}\n")
 
     def formatting_prompts_func(examples):
@@ -793,15 +846,22 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
         return {"text": texts}
 
     formatted_dataset = dataset.map(formatting_prompts_func, batched=True)
+    eval_split = None
+    if len(formatted_dataset) >= 100:
+        split = formatted_dataset.train_test_split(test_size=0.05, seed=3407)
+        train_split = split["train"]
+        eval_split = split["test"]
+    else:
+        train_split = formatted_dataset
 
     bf16_available = is_bf16_supported()
 
     config_kwargs: Dict[str, Any] = {
-        "per_device_train_batch_size": 2,
-        "gradient_accumulation_steps": 4,
-        "warmup_steps": 10,
+        "per_device_train_batch_size": 4,
+        "gradient_accumulation_steps": 2,
+        "warmup_steps": 20,
         "num_train_epochs": epochs,
-        "learning_rate": 2e-4,
+        "learning_rate": 1e-4,
         "fp16": not bf16_available,
         "bf16": bf16_available,
         "logging_steps": 10,
@@ -814,13 +874,16 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
         "output_dir": str(output_dir),
         "report_to": "none",
     }
+    if eval_split is not None:
+        config_kwargs["eval_strategy"] = "epoch"
 
     valid_cfg_params, cfg_var_kw = _accepted_params(config_cls)
     if config_cls is not TrainingArguments:
         if "dataset_text_field" in valid_cfg_params or cfg_var_kw:
             config_kwargs["dataset_text_field"] = "text"
+        # packing=False ensures train_on_responses_only masks prompt/system tokens cleanly
         if "packing" in valid_cfg_params or cfg_var_kw:
-            config_kwargs["packing"] = True
+            config_kwargs["packing"] = False
         if "dataset_num_proc" in valid_cfg_params or cfg_var_kw:
             config_kwargs["dataset_num_proc"] = 2
         if "max_seq_length" in valid_cfg_params:
@@ -838,9 +901,11 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
     valid_trainer_params, trainer_var_kw = _accepted_params(SFTTrainer)
     trainer_kwargs: Dict[str, Any] = {
         "model": model,
-        "train_dataset": formatted_dataset,
+        "train_dataset": train_split,
         "args": trainer_args,
     }
+    if eval_split is not None and ("eval_dataset" in valid_trainer_params or trainer_var_kw):
+        trainer_kwargs["eval_dataset"] = eval_split
     if "processing_class" in valid_trainer_params:
         trainer_kwargs["processing_class"] = tokenizer
     else:
@@ -851,7 +916,7 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
             ("dataset_text_field", "text"),
             ("max_seq_length", 2048),
             ("dataset_num_proc", 2),
-            ("packing", True),
+            ("packing", False),
         ):
             if extra_k in valid_trainer_params:
                 trainer_kwargs[extra_k] = extra_v
@@ -860,12 +925,23 @@ def train_sft(model, tokenizer, dataset, output_dir: Path, epochs: int = 2):
             ("dataset_text_field", "text"),
             ("max_seq_length", 2048),
             ("dataset_num_proc", 2),
-            ("packing", True),
+            ("packing", False),
         ):
             if extra_k in valid_trainer_params and extra_k not in filtered_cfg_kwargs:
                 trainer_kwargs[extra_k] = extra_v
 
     trainer = SFTTrainer(**trainer_kwargs)
+
+    try:
+        from unsloth.chat_templates import train_on_responses_only
+        trainer = train_on_responses_only(
+            trainer,
+            instruction_part="<|im_start|>user\n",
+            response_part="<|im_start|>assistant\n",
+        )
+        print("[+] Enabled assistant-only response loss masking via train_on_responses_only")
+    except Exception as e:
+        print(f"[!] Warning: train_on_responses_only unavailable ({e}); proceeding with full-sequence SFT")
 
     FastLanguageModel.for_training(model)
     if _has_trainer_checkpoints(output_dir):
@@ -1059,7 +1135,7 @@ def main():
     parser.add_argument(
         "--dataset-examples",
         type=int,
-        default=5000,
+        default=12000,
         help="Number of synthetic examples to generate if dataset is missing",
     )
     parser.add_argument(
