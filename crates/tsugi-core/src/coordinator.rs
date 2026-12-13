@@ -36,8 +36,8 @@ use crate::safety_vault::SafetyVault;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
-    AgentDecision, AgentObservation, RepoState, ResolutionPlan, RiskTier, SessionTurn,
-    SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
+    AgentDecision, AgentObservation, ClarificationContext, RepoState, ResolutionPlan, RiskTier,
+    SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
 };
 
 /// Outcome of the diagnostic planning phase.
@@ -67,6 +67,12 @@ pub enum AgentPlanOutcome {
     ClarificationNeeded {
         thought: String,
         question: String,
+        observations: Vec<AgentObservation>,
+    },
+    /// Direct informational reply or no-op report (e.g. branch already up to date).
+    Reply {
+        thought: String,
+        reply: String,
         observations: Vec<AgentObservation>,
     },
     /// Local model setup is required.
@@ -167,17 +173,17 @@ impl TsugiEngine {
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
 
-        // Path A: Deterministic Tier-0 fast-path (<2ms) for simple, non-conflicted, single-turn intents
-        if session_history.is_empty() && state.conflicts.is_empty()
+        // Path A: Bare zero-intent diagnostic (`tsugi fix` with empty intent) -> Tier-0 fast-path
+        if user_intent.trim().is_empty() && session_history.is_empty() && state.conflicts.is_empty()
             && let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
-                info!("Tier-0 fast-path resolved canonical scenario");
+                info!("Tier-0 fast-path resolved bare repository state");
                 let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
                 return Ok(PlanOutcome::Ready(guarded));
             }
 
-        // Path B: Complex, conversational, or conflicted intent with ready LLM
+        // Path B: Pure LLM-first for natural-language / conversational intents when LLM is ready
         if has_intent && is_ready {
-            info!("Invoking local LLM inference backend (primary brain)");
+            info!("Invoking local LLM inference backend (LLM-first primary brain)");
             match self.inference.generate_plan_with_history(
                 state,
                 user_intent,
@@ -201,7 +207,7 @@ impl TsugiEngine {
             }
         }
 
-        // Path C: Natural language intent or REPL session when LLM is NOT set up -> Tier-0 offline fallback
+        // Path C: Offline fallback when LLM is not yet configured
         if has_intent && !is_ready {
             info!("Local LLM not ready — using Tier-0 deterministic offline fallback");
             if let Some(t0_plan) = tier0::try_resolve(state, user_intent) {
@@ -211,7 +217,7 @@ impl TsugiEngine {
             return Ok(PlanOutcome::SetupNeeded);
         }
 
-        // If zero-intent has no Tier-0 rule match, consult LLM if ready or signal SetupNeeded
+        // Zero-intent without a Tier-0 match: consult LLM if ready or signal SetupNeeded
         if is_ready {
             match self.inference.generate_plan_with_history(
                 state,
@@ -232,25 +238,59 @@ impl TsugiEngine {
 
     /// Bounded multi-step agent loop (`Observe -> Inspect -> Act`): runs strictly read-only
     /// inspection commands when requested by the backend before emitting a final plan,
-    /// delegating conflict resolution, or requesting clarification.
+    /// replying directly, delegating conflict resolution, or requesting clarification.
     pub fn plan_agentic(
         &self,
         repo_path: &Path,
         user_intent: &str,
         session_history: &[SessionTurn],
     ) -> Result<AgentPlanOutcome, TsugiError> {
+        self.plan_agentic_inner(repo_path, user_intent, session_history, None, true)
+    }
+
+    /// Resume bounded multi-step agentic planning after the user answered a clarification
+    /// question. Suppresses repeat `ASK_CLARIFICATION` decisions and guarantees a plan or reply.
+    pub fn plan_agentic_after_clarification(
+        &self,
+        repo_path: &Path,
+        user_intent: &str,
+        clarification: &ClarificationContext,
+        session_history: &[SessionTurn],
+    ) -> Result<AgentPlanOutcome, TsugiError> {
+        self.plan_agentic_inner(
+            repo_path,
+            user_intent,
+            session_history,
+            Some(clarification),
+            false,
+        )
+    }
+
+    fn plan_agentic_inner(
+        &self,
+        repo_path: &Path,
+        user_intent: &str,
+        session_history: &[SessionTurn],
+        clarification: Option<&ClarificationContext>,
+        allow_clarification: bool,
+    ) -> Result<AgentPlanOutcome, TsugiError> {
         let mut state = self.probe(repo_path)?;
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
         let is_ready = self.inference.is_ready(&self.config);
 
-        if session_history.is_empty() && state.conflicts.is_empty()
-            && let Some(t0_plan) = tier0::try_resolve(&state, user_intent) {
-                let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
-                return Ok(AgentPlanOutcome::Ready {
-                    plan: guarded,
-                    observations: Vec::new(),
-                });
-            }
+        // Bare zero-intent (`tsugi fix` / `diagnose`) still resolves deterministically via Tier-0
+        if clarification.is_none()
+            && user_intent.trim().is_empty()
+            && session_history.is_empty()
+            && state.conflicts.is_empty()
+            && let Some(t0_plan) = tier0::try_resolve(&state, user_intent)
+        {
+            let guarded = guardrail::apply_guardrails(t0_plan, &self.config)?;
+            return Ok(AgentPlanOutcome::Ready {
+                plan: guarded,
+                observations: Vec::new(),
+            });
+        }
 
         if !has_intent || !is_ready {
             return match self.plan_with_history(&state, user_intent, session_history)? {
@@ -267,11 +307,13 @@ impl TsugiEngine {
         let mut guardrail_retried = false;
 
         for step_idx in 0..max_steps {
-            let decision = match self.inference.next_agent_step(
+            let decision = match self.inference.next_agent_step_with_options(
                 &state,
                 user_intent,
                 &observations,
                 session_history,
+                clarification,
+                allow_clarification,
                 &self.config,
             ) {
                 Ok(d) => d,
@@ -328,9 +370,20 @@ impl TsugiEngine {
                     });
                 }
                 AgentDecision::AskClarification { thought, question } => {
-                    return Ok(AgentPlanOutcome::ClarificationNeeded {
+                    if allow_clarification {
+                        return Ok(AgentPlanOutcome::ClarificationNeeded {
+                            thought,
+                            question,
+                            observations,
+                        });
+                    }
+                    // Post-clarification fallback: force concrete plan resolution via tsugi_plan.gbnf
+                    break;
+                }
+                AgentDecision::Reply { thought, reply } => {
+                    return Ok(AgentPlanOutcome::Reply {
                         thought,
-                        question,
+                        reply,
                         observations,
                     });
                 }
@@ -370,14 +423,17 @@ impl TsugiEngine {
             }
         }
 
-        // Final fallback if max inspection iterations elapsed without emitting a Plan
-        let final_plan = self.inference.generate_plan_with_context(
-            &state,
-            user_intent,
-            &observations,
-            session_history,
-            &self.config,
-        )?;
+        // Final fallback if max inspection iterations elapsed or post-clarification needs strict plan
+        let final_plan = self
+            .inference
+            .generate_plan_with_context_and_clarification(
+                &state,
+                user_intent,
+                &observations,
+                session_history,
+                clarification,
+                &self.config,
+            )?;
         match guardrail::apply_guardrails(final_plan, &self.config) {
             Ok(guarded) => Ok(AgentPlanOutcome::Ready {
                 plan: guarded,
@@ -542,7 +598,8 @@ impl TsugiEngine {
                                     break;
                                 }
                                 AgentDecision::ResolveConflict { .. }
-                                | AgentDecision::AskClarification { .. } => break,
+                                | AgentDecision::AskClarification { .. }
+                                | AgentDecision::Reply { .. } => break,
                             }
                         }
                     }
@@ -934,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tsugi_engine_tier0_fastpath_and_llm_routing() {
+    fn test_tsugi_engine_pure_llm_first_and_tier0_offline_fallback() {
         let tmp = TempDir::new().unwrap();
         let repo = git2::Repository::init(tmp.path()).unwrap();
 
@@ -957,26 +1014,94 @@ mod tests {
         let engine = TsugiEngine::with_components(config, vault, inference);
         let state = engine.probe(tmp.path()).unwrap();
 
-        // Canonical Tier-0 intent resolves deterministically in <2ms even when LLM is ready
-        let fast_outcome = engine.plan(&state, "unstage").unwrap();
-        match fast_outcome {
-            PlanOutcome::Ready(plan) => assert_eq!(plan.source, crate::types::PlanSource::Tier0),
-            other => panic!("Expected Tier-0 Ready outcome, got {:?}", other),
-        }
-
-        // Complex / file-specific intent routes directly to the LLM primary brain
-        let complex_outcome = engine
-            .plan(
-                &state,
-                "unstage file.txt without disturbing other staged edits",
-            )
-            .unwrap();
-        match complex_outcome {
+        // With LLM ready and a non-empty natural-language intent, pure LLM-first routes to LLM
+        let llm_outcome = engine.plan(&state, "unstage").unwrap();
+        match llm_outcome {
             PlanOutcome::Ready(plan) => {
                 assert_eq!(plan.source, crate::types::PlanSource::LlmPrimary);
                 assert_eq!(plan.root_cause, "Mock resolution");
             }
             other => panic!("Expected LLM Ready outcome, got {:?}", other),
+        }
+
+        // Bare zero-intent on detached HEAD still resolves via Tier-0 without invoking LLM
+        repo.set_head_detached(repo.head().unwrap().target().unwrap())
+            .unwrap();
+        let detached_state = engine.probe(tmp.path()).unwrap();
+        let bare_outcome = engine.plan(&detached_state, "").unwrap();
+        match bare_outcome {
+            PlanOutcome::Ready(plan) => assert_eq!(plan.source, crate::types::PlanSource::Tier0),
+            other => panic!("Expected Tier-0 Ready outcome for bare fix, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_plan_agentic_reply_and_post_clarification_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("a.txt");
+        std::fs::write(&file_path, "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
+
+        let db_path = tmp.path().join("ledger.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+
+        // 1. Direct REPLY outcome
+        let inference_reply = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::Reply {
+                    thought: "Already up to date".to_string(),
+                    reply: "Branch 'main' is already up to date with 'develop'.".to_string(),
+                },
+            ]),
+        );
+        let engine_reply = TsugiEngine::with_components(
+            TsugiConfig::default(),
+            vault,
+            inference_reply,
+        );
+        match engine_reply
+            .plan_agentic(tmp.path(), "merge develop into main", &[])
+            .unwrap()
+        {
+            AgentPlanOutcome::Reply { reply, .. } => {
+                assert!(reply.contains("already up to date"));
+            }
+            other => panic!("Expected Reply, got {other:?}"),
+        }
+
+        // 2. Post-clarification must NEVER return ClarificationNeeded even if backend tries
+        let db_path2 = tmp.path().join("ledger2.sqlite");
+        let vault2 = SafetyVault::open(&db_path2).unwrap();
+        let inference_clar = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::AskClarification {
+                    thought: "Looping question".to_string(),
+                    question: "Repeat?".to_string(),
+                },
+            ]),
+        );
+        let engine_clar =
+            TsugiEngine::with_components(TsugiConfig::default(), vault2, inference_clar);
+        let clar = ClarificationContext {
+            question: "Should I stash?".to_string(),
+            answer: "Tree is clean".to_string(),
+        };
+        match engine_clar
+            .plan_agentic_after_clarification(tmp.path(), "merge develop into main", &clar, &[])
+            .unwrap()
+        {
+            AgentPlanOutcome::Ready { plan, .. } => {
+                assert_eq!(plan.root_cause, "Mock resolution");
+            }
+            other => panic!("Expected Ready fallback after clarification, got {other:?}"),
         }
     }
 

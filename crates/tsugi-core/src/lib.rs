@@ -39,6 +39,7 @@ pub mod merge_resolver;
 
 // Re-export primary deep types and seams
 pub use coordinator::{AgentPlanOutcome, PlanOutcome, RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine};
+pub use types::ClarificationContext;
 pub use safety_vault::SafetyVault;
 pub use executor::{ConfirmationResult, ExecutionObserver, TerminalObserver, CapturingObserver};
 pub use engine::{InferenceBackend, LlamaCliBackend, MockInferenceBackend};

@@ -33,8 +33,8 @@ use sysinfo::System;
 use tracing::{debug, info, warn};
 
 use crate::types::{
-    AgentDecision, AgentObservation, ChangedFile, ExecutionStep, ModelTier, PlanSource,
-    ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
+    AgentDecision, AgentObservation, ChangedFile, ClarificationContext, ExecutionStep, ModelTier,
+    PlanSource, ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
     TsugiConfig, TsugiError,
 };
 
@@ -81,8 +81,21 @@ pub trait InferenceBackend: Send + Sync {
         self.generate_plan_with_history(state, user_intent, history, config)
     }
 
+    /// Generate a resolution plan with observations, history, and resolved clarification context.
+    fn generate_plan_with_context_and_clarification(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        _clarification: Option<&ClarificationContext>,
+        config: &TsugiConfig,
+    ) -> Result<ResolutionPlan, TsugiError> {
+        self.generate_plan_with_context(state, user_intent, observations, history, config)
+    }
+
     /// Perform one bounded agentic reasoning step (`INSPECT`, `RESOLVE_CONFLICT`,
-    /// `ASK_CLARIFICATION`, or final `PLAN`), given accumulated read-only observations.
+    /// `ASK_CLARIFICATION`, `REPLY`, or final `PLAN`), given accumulated read-only observations.
     fn next_agent_step(
         &self,
         state: &RepoState,
@@ -93,6 +106,22 @@ pub trait InferenceBackend: Send + Sync {
     ) -> Result<AgentDecision, TsugiError> {
         let plan = self.generate_plan_with_history(state, user_intent, history, config)?;
         Ok(AgentDecision::Plan(plan))
+    }
+
+    /// Perform one bounded agentic reasoning step with optional clarification Q&A context
+    /// and explicit control over whether `ASK_CLARIFICATION` is permitted.
+    #[allow(clippy::too_many_arguments)]
+    fn next_agent_step_with_options(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        _clarification: Option<&ClarificationContext>,
+        _allow_clarification: bool,
+        config: &TsugiConfig,
+    ) -> Result<AgentDecision, TsugiError> {
+        self.next_agent_step(state, user_intent, observations, history, config)
     }
 
     /// Cluster uncommitted working-tree changes into logical, atomic Conventional Commits.
@@ -150,11 +179,31 @@ impl InferenceBackend for LlamaCliBackend {
         history: &[SessionTurn],
         config: &TsugiConfig,
     ) -> Result<ResolutionPlan, TsugiError> {
-        resolve_with_llm_with_history_and_observations(
+        self.generate_plan_with_context_and_clarification(
             state,
             user_intent,
             observations,
             history,
+            None,
+            config,
+        )
+    }
+
+    fn generate_plan_with_context_and_clarification(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        clarification: Option<&ClarificationContext>,
+        config: &TsugiConfig,
+    ) -> Result<ResolutionPlan, TsugiError> {
+        resolve_with_llm_full_context(
+            state,
+            user_intent,
+            observations,
+            history,
+            clarification,
             config,
         )
     }
@@ -167,6 +216,27 @@ impl InferenceBackend for LlamaCliBackend {
         history: &[SessionTurn],
         config: &TsugiConfig,
     ) -> Result<AgentDecision, TsugiError> {
+        self.next_agent_step_with_options(
+            state,
+            user_intent,
+            observations,
+            history,
+            None,
+            true,
+            config,
+        )
+    }
+
+    fn next_agent_step_with_options(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        clarification: Option<&ClarificationContext>,
+        allow_clarification: bool,
+        config: &TsugiConfig,
+    ) -> Result<AgentDecision, TsugiError> {
         let has_openai = config
             .openai_api_base
             .as_deref()
@@ -174,13 +244,22 @@ impl InferenceBackend for LlamaCliBackend {
             .unwrap_or(false);
 
         if config.agentic_step_mode || has_openai {
-            resolve_agent_step(state, user_intent, observations, history, config)
-        } else {
-            let plan = resolve_with_llm_with_history_and_observations(
+            resolve_agent_step_with_options(
                 state,
                 user_intent,
                 observations,
                 history,
+                clarification,
+                allow_clarification,
+                config,
+            )
+        } else {
+            let plan = resolve_with_llm_full_context(
+                state,
+                user_intent,
+                observations,
+                history,
+                clarification,
                 config,
             )?;
             Ok(AgentDecision::Plan(plan))
@@ -344,18 +423,24 @@ Rules:
 /// GBNF grammar for bounded multi-step agentic decisions.
 pub const TSUGI_AGENT_STEP_GBNF: &str = include_str!("../../../grammars/tsugi_agent_step.gbnf");
 
+/// GBNF grammar for post-clarification agentic steps (forbids repeat `ASK_CLARIFICATION`).
+pub const TSUGI_AGENT_STEP_POST_CLARIFY_GBNF: &str =
+    include_str!("../../../grammars/tsugi_agent_step_post_clarify.gbnf");
+
 /// GBNF grammar for 3-way semantic code conflict resolution.
 pub const TSUGI_MERGE_GBNF: &str = include_str!("../../../grammars/tsugi_merge.gbnf");
 
-/// System prompt for multi-step agentic reasoning (`INSPECT` / `RESOLVE_CONFLICT` / `ASK_CLARIFICATION` / `PLAN`).
-pub const AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional OBSERVATIONS from previous read-only Git inspections, and USER_INTENT.
+/// System prompt for multi-step agentic reasoning (`INSPECT` / `RESOLVE_CONFLICT` / `ASK_CLARIFICATION` / `REPLY` / `PLAN`).
+pub const AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional OBSERVATIONS from previous read-only Git inspections, optional CLARIFICATION_QA, and USER_INTENT.
 Choose the next action as strict JSON:
-1. "INSPECT": emit `inspect_cmds` (1-3 strictly read-only git commands like `git log --oneline -n 10`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more graph/patch context before deciding.
+1. "INSPECT": emit `inspect_cmds` (1-3 strictly read-only git commands like `git log --oneline -n 10`, `git rev-list --left-right --count main...develop`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more graph/branch/patch context before deciding.
 2. "RESOLVE_CONFLICT": emit `conflict_files` when active semantic code conflicts require 3-way merge synthesis rather than blind `--ours`/`--theirs`.
-3. "ASK_CLARIFICATION": emit `question` if user intent is ambiguous before rewriting shared history.
-4. "PLAN": emit `plan` (`root_cause`, `risk_tier`, `execution_steps`, `rollback_cmd`, `confidence`) once ready to act.
+3. "ASK_CLARIFICATION": emit `question` ONLY when user intent is genuinely ambiguous before rewriting shared history or discarding changes (never ask when CLARIFICATION_QA is already present).
+4. "REPLY": emit `reply` when answering a read-only question or reporting that no Git changes are needed (for example, a branch is already up to date).
+5. "PLAN": emit `plan` (`root_cause`, `risk_tier`, `execution_steps`, `rollback_cmd`, `confidence`) once ready to act.
 
 Safety rules:
+- Never claim uncommitted, staged, or untracked changes exist when `STAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0`.
 - Never use `git push --force` — always use `git push --force-with-lease`.
 - Never use `git reset --hard` without a prior backup branch or stash.
 - Stash uncommitted changes before destructive operations.
@@ -379,13 +464,33 @@ pub fn resolve_with_llm_with_history_and_observations(
     session_history: &[SessionTurn],
     config: &TsugiConfig,
 ) -> Result<ResolutionPlan, TsugiError> {
+    resolve_with_llm_full_context(
+        state,
+        user_intent,
+        observations,
+        session_history,
+        None,
+        config,
+    )
+}
+
+/// Resolve a Git issue with observations, session history, and optional resolved clarification.
+pub fn resolve_with_llm_full_context(
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    config: &TsugiConfig,
+) -> Result<ResolutionPlan, TsugiError> {
     // Step 1: Construct bounded prompt aligned with training schema
     let fact_sheet = state.to_fact_sheet_bounded(4500);
-    let (system_prompt, user_prompt) = build_prompt_parts(
+    let (system_prompt, user_prompt) = build_prompt_parts_with_clarification(
         &fact_sheet,
         user_intent,
         observations,
         session_history,
+        clarification,
         config.use_few_shot_examples,
     );
     let chatml_prompt = format_chatml_prompt(&system_prompt, &user_prompt);
@@ -413,7 +518,7 @@ pub fn resolve_with_llm_with_history_and_observations(
     Ok(plan)
 }
 
-/// Perform one agentic step (`INSPECT`, `RESOLVE_CONFLICT`, `ASK_CLARIFICATION`, or `PLAN`).
+/// Perform one agentic step (`INSPECT`, `RESOLVE_CONFLICT`, `ASK_CLARIFICATION`, `REPLY`, or `PLAN`).
 pub fn resolve_agent_step(
     state: &RepoState,
     user_intent: &str,
@@ -421,27 +526,61 @@ pub fn resolve_agent_step(
     session_history: &[SessionTurn],
     config: &TsugiConfig,
 ) -> Result<AgentDecision, TsugiError> {
+    resolve_agent_step_with_options(
+        state,
+        user_intent,
+        observations,
+        session_history,
+        None,
+        true,
+        config,
+    )
+}
+
+/// Perform one agentic step with optional clarification context and grammar constraint.
+pub fn resolve_agent_step_with_options(
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    allow_clarification: bool,
+    config: &TsugiConfig,
+) -> Result<AgentDecision, TsugiError> {
     let fact_sheet = state.to_fact_sheet_bounded(4500);
-    let (_, user_prompt) =
-        build_prompt_parts(&fact_sheet, user_intent, observations, session_history, false);
+    let (_, user_prompt) = build_prompt_parts_with_clarification(
+        &fact_sheet,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        false,
+    );
     let system_prompt = if config.use_few_shot_examples {
         format!(
             "{AGENT_SYSTEM_PROMPT}\n\nExamples:\n\
-[REPO_STATE]\nHEAD: ATTACHED to feature/auth (a1b2c3d)\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nTRACKING: origin/feature/auth (ahead 2, behind 3)\nUSER_INTENT: inspect commit graph before rebasing\n\
-{{\"action\":\"INSPECT\",\"thought\":\"Need merge-base and upstream log before choosing rebase strategy.\",\"inspect_cmds\":[\"git merge-base HEAD origin/main\",\"git log --oneline -n 6\"]}}\n\n\
-[REPO_STATE]\nHEAD: ATTACHED to feature/auth (a1b2c3d)\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nOBSERVATIONS:\n$ git merge-base HEAD origin/main\n9e8d7c6\nUSER_INTENT: rebase safely onto origin/main\n\
-{{\"action\":\"PLAN\",\"thought\":\"Merge base verified; replay branch onto origin/main.\",\"plan\":{{\"root_cause\":\"Local branch diverged from origin/main\",\"risk_tier\":\"HISTORY_REWRITE\",\"execution_steps\":[{{\"cmd\":\"git rebase origin/main\",\"explanation\":\"Replay local commits linearly onto origin/main\",\"requires_confirmation\":true}}],\"rollback_cmd\":\"git rebase --abort\",\"confidence\":0.94}}}}"
+[REPO_STATE]\nHEAD: ATTACHED to develop (c4ec293)\nBRANCHES: [\"develop\", \"main\"]\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nUSER_INTENT: merge develop into main\n\
+{{\"action\":\"INSPECT\",\"thought\":\"Check whether develop has commits ahead of main before merging.\",\"inspect_cmds\":[\"git rev-list --left-right --count main...develop\"]}}\n\n\
+[REPO_STATE]\nHEAD: ATTACHED to develop (c4ec293)\nBRANCHES: [\"develop\", \"main\"]\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nOBSERVATIONS:\n$ git rev-list --left-right --count main...develop\n0\t0\nUSER_INTENT: merge develop into main\n\
+{{\"action\":\"REPLY\",\"thought\":\"Both branches point to the same commit.\",\"reply\":\"Branch 'main' is already up to date with 'develop' (0 commits ahead/behind).\"}}\n\n\
+[REPO_STATE]\nHEAD: ATTACHED to develop (a1b2c3d)\nBRANCHES: [\"develop\", \"main\"]\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nOBSERVATIONS:\n$ git rev-list --left-right --count main...develop\n0\t3\nUSER_INTENT: merge develop into main\n\
+{{\"action\":\"PLAN\",\"thought\":\"develop is 3 commits ahead of main and tree is clean; switch to main and merge develop.\",\"plan\":{{\"root_cause\":\"Local branch 'develop' is 3 commit(s) ahead of 'main'.\",\"risk_tier\":\"MUTATING_SAFE\",\"execution_steps\":[{{\"cmd\":\"git switch main\",\"explanation\":\"Switch to target branch main\",\"requires_confirmation\":false}},{{\"cmd\":\"git merge develop\",\"explanation\":\"Merge develop into main\",\"requires_confirmation\":false}}],\"rollback_cmd\":\"git switch develop\",\"confidence\":0.96}}}}"
         )
     } else {
         AGENT_SYSTEM_PROMPT.to_string()
     };
     let chatml_prompt = format_chatml_prompt(&system_prompt, &user_prompt);
+    let grammar_spec = if allow_clarification {
+        ("tsugi_agent_step.gbnf", TSUGI_AGENT_STEP_GBNF)
+    } else {
+        ("tsugi_agent_step_post_clarify.gbnf", TSUGI_AGENT_STEP_POST_CLARIFY_GBNF)
+    };
 
     let (raw_output, tier) = query_llm_with_messages(
         &system_prompt,
         &user_prompt,
         &chatml_prompt,
-        Some(("tsugi_agent_step.gbnf", TSUGI_AGENT_STEP_GBNF)),
+        Some(grammar_spec),
         config.max_generation_tokens.clamp(256, 384),
         config,
     )?;
@@ -464,8 +603,25 @@ pub fn format_chatml_prompt(system_prompt: &str, user_prompt: &str) -> String {
     )
 }
 
-/// Execute LLM inference across configured vehicles (local llama-server, OpenAI-compatible HTTP
-/// endpoint, or local llama-cli subprocess) with optional GBNF grammar enforcement.
+/// Return `true` when an explicit OpenAI-compatible API endpoint should be preferred
+/// over spawning the local managed `llama-server` daemon.
+pub fn should_prefer_openai_over_local_daemon(config: &TsugiConfig) -> bool {
+    let has_explicit_server = config
+        .llama_server_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_openai = config
+        .openai_api_base
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    !has_explicit_server && has_openai
+}
+
+/// Execute LLM inference across configured vehicles (explicit llama-server, OpenAI-compatible
+/// HTTP endpoint, auto-managed llama-server daemon, or local llama-cli subprocess) with optional
+/// GBNF grammar enforcement.
 pub fn query_llm_with_messages(
     system_prompt: &str,
     user_prompt: &str,
@@ -477,62 +633,86 @@ pub fn query_llm_with_messages(
     let tier = select_model_tier(config);
     info!("Selected model tier: {:?}", tier);
 
-    // 1. Check explicit external llama-server or auto-managed idle-timeout daemon first
-    let managed_url = if config
+    let has_explicit_server = config
         .llama_server_url
         .as_deref()
         .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let has_openai = config
+        .openai_api_base
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    // 1. Explicit external llama-server URL takes highest precedence when configured
+    if has_explicit_server {
+        match try_query_llama_server(
+            config.llama_server_url.as_deref(),
+            chatml_prompt,
+            grammar_spec.map(|(_, g)| g),
+            max_tokens,
+        ) {
+            ServerQueryOutcome::Response(server_resp) => {
+                info!("Received inference from explicit llama-server HTTP endpoint");
+                return Ok((server_resp, tier));
+            }
+            ServerQueryOutcome::Failed(reason) if !has_openai => {
+                return Err(TsugiError::InferenceError(reason));
+            }
+            ServerQueryOutcome::Failed(reason) => {
+                warn!("Explicit llama-server failed ({reason}); trying OpenAI-compatible fallback");
+            }
+            ServerQueryOutcome::Unavailable => {}
+        }
+    }
+
+    // 2. Explicit OpenAI-compatible HTTP endpoint (Ollama, vLLM, or enterprise gateway)
+    // runs BEFORE auto-spawning the local 1.5B daemon so user-configured larger models win.
+    if has_openai
+        && let Some(ref base_url) = config.openai_api_base
     {
-        config.llama_server_url.clone()
-    } else {
-        match crate::daemon::ensure_daemon_ready(config) {
+        match query_openai_compatible(base_url, system_prompt, user_prompt, max_tokens, config) {
+            Ok(resp) => {
+                info!("Received inference from OpenAI-compatible endpoint");
+                return Ok((resp, ModelTier::Primary));
+            }
+            Err(e) => {
+                let has_local_model = config.primary_model_path.as_ref().is_some_and(|p| p.exists())
+                    || config.fallback_model_path.as_ref().is_some_and(|p| p.exists());
+                if !has_local_model {
+                    return Err(e);
+                }
+                warn!("OpenAI-compatible endpoint failed ({e}); falling back to local runtime");
+            }
+        }
+    }
+
+    // 3. Auto-managed idle-timeout local llama-server daemon
+    if !has_explicit_server {
+        let managed_url = match crate::daemon::ensure_daemon_ready(config) {
             Ok(Some(url)) => Some(url),
             Ok(None) => None,
             Err(e) => {
-                warn!("Auto-managed llama-server daemon unavailable ({e}); trying fallback");
+                warn!("Auto-managed llama-server daemon unavailable ({e}); trying llama-cli");
                 None
             }
-        }
-    };
-
-    match try_query_llama_server(
-        managed_url.as_deref(),
-        chatml_prompt,
-        grammar_spec.map(|(_, g)| g),
-        max_tokens,
-    ) {
-        ServerQueryOutcome::Response(server_resp) => {
-            info!("Received inference from local llama-server HTTP endpoint");
-            return Ok((server_resp, tier));
-        }
-        ServerQueryOutcome::Failed(reason) => {
-            let has_openai = config
-                .openai_api_base
-                .as_deref()
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if !has_openai {
+        };
+        match try_query_llama_server(
+            managed_url.as_deref(),
+            chatml_prompt,
+            grammar_spec.map(|(_, g)| g),
+            max_tokens,
+        ) {
+            ServerQueryOutcome::Response(server_resp) => {
+                info!("Received inference from auto-managed llama-server daemon");
+                return Ok((server_resp, tier));
+            }
+            ServerQueryOutcome::Failed(reason) => {
                 return Err(TsugiError::InferenceError(reason));
             }
-            warn!("llama-server inference failed ({reason}); trying OpenAI-compatible fallback");
+            ServerQueryOutcome::Unavailable => {}
         }
-        ServerQueryOutcome::Unavailable => {}
     }
-
-    // 2. Check optional OpenAI-compatible HTTP endpoint (Ollama, vLLM, or enterprise gateway)
-    if let Some(ref base_url) = config.openai_api_base
-        && !base_url.trim().is_empty() {
-            match query_openai_compatible(base_url, system_prompt, user_prompt, max_tokens, config) {
-                Ok(resp) => {
-                    info!("Received inference from OpenAI-compatible endpoint");
-                    return Ok((resp, ModelTier::Primary));
-                }
-                Err(e) => {
-                    warn!("OpenAI-compatible endpoint failed ({e}); falling back to local llama-cli");
-                }
-            }
-        }
 
     // 3. Local llama-cli subprocess
     let model_path = match tier {
@@ -628,11 +808,30 @@ pub fn build_prompt(fact_sheet: &str, user_intent: &str) -> String {
     build_prompt_with_history(fact_sheet, user_intent, &[], false)
 }
 
+#[allow(dead_code)]
 fn build_prompt_parts(
     fact_sheet: &str,
     user_intent: &str,
     observations: &[AgentObservation],
     session_history: &[SessionTurn],
+    use_few_shot: bool,
+) -> (String, String) {
+    build_prompt_parts_with_clarification(
+        fact_sheet,
+        user_intent,
+        observations,
+        session_history,
+        None,
+        use_few_shot,
+    )
+}
+
+fn build_prompt_parts_with_clarification(
+    fact_sheet: &str,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
     use_few_shot: bool,
 ) -> (String, String) {
     let mut history_str = String::new();
@@ -665,6 +864,15 @@ fn build_prompt_parts(
         }
     }
 
+    let mut clar_str = String::new();
+    if let Some(c) = clarification {
+        clar_str.push_str(&format!(
+            "\nCLARIFICATION_QA:\n- ASSISTANT_QUESTION: {}\n  USER_ANSWER: {}\n",
+            c.question.trim(),
+            c.answer.trim()
+        ));
+    }
+
     let system_prompt = if use_few_shot {
         format!(
             "{PLAN_SYSTEM_PROMPT}\n\nExamples:\n\
@@ -677,7 +885,8 @@ fn build_prompt_parts(
         PLAN_SYSTEM_PROMPT.to_string()
     };
 
-    let user_prompt = format!("{fact_sheet}\n{history_str}{obs_str}USER_INTENT: {user_intent}");
+    let user_prompt =
+        format!("{fact_sheet}\n{history_str}{obs_str}{clar_str}USER_INTENT: {user_intent}");
     (system_prompt, user_prompt)
 }
 
@@ -1197,6 +1406,8 @@ struct AgentStepRaw {
     #[serde(default)]
     question: Option<String>,
     #[serde(default)]
+    reply: Option<String>,
+    #[serde(default)]
     plan: Option<LlmOutput>,
 }
 
@@ -1268,6 +1479,16 @@ pub fn parse_agent_step_output(raw: &str) -> Result<AgentDecision, TsugiError> {
                     question: step
                         .question
                         .unwrap_or_else(|| "Please clarify how you want to proceed.".to_string()),
+                });
+            }
+            "REPLY" => {
+                let reply = step
+                    .reply
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| step.thought.clone());
+                return Ok(AgentDecision::Reply {
+                    thought: step.thought,
+                    reply,
                 });
             }
             "PLAN" => {
@@ -1463,6 +1684,7 @@ Done!"#;
         for grammar in [
             TSUGI_PLAN_GBNF,
             TSUGI_AGENT_STEP_GBNF,
+            TSUGI_AGENT_STEP_POST_CLARIFY_GBNF,
             TSUGI_MERGE_GBNF,
             include_str!("../../../grammars/tsugi_split.gbnf"),
         ] {
@@ -1477,6 +1699,9 @@ Done!"#;
                 );
             }
         }
+        assert!(TSUGI_AGENT_STEP_GBNF.contains("REPLY"));
+        assert!(TSUGI_AGENT_STEP_POST_CLARIFY_GBNF.contains("REPLY"));
+        assert!(!TSUGI_AGENT_STEP_POST_CLARIFY_GBNF.contains("ASK_CLARIFICATION"));
     }
 
     #[test]
@@ -1540,5 +1765,45 @@ Done!"#;
             ServerQueryOutcome::Response(s) => assert_eq!(s, "{\"ok\":false}"),
             _ => panic!("expected plain JSON response"),
         }
+    }
+
+    #[test]
+    fn test_parse_agent_step_reply_and_clarification_prompt() {
+        let raw = r#"{"action":"REPLY","thought":"Branches match","reply":"Branch 'main' is already up to date with 'develop'."}"#;
+        match parse_agent_step_output(raw).unwrap() {
+            AgentDecision::Reply { thought, reply } => {
+                assert_eq!(thought, "Branches match");
+                assert!(reply.contains("already up to date"));
+            }
+            other => panic!("Expected Reply, got {other:?}"),
+        }
+
+        let clar = ClarificationContext {
+            question: "Should I stash first?".to_string(),
+            answer: "Working tree is clean".to_string(),
+        };
+        let (_, user_prompt) = build_prompt_parts_with_clarification(
+            "[REPO_STATE]\nHEAD: ATTACHED to develop (c4ec293)",
+            "merge develop into main",
+            &[],
+            &[],
+            Some(&clar),
+            false,
+        );
+        assert!(user_prompt.contains("CLARIFICATION_QA:"));
+        assert!(user_prompt.contains("ASSISTANT_QUESTION: Should I stash first?"));
+        assert!(user_prompt.contains("USER_ANSWER: Working tree is clean"));
+    }
+
+    #[test]
+    fn test_should_prefer_openai_over_local_daemon() {
+        let mut cfg = TsugiConfig::default();
+        assert!(!should_prefer_openai_over_local_daemon(&cfg));
+
+        cfg.openai_api_base = Some("http://127.0.0.1:11434/v1".to_string());
+        assert!(should_prefer_openai_over_local_daemon(&cfg));
+
+        cfg.llama_server_url = Some("http://127.0.0.1:8089".to_string());
+        assert!(!should_prefer_openai_over_local_daemon(&cfg));
     }
 }
