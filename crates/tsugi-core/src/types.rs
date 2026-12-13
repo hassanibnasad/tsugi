@@ -152,6 +152,13 @@ pub struct SessionTurn {
     pub outcome_note: Option<String>,
 }
 
+/// Structured question/answer exchange passed into post-clarification planning.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClarificationContext {
+    pub question: String,
+    pub answer: String,
+}
+
 /// Output captured from a read-only agent inspection step.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentObservation {
@@ -176,6 +183,11 @@ pub enum AgentDecision {
     AskClarification {
         thought: String,
         question: String,
+    },
+    /// Reply directly with a factual answer or no-op report (e.g. branch already up to date).
+    Reply {
+        thought: String,
+        reply: String,
     },
     /// Execute a concrete Git resolution plan.
     Plan(ResolutionPlan),
@@ -495,6 +507,10 @@ pub struct SnapshotRecord {
 
     /// Whether this snapshot has been used for rollback.
     pub rolled_back: bool,
+
+    /// Pre-operation local branch tips (`(ref_name, sha)`) captured for multi-branch rollback.
+    #[serde(default)]
+    pub branch_refs: Vec<(String, String)>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

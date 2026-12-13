@@ -48,7 +48,8 @@ impl Ledger {
                 rolled_back INTEGER NOT NULL DEFAULT 0,
                 repo_path TEXT,
                 head_symbolic_ref TEXT,
-                had_ongoing_op INTEGER NOT NULL DEFAULT 0
+                had_ongoing_op INTEGER NOT NULL DEFAULT 0,
+                branch_refs_json TEXT
             );
 
             CREATE TABLE IF NOT EXISTS operations (
@@ -81,6 +82,7 @@ impl Ledger {
             "ALTER TABLE snapshots ADD COLUMN had_ongoing_op INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE snapshots ADD COLUMN branch_refs_json TEXT", []);
 
         debug!("Ledger opened at: {}", path.display());
         Ok(Self { conn })
@@ -94,10 +96,12 @@ impl Ledger {
 
     /// Insert a snapshot record.
     pub fn insert_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), TsugiError> {
+        let branch_refs_json =
+            serde_json::to_string(&snapshot.branch_refs).unwrap_or_else(|_| "[]".to_string());
         self.conn
             .execute(
-                "INSERT INTO snapshots (id, timestamp, head_sha, stash_sha, plan_summary, rolled_back, repo_path, head_symbolic_ref, had_ongoing_op)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO snapshots (id, timestamp, head_sha, stash_sha, plan_summary, rolled_back, repo_path, head_symbolic_ref, had_ongoing_op, branch_refs_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     snapshot.id,
                     snapshot.timestamp,
@@ -108,6 +112,7 @@ impl Ledger {
                     snapshot.repo_path,
                     snapshot.head_symbolic_ref,
                     snapshot.had_ongoing_op as i32,
+                    branch_refs_json,
                 ],
             )
             .map_err(|e| TsugiError::LedgerError(format!("Failed to insert snapshot: {e}")))?;
@@ -139,7 +144,7 @@ impl Ledger {
     pub fn get_latest_snapshot(&self, repo_path: Option<&str>) -> Result<Option<SnapshotRecord>, TsugiError> {
         let (query, params): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(path) = repo_path {
             (
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op, branch_refs_json
                  FROM snapshots
                  WHERE rolled_back = 0 AND repo_path = ?1
                  ORDER BY timestamp DESC
@@ -148,7 +153,7 @@ impl Ledger {
             )
         } else {
             (
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op, branch_refs_json
                  FROM snapshots
                  WHERE rolled_back = 0
                  ORDER BY timestamp DESC
@@ -176,7 +181,7 @@ impl Ledger {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op
+                "SELECT id, timestamp, repo_path, head_sha, stash_sha, plan_summary, rolled_back, head_symbolic_ref, had_ongoing_op, branch_refs_json
                  FROM snapshots
                  WHERE timestamp < ?1
                  ORDER BY timestamp ASC",
@@ -198,6 +203,11 @@ impl Ledger {
     }
 
     fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
+        let branch_refs_json = row.get::<_, Option<String>>(9).unwrap_or(None);
+        let branch_refs = branch_refs_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(s).ok())
+            .unwrap_or_default();
         Ok(SnapshotRecord {
             id: row.get(0)?,
             timestamp: row.get(1)?,
@@ -208,6 +218,7 @@ impl Ledger {
             rolled_back: row.get::<_, i32>(6)? != 0,
             head_symbolic_ref: row.get::<_, Option<String>>(7).unwrap_or(None),
             had_ongoing_op: row.get::<_, Option<i32>>(8).unwrap_or(None).unwrap_or(0) != 0,
+            branch_refs,
         })
     }
 
@@ -360,6 +371,7 @@ mod tests {
             stash_sha: Some("def5678".to_string()),
             plan_summary: "Test snapshot".to_string(),
             rolled_back: false,
+            branch_refs: Vec::new(),
         };
 
         ledger.insert_snapshot(&snapshot).unwrap();
@@ -392,6 +404,7 @@ mod tests {
             stash_sha: None,
             plan_summary: "Test".to_string(),
             rolled_back: false,
+            branch_refs: Vec::new(),
         };
 
         ledger.insert_snapshot(&snapshot).unwrap();
@@ -431,6 +444,7 @@ mod tests {
             stash_sha: None,
             plan_summary: "Fix in A".to_string(),
             rolled_back: false,
+            branch_refs: Vec::new(),
         };
         let snapshot_b = SnapshotRecord {
             id: "snap-repo-b".to_string(),
@@ -442,6 +456,7 @@ mod tests {
             stash_sha: None,
             plan_summary: "Fix in B".to_string(),
             rolled_back: false,
+            branch_refs: Vec::new(),
         };
 
         ledger.insert_snapshot(&snapshot_a).unwrap();

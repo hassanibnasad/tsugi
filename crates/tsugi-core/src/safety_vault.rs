@@ -125,6 +125,25 @@ impl SafetyVault {
                 info!("SafetyVault: pinned head ref {} -> {}", head_ref_name, head_sha);
             }
 
+        // Capture and pin all local branch tips so multi-branch plans (e.g. switch main && merge)
+        // can restore target branch refs cleanly on undo.
+        let mut branch_refs = Vec::new();
+        if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+            for (idx, branch_res) in branches.enumerate() {
+                if let Ok((branch, _)) = branch_res
+                    && let (Ok(ref_name), Some(oid)) = (branch.get().name(), branch.get().target())
+                {
+                    let sha = oid.to_string();
+                    branch_refs.push((ref_name.to_string(), sha));
+                    let pin_name = format!(
+                        "refs/tsugi/snapshots/{timestamp}_{id}_br_{idx}",
+                        id = &snapshot_id[..8]
+                    );
+                    let _ = repo.reference(&pin_name, oid, true, "tsugi branch snapshot");
+                }
+            }
+        }
+
         // 4. Record snapshot in audit ledger with normalized repository path
         let record = SnapshotRecord {
             id: snapshot_id,
@@ -136,6 +155,7 @@ impl SafetyVault {
             stash_sha,
             plan_summary: plan.root_cause.clone(),
             rolled_back: false,
+            branch_refs,
         };
 
         self.ledger.insert_snapshot(&record)?;
@@ -187,6 +207,14 @@ impl SafetyVault {
                     }
                 }
             }
+
+        // 1b. Restore all pre-operation local branch tips (e.g., if plan switched to main and merged)
+        for (ref_name, sha) in &snapshot.branch_refs {
+            let _ = Command::new("git")
+                .args(["update-ref", ref_name, sha])
+                .current_dir(repo_path)
+                .output();
+        }
 
         // 2. Restore original branch ref or detached HEAD before resetting
         if snapshot.head_sha != "unborn" {
@@ -1028,5 +1056,81 @@ mod tests {
         let head = repo.head().unwrap();
         assert_eq!(head.shorthand().unwrap(), original_branch);
         assert_eq!(head.target().unwrap(), first_commit);
+    }
+
+    #[test]
+    fn test_safety_vault_restores_all_branch_tips_after_switch_and_merge() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let file_path = tmp.path().join("app.txt");
+        std::fs::write(&file_path, "v1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("app.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let main_commit = repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        let main_branch_name = repo.head().unwrap().shorthand().unwrap().to_string();
+        let main_ref = format!("refs/heads/{main_branch_name}");
+
+        // Create and switch to `develop`, then add a commit ahead of main
+        assert!(
+            Command::new("git")
+                .args(["switch", "-c", "develop"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(&file_path, "v2 from develop\n").unwrap();
+        Command::new("git").args(["add", "app.txt"]).current_dir(tmp.path()).output().unwrap();
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "develop commit"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let develop_commit = repo.head().unwrap().target().unwrap();
+        assert_ne!(develop_commit, main_commit);
+
+        let db_path = tmp.path().join("vault.sqlite");
+        let vault = SafetyVault::open(&db_path).unwrap();
+        let plan = test_plan();
+        let snapshot = vault.checkpoint(tmp.path(), &plan).unwrap();
+        assert!(!snapshot.branch_refs.is_empty());
+
+        // Execute multi-branch merge onto main
+        assert!(
+            Command::new("git")
+                .args(["switch", &main_branch_name])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["merge", "develop"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(repo.find_reference(&main_ref).unwrap().target().unwrap(), develop_commit);
+
+        // Undo must restore HEAD -> develop AND restore main -> main_commit
+        vault.rollback_latest(tmp.path()).unwrap();
+        let head = repo.head().unwrap();
+        assert_eq!(head.shorthand().unwrap(), "develop");
+        assert_eq!(head.target().unwrap(), develop_commit);
+        assert_eq!(repo.find_reference(&main_ref).unwrap().target().unwrap(), main_commit);
     }
 }
