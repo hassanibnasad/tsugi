@@ -819,8 +819,15 @@ pub fn is_read_only_inspection(cmd: &str) -> bool {
     };
 
     match subcmd {
-        "status" | "diff" | "log" | "show" | "merge-base" | "rev-parse" | "cat-file" | "ls-files" => {
-            true
+        "status" | "diff" | "log" | "show" | "merge-base" | "rev-parse" | "rev-list"
+        | "cat-file" | "ls-files" | "cherry" | "for-each-ref" | "describe" | "shortlog"
+        | "count-objects" => true,
+        "remote" => {
+            args.is_empty()
+                || matches!(
+                    args.first().map(|s| s.as_str()),
+                    Some("-v") | Some("--verbose") | Some("show")
+                )
         }
         "reflog" => !args.iter().any(|a| a == "expire" || a == "delete"),
         "rerere" => matches!(args.first().map(|s| s.as_str()), Some("status") | Some("diff")),
@@ -1116,8 +1123,14 @@ mod tests {
     #[test]
     fn test_is_read_only_inspection_whitelist() {
         assert!(is_read_only_inspection("git merge-base HEAD origin/main"));
+        assert!(is_read_only_inspection("git rev-list --left-right --count main...develop"));
+        assert!(is_read_only_inspection("git cherry -v main develop"));
+        assert!(is_read_only_inspection("git for-each-ref refs/heads"));
+        assert!(is_read_only_inspection("git remote -v"));
         assert!(is_read_only_inspection("git show :1:src/auth.ts"));
         assert!(is_read_only_inspection("git log --graph --oneline -n 10"));
+        assert!(!is_read_only_inspection("git remote add origin https://example.com/a.git"));
+        assert!(!is_read_only_inspection("git remote set-url origin https://example.com/a.git"));
         assert!(!is_read_only_inspection("git reset --hard HEAD~1"));
         assert!(!is_read_only_inspection("git reflog expire --expire=now"));
         assert!(!is_read_only_inspection("git status && git add ."));
