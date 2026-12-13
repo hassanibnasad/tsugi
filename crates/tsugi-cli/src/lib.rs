@@ -46,7 +46,7 @@ use tsugi_core::{
     probe,
     tier0,
     types::RiskTier,
-    AgentPlanOutcome, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
+    AgentPlanOutcome, ClarificationContext, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
 };
 
 #[derive(Parser)]
@@ -477,6 +477,32 @@ fn cmd_fix(
             );
             return Ok(());
         }
+        AgentPlanOutcome::Reply {
+            thought,
+            reply,
+            observations,
+        } => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "action": "REPLY",
+                        "thought": thought,
+                        "reply": reply,
+                    }))?
+                );
+            } else {
+                if !observations.is_empty() {
+                    println!(
+                        "  {} Agent gathered {} read-only inspection observation(s).",
+                        "🔎".cyan(),
+                        observations.len()
+                    );
+                }
+                println!("\n  {} {}\n", "💬".cyan(), reply);
+            }
+            return Ok(());
+        }
         AgentPlanOutcome::ClarificationNeeded { question, .. } => {
             println!("\n  {} {}", "❓ Clarification needed:".yellow().bold(), question);
             if auto_confirm || json_output {
@@ -486,9 +512,34 @@ fn cmd_fix(
             std::io::Write::flush(&mut std::io::stdout()).ok();
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
-            let combined_intent = format!("{effective_intent} (User clarification: {})", answer.trim());
-            match engine.plan_agentic(repo_path, &combined_intent, &[])? {
+            let clar = ClarificationContext {
+                question,
+                answer: answer.trim().to_string(),
+            };
+            match spinner::with_spinner(!json_output, "Planning...", || {
+                engine.plan_agentic_after_clarification(repo_path, effective_intent, &clar, &[])
+            })? {
                 AgentPlanOutcome::Ready { plan, .. } => plan,
+                AgentPlanOutcome::Reply { reply, .. } => {
+                    println!("\n  {} {}\n", "💬".cyan(), reply);
+                    return Ok(());
+                }
+                AgentPlanOutcome::ResolveConflicts { files, .. } => {
+                    let target_opt = if files.is_empty() { None } else { Some(files.as_slice()) };
+                    let resolved = conflict_ui::resolve_all_conflicts_with_ai(
+                        &engine,
+                        repo_path,
+                        &state,
+                        target_opt,
+                        auto_confirm,
+                    )?;
+                    println!(
+                        "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
+                        "✔".green().bold(),
+                        resolved
+                    );
+                    return Ok(());
+                }
                 _ => {
                     println!("  {} Could not finalize plan after clarification.", "✖".red());
                     return Ok(());
@@ -697,7 +748,17 @@ fn cmd_status() -> Result<()> {
         } => {
             println!("\n  {} tsugi is fully configured!", "✔".green().bold());
             if let Some(endpoint) = server_endpoint {
-                println!("  {} Local llama-server: {}", "·".dimmed(), endpoint.cyan());
+                println!("  {} Active inference endpoint: {}", "·".dimmed(), endpoint.cyan());
+            }
+            if let Some(ref base) = cfg.openai_api_base
+                && !base.trim().is_empty()
+            {
+                println!(
+                    "  {} OpenAI-compatible backend: {} (model: {})",
+                    "·".dimmed(),
+                    base.cyan(),
+                    cfg.openai_model.as_deref().unwrap_or("default")
+                );
             }
             if let Some(path) = primary_model {
                 println!("  {} Primary model: {}", "·".dimmed(), path.display());

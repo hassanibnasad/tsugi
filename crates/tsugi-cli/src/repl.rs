@@ -14,7 +14,8 @@ use tsugi_core::{
     explain::explain_command,
     formatter,
     types::{HeadState, SessionTurn},
-    AgentPlanOutcome, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
+    AgentPlanOutcome, ClarificationContext, RecoveryExecutionOutcome, TerminalObserver,
+    TsugiEngine,
 };
 
 const MAX_SESSION_TURNS: usize = 5;
@@ -27,7 +28,21 @@ pub struct ReplSession {
 
 impl ReplSession {
     pub fn new(repo_path: PathBuf, engine: TsugiEngine) -> Self {
-        if let Ok(Some(endpoint)) = crate::spinner::with_spinner(
+        if tsugi_core::engine::should_prefer_openai_over_local_daemon(engine.config()) {
+            if let Some(ref base) = engine.config().openai_api_base {
+                let model = engine
+                    .config()
+                    .openai_model
+                    .as_deref()
+                    .unwrap_or("default");
+                println!(
+                    "  {} Using OpenAI-compatible endpoint {} ({})",
+                    "⚡".cyan(),
+                    base.dimmed(),
+                    model.cyan()
+                );
+            }
+        } else if let Ok(Some(endpoint)) = crate::spinner::with_spinner(
             true,
             "Warming local AI daemon...",
             || tsugi_core::daemon::ensure_daemon_ready(engine.config()),
@@ -125,9 +140,18 @@ impl ReplSession {
                     continue;
                 }
                 "undo" => {
+                    let pushed_last = self
+                        .engine
+                        .history(Some(&self.repo_path.to_string_lossy()), 1)
+                        .ok()
+                        .and_then(|ops| ops.into_iter().next())
+                        .is_some_and(|op| op.commands_executed.contains("git push"));
                     match self.engine.undo(&self.repo_path) {
                         Ok(Some(snap)) => {
                             println!("  {} Restored repository to pre-fix state ({})", "✔".green().bold(), snap.head_sha[..7.min(snap.head_sha.len())].yellow());
+                            if pushed_last {
+                                println!("  {} Note: local branches/files were restored, but remote `git push` changes must be reverted separately if needed.", "⚠".yellow());
+                            }
                         }
                         Ok(None) => println!("  {} No snapshots available to restore.", "ℹ".cyan()),
                         Err(e) => eprintln!("  {} Undo failed: {}", "✖".red(), e),
@@ -168,11 +192,10 @@ impl ReplSession {
     }
 
     fn handle_turn(&mut self, query: &str) -> Result<()> {
-        let mut effective_query = query.to_string();
         let history: Vec<SessionTurn> = self.turns.iter().cloned().collect();
+        let mut outcome_note_prefix: Option<String> = None;
         let mut plan_outcome = crate::spinner::with_spinner(true, "Thinking...", || {
-            self.engine
-                .plan_agentic(&self.repo_path, &effective_query, &history)
+            self.engine.plan_agentic(&self.repo_path, query, &history)
         })?;
 
         if let AgentPlanOutcome::ClarificationNeeded { question, .. } = plan_outcome {
@@ -181,10 +204,18 @@ impl ReplSession {
             io::stdout().flush().ok();
             let mut clar_ans = String::new();
             io::stdin().read_line(&mut clar_ans)?;
-            effective_query = format!("{} (Clarification: {})", effective_query, clar_ans.trim());
+            let clar = ClarificationContext {
+                question: question.clone(),
+                answer: clar_ans.trim().to_string(),
+            };
+            outcome_note_prefix = Some(format!("clarified: {}", clar.answer));
             plan_outcome = crate::spinner::with_spinner(true, "Thinking...", || {
-                self.engine
-                    .plan_agentic(&self.repo_path, &effective_query, &history)
+                self.engine.plan_agentic_after_clarification(
+                    &self.repo_path,
+                    query,
+                    &clar,
+                    &history,
+                )
             })?;
         }
 
@@ -224,10 +255,10 @@ impl ReplSession {
                 if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
                     println!("\n{}", "─── Executing ─────────────────────────────".dimmed());
                     let observer = TerminalObserver::new(true);
-                    match self.engine.execute_with_recovery(&self.repo_path, &plan, &effective_query, &observer) {
+                    match self.engine.execute_with_recovery(&self.repo_path, &plan, query, &observer) {
                         Ok(RecoveryExecutionOutcome::Completed { executed_commands, .. }) => {
                             println!("\n  {} Resolution complete ({} steps executed)!", "✔".green().bold(), executed_commands.len());
-                            self.record_turn(&effective_query, &plan.root_cause, true, executed_commands, None);
+                            self.record_turn(query, &plan.root_cause, true, executed_commands, outcome_note_prefix);
                         }
                         Ok(RecoveryExecutionOutcome::Recovered { recovery_plan, recovery_commands, .. }) => {
                             println!(
@@ -237,7 +268,7 @@ impl ReplSession {
                                 recovery_commands.len()
                             );
                             self.record_turn(
-                                &effective_query,
+                                query,
                                 &recovery_plan.root_cause,
                                 true,
                                 recovery_commands,
@@ -247,7 +278,7 @@ impl ReplSession {
                         Ok(RecoveryExecutionOutcome::FailedWithSnapshot { executed_commands, failed_cmd, error, .. }) => {
                             eprintln!("\n  {} Step `{failed_cmd}` failed: {error} (type `undo` to restore)", "✖".red().bold());
                             self.record_turn(
-                                &effective_query,
+                                query,
                                 &plan.root_cause,
                                 false,
                                 executed_commands,
@@ -257,7 +288,7 @@ impl ReplSession {
                         Err(e) => {
                             eprintln!("\n  {} Execution error: {}", "✖".red().bold(), e);
                             self.record_turn(
-                                &effective_query,
+                                query,
                                 &plan.root_cause,
                                 false,
                                 Vec::new(),
@@ -267,8 +298,25 @@ impl ReplSession {
                     }
                 } else {
                     println!("  {} Execution skipped.", "✖".dimmed());
-                    self.record_turn(&effective_query, &plan.root_cause, false, Vec::new(), Some("skipped by user".to_string()));
+                    self.record_turn(query, &plan.root_cause, false, Vec::new(), Some("skipped by user".to_string()));
                 }
+            }
+            AgentPlanOutcome::Reply { reply, observations, .. } => {
+                if !observations.is_empty() {
+                    println!(
+                        "  {} Agent gathered {} read-only inspection observation(s).",
+                        "🔎".cyan(),
+                        observations.len()
+                    );
+                }
+                println!("\n  {} {}\n", "💬".cyan(), reply);
+                self.record_turn(
+                    query,
+                    &reply,
+                    false,
+                    Vec::new(),
+                    outcome_note_prefix.or_else(|| Some("direct reply".to_string())),
+                );
             }
             AgentPlanOutcome::ResolveConflicts { files, .. } => {
                 let state = self.engine.probe(&self.repo_path)?;
@@ -281,15 +329,15 @@ impl ReplSession {
                     false,
                 )?;
                 self.record_turn(
-                    &effective_query,
+                    query,
                     &format!("Resolved {resolved} conflicted file(s)"),
                     resolved > 0,
                     vec!["3-way AI conflict synthesis".to_string()],
-                    None,
+                    outcome_note_prefix,
                 );
             }
-            AgentPlanOutcome::ClarificationNeeded { .. } => {
-                println!("  {} Unable to finalize after clarification.", "✖".dimmed());
+            AgentPlanOutcome::ClarificationNeeded { question, .. } => {
+                println!("  {} Clarification still unresolved: {}", "✖".yellow(), question);
             }
             AgentPlanOutcome::SetupNeeded => {
                 formatter::print_setup_needed();
