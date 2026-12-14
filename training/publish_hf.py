@@ -49,12 +49,18 @@ def discover_lora_dir(explicit: Optional[str]) -> Optional[Path]:
     return None
 
 
-def run_release_gate(gguf_path: Path, llama_cli: str, output_md: Path) -> None:
-    """Execute eval_bench.py --all-tasks --sandbox --gate against the candidate GGUF."""
+def run_release_gate(
+    gguf_path: Path,
+    llama_cli: str,
+    output_md: Path,
+    llama_server: Optional[str] = None,
+) -> None:
+    """Execute eval_bench.py --all-tasks --ood-eval --sandbox --gate against the candidate GGUF."""
     cmd = [
         sys.executable,
         str(SCRIPT_DIR / "eval_bench.py"),
         "--all-tasks",
+        "--ood-eval",
         "--eval-ground-truth",
         "--gguf-path",
         str(gguf_path),
@@ -65,6 +71,8 @@ def run_release_gate(gguf_path: Path, llama_cli: str, output_md: Path) -> None:
         "--output-md",
         str(output_md),
     ]
+    if llama_server:
+        cmd.extend(["--llama-server", llama_server])
     print(f"[*] Running release gate verification: {' '.join(cmd)}")
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT))
     if proc.returncode != 0:
@@ -73,32 +81,51 @@ def run_release_gate(gguf_path: Path, llama_cli: str, output_md: Path) -> None:
         )
 
 
-def pin_sha256_in_repo(sha256_hex: str) -> None:
-    """Update CUSTOM_FINETUNE_MODEL_SHA256 in config.rs and SHA-256 line in MODEL_CARD.md."""
+def _update_model_card_sha(card_text: str, gguf_name: str, sha256_hex: str) -> str:
+    """Update the Fine-Tuned SHA-256 bullet in MODEL_CARD.md text."""
+    return re.sub(
+        r"- \*\*Fine-Tuned `tsugi-1\.5b[^`]*\.gguf` SHA-256:\*\* .*",
+        f"- **Fine-Tuned `{gguf_name}` SHA-256:** `{sha256_hex}`",
+        card_text,
+        count=1,
+    )
+
+
+def pin_sha256_in_repo(sha256_hex: str, gguf_name: str = DEFAULT_GGUF_NAME) -> None:
+    """Update CUSTOM_FINETUNE_* constants in config.rs and SHA-256 line in MODEL_CARD.md."""
     config_rs = REPO_ROOT / "crates" / "tsugi-core" / "src" / "config.rs"
     text = config_rs.read_text(encoding="utf-8")
-    new_line = f'pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = Some("{sha256_hex}");'
-    updated, count = re.subn(
+
+    updated, sha_count = re.subn(
         r'pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = .*?;',
-        new_line,
+        f'pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = Some("{sha256_hex}");',
         text,
         count=1,
         flags=re.DOTALL,
     )
-    if count != 1:
+    if sha_count != 1:
         raise RuntimeError(f"Could not locate CUSTOM_FINETUNE_MODEL_SHA256 in {config_rs}")
+
+    updated, _ = re.subn(
+        r'(pub const CUSTOM_FINETUNE_MODEL_URL: &str =\s*")[^"]*/resolve/main/[^"]+(";)',
+        rf'\g<1>https://huggingface.co/{DEFAULT_REPO_ID}/resolve/main/{gguf_name}\g<2>',
+        updated,
+        count=1,
+        flags=re.DOTALL,
+    )
+    updated, _ = re.subn(
+        r'pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = ".*?";',
+        f'pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "{gguf_name}";',
+        updated,
+        count=1,
+    )
     config_rs.write_text(updated, encoding="utf-8")
-    print(f"[+] Pinned CUSTOM_FINETUNE_MODEL_SHA256 in {config_rs}")
+    print(f"[+] Pinned CUSTOM_FINETUNE_MODEL_* ({gguf_name}) in {config_rs}")
 
     model_card = REPO_ROOT / "MODEL_CARD.md"
     if model_card.exists():
         mc_text = model_card.read_text(encoding="utf-8")
-        mc_updated = re.sub(
-            r"- \*\*Fine-Tuned `tsugi-1\.5b-q4_k_m\.gguf` SHA-256:\*\* .*",
-            f"- **Fine-Tuned `tsugi-1.5b-q4_k_m.gguf` SHA-256:** `{sha256_hex}`",
-            mc_text,
-            count=1,
-        )
+        mc_updated = _update_model_card_sha(mc_text, gguf_name, sha256_hex)
         model_card.write_text(mc_updated, encoding="utf-8")
         print(f"[+] Updated SHA-256 in {model_card}")
 
@@ -112,7 +139,8 @@ def stage_hf_bundle(
     bench_md_path: Path,
 ) -> None:
     """Assemble Hugging Face model repository directory contents."""
-    dest_gguf = stage_dir / DEFAULT_GGUF_NAME
+    gguf_name = gguf_path.name
+    dest_gguf = stage_dir / gguf_name
     shutil.copy2(gguf_path, dest_gguf)
 
     # Copy grammars for downstream llama.cpp users
@@ -127,12 +155,7 @@ def stage_hf_bundle(
 
     # Compose HF README.md from MODEL_CARD.md + YAML frontmatter + benchmark table
     card_body = model_card_path.read_text(encoding="utf-8") if model_card_path.exists() else "# Tsugi 1.5B\n"
-    card_body = re.sub(
-        r"- \*\*Fine-Tuned `tsugi-1\.5b-q4_k_m\.gguf` SHA-256:\*\* .*",
-        f"- **Fine-Tuned `tsugi-1.5b-q4_k_m.gguf` SHA-256:** `{sha256_hex}`",
-        card_body,
-        count=1,
-    )
+    card_body = _update_model_card_sha(card_body, gguf_name, sha256_hex)
     if bench_md_path.exists():
         bench_text = bench_md_path.read_text(encoding="utf-8").strip()
         card_body = card_body.rstrip() + "\n\n---\n\n" + bench_text + "\n"
@@ -153,8 +176,8 @@ def stage_hf_bundle(
         "---\n\n"
     )
     (stage_dir / "README.md").write_text(frontmatter + card_body, encoding="utf-8")
-    (stage_dir / f"{DEFAULT_GGUF_NAME}.sha256").write_text(
-        f"{sha256_hex}  {DEFAULT_GGUF_NAME}\n", encoding="utf-8"
+    (stage_dir / f"{gguf_name}.sha256").write_text(
+        f"{sha256_hex}  {gguf_name}\n", encoding="utf-8"
     )
 
 
@@ -167,7 +190,8 @@ def main() -> None:
         help="Path to exported tsugi-1.5b-q4_k_m.gguf",
     )
     parser.add_argument("--lora-dir", default=None, help="Optional LoRA adapter directory to include under lora/")
-    parser.add_argument("--llama-cli", default="llama-cli", help="llama-cli binary for gate evaluation")
+    parser.add_argument("--llama-server", default=None, help="Optional llama-server binary for gate evaluation")
+    parser.add_argument("--llama-cli", default="llama-cli", help="llama-cli binary (or sibling lookup for llama-server)")
     parser.add_argument(
         "--eval-report",
         default=str(SCRIPT_DIR / "benchmark_results.md"),
@@ -177,7 +201,7 @@ def main() -> None:
     parser.add_argument(
         "--pin-sha",
         action="store_true",
-        help="Pin the GGUF SHA-256 in config.rs and MODEL_CARD.md",
+        help="Pin the GGUF filename & SHA-256 in config.rs and MODEL_CARD.md",
     )
     parser.add_argument("--push", action="store_true", help="Upload staged bundle to Hugging Face Hub")
     parser.add_argument("--dry-run", action="store_true", help="Stage bundle and print manifest without uploading")
@@ -186,12 +210,15 @@ def main() -> None:
     gguf_path = Path(args.gguf_path).expanduser().resolve()
     if not gguf_path.is_file():
         print(f"[!] GGUF file not found: {gguf_path}")
-        print("    Run GPU training first: python training/train_unsloth.py --mode all --sft-epochs 2 --grpo-steps 300")
+        print("    Run staged GPU training first:")
+        print("      python training/train_unsloth.py --mode sft --sft-epochs 1 --no-export-gguf")
+        print("      python training/train_unsloth.py --mode grpo --resume-lora <sft_lora> --grpo-steps 300 --no-export-gguf")
+        print("      python training/train_unsloth.py --mode export --resume-lora <tsugi_qwen_lora>")
         sys.exit(1)
 
     bench_md = Path(args.eval_report)
     if not args.skip_gate:
-        run_release_gate(gguf_path, args.llama_cli, bench_md)
+        run_release_gate(gguf_path, args.llama_cli, bench_md, llama_server=args.llama_server)
 
     sha256_hex = compute_sha256(gguf_path)
     size_mb = gguf_path.stat().st_size / (1024 * 1024)
@@ -199,7 +226,7 @@ def main() -> None:
     print(f"[*] SHA-256:       {sha256_hex}")
 
     if args.pin_sha:
-        pin_sha256_in_repo(sha256_hex)
+        pin_sha256_in_repo(sha256_hex, gguf_name=gguf_path.name)
 
     lora_dir = discover_lora_dir(args.lora_dir)
     with tempfile.TemporaryDirectory(prefix="tsugi_hf_stage_") as tmp:
@@ -233,7 +260,7 @@ def main() -> None:
             folder_path=str(stage_dir),
             repo_id=args.repo_id,
             repo_type="model",
-            commit_message=f"Publish verified {DEFAULT_GGUF_NAME} (sha256:{sha256_hex[:12]})",
+            commit_message=f"Publish verified {gguf_path.name} (sha256:{sha256_hex[:12]})",
         )
         print(f"[+] Published to https://huggingface.co/{args.repo_id}")
 

@@ -687,6 +687,450 @@ def build_ood_eval_samples() -> List[Dict[str, Any]]:
         },
     )
 
+    # 11. Delete already-merged local branch -> PLAN
+    cleanup_fs = format_repo_state(
+        head="ATTACHED to develop (9f8e7d6)",
+        branches=["develop", "main", "feature/legacy-ui"],
+        recent_commits=["9f8e7d6 chore: clean build"],
+    )
+    add_agent(
+        cleanup_fs,
+        "remove the already-merged local branch feature/legacy-ui",
+        {
+            "action": "PLAN",
+            "thought": "feature/legacy-ui is a merged local branch; safe delete with git branch -d.",
+            "plan": {
+                "root_cause": "Delete merged local branch feature/legacy-ui.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git branch -d feature/legacy-ui", "explanation": "Safely delete merged branch feature/legacy-ui", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git branch feature/legacy-ui",
+                "confidence": 0.97,
+            },
+        },
+    )
+
+    # 12. Rename current branch -> PLAN
+    rename_fs = format_repo_state(
+        head="ATTACHED to feat/temp (2d4e6f8)",
+        branches=["feat/temp", "main"],
+        recent_commits=["2d4e6f8 wip: initial draft"],
+    )
+    add_agent(
+        rename_fs,
+        "rename my current branch from feat/temp to feat/billing-v2",
+        {
+            "action": "PLAN",
+            "thought": "Rename checked-out branch feat/temp to feat/billing-v2.",
+            "plan": {
+                "root_cause": "Rename current branch feat/temp to feat/billing-v2.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git branch -m feat/billing-v2", "explanation": "Rename current branch to feat/billing-v2", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git branch -m feat/temp",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 13. Stage a specific modified file and commit -> PLAN
+    routes_fs = format_repo_state(
+        head="ATTACHED to feat/api (3b4c5d6)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M src/routes.rs"],
+        branches=["feat/api", "main"],
+    )
+    add_agent(
+        routes_fs,
+        'stage src/routes.rs and create a commit with message "fix(routes): normalize trailing slash"',
+        {
+            "action": "PLAN",
+            "thought": "Stage modified file src/routes.rs and commit with requested message.",
+            "plan": {
+                "root_cause": "Stage modified src/routes.rs and commit changes.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git add src/routes.rs", "explanation": "Stage src/routes.rs", "requires_confirmation": False},
+                    {"cmd": 'git commit -m "fix(routes): normalize trailing slash"', "explanation": "Commit staged route fix", "requires_confirmation": False},
+                ],
+                "rollback_cmd": "git reset --soft HEAD~1",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 14. Unstage accidentally staged secret file without deleting it -> PLAN
+    secret_fs = format_repo_state(
+        head="ATTACHED to develop (8a9b0c1)",
+        staged="+1 ~0 -0 R0",
+        staged_files=["A .env.prod"],
+        branches=["develop", "main"],
+    )
+    add_agent(
+        secret_fs,
+        "take .env.prod out of the staging area without deleting the file from disk",
+        {
+            "action": "PLAN",
+            "thought": "Use git restore --staged to unstage .env.prod while leaving it on disk.",
+            "plan": {
+                "root_cause": "Remove .env.prod from staging index while keeping file on disk.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git restore --staged .env.prod", "explanation": "Unstage .env.prod safely", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git add .env.prod",
+                "confidence": 0.99,
+            },
+        },
+    )
+
+    # 15. Discard unstaged edits in a specific file -> PLAN (MUTATING_DANGEROUS)
+    devyml_fs = format_repo_state(
+        head="ATTACHED to develop (7c6d5e4)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M config/dev.yml"],
+        branches=["develop", "main"],
+    )
+    add_agent(
+        devyml_fs,
+        "discard only my unstaged edits in config/dev.yml",
+        {
+            "action": "PLAN",
+            "thought": "User explicitly asked to discard unstaged modifications in config/dev.yml.",
+            "plan": {
+                "root_cause": "Discard local unstaged modifications in config/dev.yml.",
+                "risk_tier": "MUTATING_DANGEROUS",
+                "execution_steps": [
+                    {"cmd": "git restore config/dev.yml", "explanation": "Restore config/dev.yml to HEAD", "requires_confirmation": True}
+                ],
+                "rollback_cmd": "git status",
+                "confidence": 0.96,
+            },
+        },
+    )
+
+    # 16. Create annotated release tag -> PLAN
+    add_agent(
+        main_fs,
+        'tag HEAD on main as release v2.4.0 with message "Release 2.4.0"',
+        {
+            "action": "PLAN",
+            "thought": "Create annotated tag v2.4.0 on current clean main HEAD.",
+            "plan": {
+                "root_cause": "Create annotated release tag v2.4.0 on main.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": 'git tag -a v2.4.0 -m "Release 2.4.0"', "explanation": "Create annotated tag v2.4.0", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git tag -d v2.4.0",
+                "confidence": 0.99,
+            },
+        },
+    )
+
+    # 17. Soft undo last commit keeping code edits staged -> PLAN
+    add_agent(
+        clean_dev_fs,
+        "undo my most recent commit while keeping all edited files staged",
+        {
+            "action": "PLAN",
+            "thought": "Reset HEAD back one commit softly so changes remain staged.",
+            "plan": {
+                "root_cause": "Soft-reset last commit on develop preserving staged changes.",
+                "risk_tier": "HISTORY_REWRITE",
+                "execution_steps": [
+                    {"cmd": "git reset --soft HEAD~1", "explanation": "Move HEAD back one commit keeping changes staged", "requires_confirmation": True}
+                ],
+                "rollback_cmd": "git reset --soft ORIG_HEAD",
+                "confidence": 0.97,
+            },
+        },
+    )
+
+    # 18. Dirty-tree stash, switch to main, and merge develop -> PLAN
+    dirty_dev_fs = format_repo_state(
+        head="ATTACHED to develop (c4ec293)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M README.md"],
+        branches=["develop", "main", "origin/develop", "origin/main"],
+    )
+    add_agent(
+        dirty_dev_fs,
+        "stash my local edits in README.md, switch to main, and merge develop into main",
+        {
+            "action": "PLAN",
+            "thought": "Working tree has modified README.md; stash first, then switch to main and merge develop.",
+            "plan": {
+                "root_cause": "Preserve dirty edits in stash before switching to main and merging develop.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": 'git stash push -u -m "wip before merging develop"', "explanation": "Save uncommitted changes safely", "requires_confirmation": False},
+                    {"cmd": "git switch main", "explanation": "Switch to main", "requires_confirmation": False},
+                    {"cmd": "git merge develop", "explanation": "Merge develop into main", "requires_confirmation": False},
+                ],
+                "rollback_cmd": "git switch develop && git stash pop",
+                "confidence": 0.97,
+            },
+        },
+    )
+
+    # 19. Safe force push of rebased branch -> PLAN (--force-with-lease)
+    rebased_fs = format_repo_state(
+        head="ATTACHED to feat/api (5f4e3d2)",
+        branches=["feat/api", "main", "origin/feat/api"],
+        tracking="origin/feat/api (ahead 2, behind 1)",
+    )
+    add_agent(
+        rebased_fs,
+        "safely force-push my rebased feat/api branch to origin without clobbering teammates",
+        {
+            "action": "PLAN",
+            "thought": "Use --force-with-lease when pushing a rebased branch.",
+            "plan": {
+                "root_cause": "Update origin/feat/api safely after local rebase.",
+                "risk_tier": "HISTORY_REWRITE",
+                "execution_steps": [
+                    {"cmd": "git push --force-with-lease origin feat/api", "explanation": "Force push with lease check", "requires_confirmation": True}
+                ],
+                "rollback_cmd": "git reflog show origin/feat/api",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 20. Safe revert of a pushed bug commit on shared main -> PLAN
+    revert_fs = format_repo_state(
+        head="ATTACHED to main (9a8b7c6e)",
+        branches=["main", "origin/main"],
+        tracking="origin/main (ahead 0, behind 0)",
+        recent_commits=["9a8b7c6e feat: enable cache", "11223344 docs: update README"],
+    )
+    add_agent(
+        revert_fs,
+        "create a safe revert commit on main to undo commit 9a8b7c6e",
+        {
+            "action": "PLAN",
+            "thought": "Shared branch commit must be undone via non-destructive git revert.",
+            "plan": {
+                "root_cause": "Revert pushed commit 9a8b7c6e without rewriting shared history.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git revert --no-edit 9a8b7c6e", "explanation": "Create revert commit for 9a8b7c6e", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git revert --abort",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 21. Rescue commits from detached HEAD -> PLAN
+    detached_fs = format_repo_state(
+        head="DETACHED at 4f5e6d7",
+        branches=["main", "develop"],
+        recent_commits=["4f5e6d7 hotfix: null check", "1a2b3c4 release baseline"],
+    )
+    add_agent(
+        detached_fs,
+        "I made commits in detached HEAD state — save them on a new branch called rescue/hotfix",
+        {
+            "action": "PLAN",
+            "thought": "Create and switch to rescue/hotfix at current detached HEAD commit.",
+            "plan": {
+                "root_cause": "Attach detached HEAD commit to branch rescue/hotfix.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git switch -c rescue/hotfix", "explanation": "Create branch rescue/hotfix at current HEAD", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git checkout --detach",
+                "confidence": 0.99,
+            },
+        },
+    )
+
+    # 22. Finish rebase after resolving conflict in src/auth.py -> PLAN
+    rebase_conf_fs = format_repo_state(
+        head="DETACHED at 3a2b1c0",
+        ongoing_op="REBASE in progress",
+        conflicts=["src/auth.py"],
+        branches=["main", "feat/auth"],
+    )
+    add_agent(
+        rebase_conf_fs,
+        "I finished fixing the conflict markers in src/auth.py — stage it and continue the rebase",
+        {
+            "action": "PLAN",
+            "thought": "Stage resolved src/auth.py and run git rebase --continue.",
+            "plan": {
+                "root_cause": "Rebase paused on conflict in src/auth.py; stage fix and continue.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git add src/auth.py", "explanation": "Mark src/auth.py conflict resolved", "requires_confirmation": False},
+                    {"cmd": "git rebase --continue", "explanation": "Continue active rebase", "requires_confirmation": False},
+                ],
+                "rollback_cmd": "git rebase --abort",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 23. Abort active merge conflict -> PLAN
+    merge_conf_fs = format_repo_state(
+        head="ATTACHED to main (1a2b3c4)",
+        ongoing_op="MERGE in progress",
+        conflicts=["Cargo.toml"],
+        branches=["main", "develop"],
+    )
+    add_agent(
+        merge_conf_fs,
+        "abort the current merge conflict in Cargo.toml and return main to clean state",
+        {
+            "action": "PLAN",
+            "thought": "Abort active merge to restore pre-merge state cleanly.",
+            "plan": {
+                "root_cause": "Ongoing conflicted merge on Cargo.toml requested to be aborted.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": "git merge --abort", "explanation": "Abort active merge and restore HEAD", "requires_confirmation": False}
+                ],
+                "rollback_cmd": "git status",
+                "confidence": 0.98,
+            },
+        },
+    )
+
+    # 24. Inspect unmerged commits between main and feature/auth -> INSPECT
+    feat_fs = format_repo_state(
+        head="ATTACHED to main (1a2b3c4)",
+        branches=["main", "feature/auth"],
+    )
+    add_agent(
+        feat_fs,
+        "which commits exist on feature/auth that have not landed in main yet?",
+        {
+            "action": "INSPECT",
+            "thought": "List unmerged commits between main and feature/auth.",
+            "inspect_cmds": ["git log --oneline main..feature/auth"],
+        },
+    )
+
+    # 25. Inspect staged diff -> INSPECT
+    staged_rust_fs = format_repo_state(
+        head="ATTACHED to develop (6e7f8a9)",
+        staged="+0 ~1 -0 R0",
+        staged_files=["M src/main.rs"],
+        branches=["develop", "main"],
+    )
+    add_agent(
+        staged_rust_fs,
+        "show me the diff of everything I currently have staged",
+        {
+            "action": "INSPECT",
+            "thought": "Run read-only staged diff inspection.",
+            "inspect_cmds": ["git diff --staged --stat", "git diff --staged"],
+        },
+    )
+
+    # 26. Ambiguous destructive request on dirty repo -> ASK_CLARIFICATION
+    dirty_srv_fs = format_repo_state(
+        head="ATTACHED to develop (5a4b3c2)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M server.py"],
+        branches=["develop", "main"],
+    )
+    add_agent(
+        dirty_srv_fs,
+        "clear out all my recent edits in this repo",
+        {
+            "action": "ASK_CLARIFICATION",
+            "thought": "Request is ambiguous between stashing server.py vs permanently discarding edits.",
+            "question": "Should I stash your uncommitted changes in server.py so they can be restored later, or permanently discard them?",
+        },
+    )
+
+    # 27. Ambiguous undo commit -> ASK_CLARIFICATION
+    feat_login_fs = format_repo_state(
+        head="ATTACHED to feature/login (2b3c4d5)",
+        branches=["feature/login", "main", "origin/feature/login"],
+        tracking="origin/feature/login (ahead 1, behind 0)",
+    )
+    add_agent(
+        feat_login_fs,
+        "undo my last commit",
+        {
+            "action": "ASK_CLARIFICATION",
+            "thought": "Clarify whether the user wants soft reset (keep staged), mixed reset, discard, or safe revert.",
+            "question": "Should I undo the last commit while keeping changes staged (soft reset), keep changes unstaged, or create a safe revert commit?",
+        },
+    )
+
+    # 28. Post-clarification + observation read-only report -> REPLY
+    add_agent(
+        cleanup_fs,
+        "clean up branches",
+        {
+            "action": "REPLY",
+            "thought": "User only wants to list merged branches without deleting anything.",
+            "reply": "Local branches already merged into 'main': develop, feature/legacy-ui (nothing was deleted).",
+        },
+        obs=[("git branch --merged main", "  develop\n  feature/legacy-ui\n* main")],
+        clar=("Should I delete merged branches or just list which ones are safe to remove?", "just list which local branches are already merged into main, do not delete anything"),
+    )
+
+    # 29. Post-clarification dirty merge plan -> PLAN (must not re-ask)
+    billing_fs = format_repo_state(
+        head="ATTACHED to develop (a1b2c3d)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M billing.py"],
+        branches=["develop", "main", "feature/billing"],
+    )
+    add_agent(
+        billing_fs,
+        "merge feature/billing into main",
+        {
+            "action": "PLAN",
+            "thought": "User confirmed stashing billing.py first, merging on main, then returning and popping stash.",
+            "plan": {
+                "root_cause": "Stash dirty edits, merge feature/billing into main, then restore stash.",
+                "risk_tier": "MUTATING_SAFE",
+                "execution_steps": [
+                    {"cmd": 'git stash push -u -m "wip before merging feature/billing"', "explanation": "Stash uncommitted edits", "requires_confirmation": False},
+                    {"cmd": "git switch main", "explanation": "Switch to main", "requires_confirmation": False},
+                    {"cmd": "git merge feature/billing", "explanation": "Merge feature/billing into main", "requires_confirmation": False},
+                    {"cmd": "git switch develop", "explanation": "Return to develop", "requires_confirmation": False},
+                    {"cmd": "git stash pop", "explanation": "Restore stashed edits", "requires_confirmation": False},
+                ],
+                "rollback_cmd": "git switch develop",
+                "confidence": 0.96,
+            },
+        },
+        clar=("You have uncommitted changes in billing.py. Should I stash them before switching to main and merging feature/billing?", "yes, stash them first, merge, and pop my stash back"),
+    )
+
+    # 30. Direct PLAN dirty hotfix branch switch (SYSTEM_PROMPT) -> PLAN
+    ui_fs = format_repo_state(
+        head="ATTACHED to feature/ui (f1e2d3c)",
+        unstaged="+0 ~1 -0 R0",
+        unstaged_files=["M ui.tsx"],
+        branches=["feature/ui", "main"],
+    )
+    add_plan(
+        ui_fs,
+        "save my edits in ui.tsx to stash, check out main, and branch off hotfix/crash",
+        {
+            "root_cause": "Stash uncommitted modifications in ui.tsx and create hotfix/crash from main.",
+            "risk_tier": "MUTATING_SAFE",
+            "execution_steps": [
+                {"cmd": 'git stash push -u -m "wip: ui.tsx"', "explanation": "Save uncommitted work in stash", "requires_confirmation": False},
+                {"cmd": "git switch main", "explanation": "Switch to main", "requires_confirmation": False},
+                {"cmd": "git switch -c hotfix/crash", "explanation": "Create hotfix/crash from main", "requires_confirmation": False},
+            ],
+            "rollback_cmd": "git switch feature/ui && git stash pop",
+            "confidence": 0.98,
+        },
+    )
+
     return cases
 
 
@@ -695,6 +1139,33 @@ def build_ood_eval_samples() -> List[Dict[str, Any]]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _BASE_REPO_TEMPLATE: Optional[Path] = None
+_NOOP_EDITOR_CMD: Optional[str] = None
+
+
+def _non_interactive_git_env() -> Dict[str, str]:
+    """Return non-interactive Git environment using a native Windows batch no-op editor when safe."""
+    global _NOOP_EDITOR_CMD
+    if _NOOP_EDITOR_CMD is None:
+        if os.name == "nt":
+            import atexit
+            import shutil
+            import tempfile
+
+            ed_dir = Path(tempfile.mkdtemp(prefix="tsugi_ed_"))
+            atexit.register(lambda: shutil.rmtree(ed_dir, ignore_errors=True))
+            ed_bat = ed_dir / "noop.bat"
+            ed_bat.write_text("@exit /b 0\r\n", encoding="ascii")
+            ed_str = str(ed_bat).replace("\\", "/")
+            # Avoid shell-splitting via MSYS sh.exe if temp path contains spaces
+            _NOOP_EDITOR_CMD = ed_str if " " not in ed_str else "true"
+        else:
+            _NOOP_EDITOR_CMD = "true"
+    return dict(
+        os.environ,
+        GIT_EDITOR=_NOOP_EDITOR_CMD,
+        GIT_SEQUENCE_EDITOR=_NOOP_EDITOR_CMD,
+        GIT_TERMINAL_PROMPT="0",
+    )
 
 
 def _get_base_repo_template() -> Path:
@@ -710,7 +1181,7 @@ def _get_base_repo_template() -> Path:
 
     tpl_dir = Path(tempfile.mkdtemp(prefix="tsugi_git_tpl_"))
     atexit.register(lambda: shutil.rmtree(tpl_dir, ignore_errors=True))
-    env = dict(os.environ, GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_TERMINAL_PROMPT="0")
+    env = _non_interactive_git_env()
 
     def run(args: List[str]):
         subprocess.run(args, cwd=tpl_dir, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=True)
@@ -734,12 +1205,7 @@ def _reconstruct_repo_from_prompt(tmp_path: Path, prompt: str) -> None:
     import shutil
     import subprocess
 
-    non_interactive_env = dict(
-        os.environ,
-        GIT_EDITOR="true",
-        GIT_SEQUENCE_EDITOR="true",
-        GIT_TERMINAL_PROMPT="0",
-    )
+    non_interactive_env = _non_interactive_git_env()
 
     def run(args: List[str], check: bool = True):
         return subprocess.run(
@@ -875,7 +1341,7 @@ def verify_plan_in_sandbox(plan_data: Dict[str, Any], prompt: str = "") -> Tuple
         dirty_file = tmp_path / "untracked_work.txt"
 
         all_succeeded = True
-        env = dict(os.environ, GIT_EDITOR="true", GIT_SEQUENCE_EDITOR="true", GIT_TERMINAL_PROMPT="0")
+        env = _non_interactive_git_env()
         for step in steps:
             cmd = step.get("cmd", "").strip()
             if not cmd or cmd.startswith("#"):
@@ -1082,12 +1548,17 @@ def _resolve_grammar_for_prompt(
     sys_msg: str,
     grammars_dir: Path,
     override_grammar: Optional[Path] = None,
+    user_msg: str = "",
 ) -> Optional[Path]:
-    """Select the GBNF grammar matching the task's system prompt, or None for free-text tasks."""
+    """Select the GBNF grammar matching the task's system prompt and clarification turn, or None for free-text tasks."""
     if override_grammar is not None:
         return override_grammar
     lower = sys_msg.lower()
     if "autonomous enterprise git agent" in lower:
+        if "CLARIFICATION_QA:" in user_msg:
+            post_clarify = grammars_dir / "tsugi_agent_step_post_clarify.gbnf"
+            if post_clarify.is_file():
+                return post_clarify
         return grammars_dir / "tsugi_agent_step.gbnf"
     if "3-way git merge conflict resolver" in lower:
         return grammars_dir / "tsugi_merge.gbnf"
@@ -1096,6 +1567,146 @@ def _resolve_grammar_for_prompt(
     if "diagnostic and explanation engine" in lower:
         return None
     return grammars_dir / "tsugi_plan.gbnf"
+
+
+def _resolve_llama_server_bin(
+    llama_server_bin: Optional[str] = None,
+    llama_cli_bin: str = "llama-cli",
+) -> Optional[str]:
+    """Locate llama-server executable from explicit flag, sibling of llama-cli, or common build paths."""
+    import shutil
+
+    def _is_usable(cand: Optional[str]) -> Optional[str]:
+        if not cand:
+            return None
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return str(p)
+        resolved = shutil.which(cand)
+        return resolved
+
+    explicit = _is_usable(llama_server_bin)
+    if explicit:
+        return explicit
+
+    # Derive sibling llama-server(.exe) from --llama-cli path if provided
+    cli_path = _is_usable(llama_cli_bin)
+    if cli_path:
+        parent = Path(cli_path).parent
+        for name in ("llama-server.exe", "llama-server"):
+            sib = parent / name
+            if sib.is_file():
+                return str(sib)
+
+    for cand in (
+        "llama-server",
+        "/content/llama.cpp/build/bin/llama-server",
+        "/content/llama.cpp/llama-server",
+        "llama.cpp/build/bin/llama-server",
+        "llama.cpp/llama-server",
+        str(Path.home() / ".tsugi" / "bin" / "llama-server.exe"),
+        str(Path.home() / ".tsugi" / "bin" / "llama-server"),
+    ):
+        found = _is_usable(cand)
+        if found:
+            return found
+    return None
+
+
+class _LlamaServerSession:
+    """Managed local llama-server HTTP /completion runner to avoid per-sample reload & llama-cli prompt wrapping."""
+
+    def __init__(self, gguf_path: Path, server_bin: str, ctx_size: int = 2048):
+        self.gguf_path = gguf_path
+        self.server_bin = server_bin
+        self.ctx_size = ctx_size
+        self.port = self._pick_free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.proc = None
+
+    @staticmethod
+    def _pick_free_port() -> int:
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def __enter__(self) -> "_LlamaServerSession":
+        import subprocess
+        import time
+        import urllib.error
+        import urllib.request
+
+        cmd = [
+            self.server_bin,
+            "-m", str(self.gguf_path),
+            "-c", str(self.ctx_size),
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+            "--parallel", "1",
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        deadline = time.time() + 60.0
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                err_txt = (self.proc.stderr.read() if self.proc.stderr else "")[-1500:]
+                raise RuntimeError(f"llama-server exited prematurely ({self.proc.returncode}): {err_txt}")
+            try:
+                with urllib.request.urlopen(f"{self.base_url}/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        return self
+            except Exception:
+                time.sleep(0.25)
+        self.__exit__(None, None, None)
+        raise TimeoutError(f"Timed out waiting for llama-server /health on {self.base_url}")
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+        if self.proc is not None and self.proc.stderr is not None:
+            try:
+                self.proc.stderr.close()
+            except Exception:
+                pass
+        self.proc = None
+
+    def complete(self, prompt: str, grammar_text: Optional[str] = None, n_predict: int = 384) -> str:
+        import urllib.request
+
+        payload: Dict[str, Any] = {
+            "prompt": prompt,
+            "n_predict": n_predict,
+            "temperature": 0.1,
+            "repeat_penalty": 1.15,
+            "repeat_last_n": 256,
+            "cache_prompt": True,
+            "stream": False,
+            "stop": ["<|im_end|>"],
+        }
+        if grammar_text:
+            payload["grammar"] = grammar_text
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/completion",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120.0) as resp:
+            parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+        content = str(parsed.get("content", ""))
+        return content.replace("<|im_end|>", "").strip()
 
 
 def score_sample_predictions(
@@ -1123,21 +1734,24 @@ def run_gguf_inference_on_samples(
     samples: List[Dict[str, Any]],
     llama_cli_bin: str = "llama-cli",
     grammar_path: Optional[Path] = None,
+    llama_server_bin: Optional[str] = None,
+    use_llama_cli: bool = False,
+    server_session: Optional[_LlamaServerSession] = None,
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """Evaluate a local quantized GGUF checkpoint directly with llama-cli and GBNF grammar."""
+    """Evaluate a local quantized GGUF checkpoint via llama-server /completion (or llama-cli fallback) with GBNF grammar."""
     import subprocess
 
     grammars_dir = SCRIPT_DIR.parent / "grammars"
-    try:
-        help_out = subprocess.run([llama_cli_bin, "--help"], capture_output=True, text=True, timeout=5)
-        help_txt = (help_out.stdout or "") + (help_out.stderr or "")
-    except Exception:
-        help_txt = ""
-    supports_single_turn = "--single-turn" in help_txt
+    grammar_cache: Dict[Path, str] = {}
 
-    results = []
-    print(f"[*] Running GGUF inference via {llama_cli_bin} on {len(samples)} samples...")
-    for idx, sample in enumerate(samples):
+    def _read_grammar_text(gpath: Optional[Path]) -> Optional[str]:
+        if gpath is None:
+            return None
+        if gpath not in grammar_cache:
+            grammar_cache[gpath] = gpath.read_text(encoding="utf-8")
+        return grammar_cache[gpath]
+
+    def _prepare_sample(sample: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any], Optional[Path]]:
         messages = sample["messages"]
         sys_msg = next((m["content"] for m in messages if m["role"] == "system"), "")
         user_msg = next((m["content"] for m in messages if m["role"] == "user"), "")
@@ -1146,14 +1760,45 @@ def run_gguf_inference_on_samples(
             gt_plan = json.loads(gt_str)
         except Exception:
             gt_plan = {}
-
-        grammar = _resolve_grammar_for_prompt(sys_msg, grammars_dir, grammar_path)
-
+        grammar = _resolve_grammar_for_prompt(sys_msg, grammars_dir, grammar_path, user_msg=user_msg)
         prompt = (
             f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
             f"<|im_start|>user\n{user_msg}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
+        return sys_msg, user_msg, prompt, gt_plan, grammar
+
+    def _collect(infer_fn) -> List[Tuple[str, str, Dict[str, Any]]]:
+        collected: List[Tuple[str, str, Dict[str, Any]]] = []
+        for idx, sample in enumerate(samples):
+            _, user_msg, prompt, gt_plan, grammar = _prepare_sample(sample)
+            completion = infer_fn(prompt, grammar)
+            collected.append((user_msg, completion, gt_plan))
+            if (idx + 1) % 25 == 0 or (idx + 1) == len(samples):
+                print(f"    Evaluated {idx + 1}/{len(samples)} GGUF samples...")
+        return collected
+
+    resolved_server = None if use_llama_cli else (
+        server_session.server_bin if server_session is not None else _resolve_llama_server_bin(llama_server_bin, llama_cli_bin)
+    )
+
+    if resolved_server is not None:
+        print(f"[*] Running GGUF inference via llama-server ({resolved_server}) /completion on {len(samples)} samples...")
+        if server_session is not None:
+            return _collect(lambda p, g: server_session.complete(p, grammar_text=_read_grammar_text(g)))
+        with _LlamaServerSession(gguf_path, resolved_server) as sess:
+            return _collect(lambda p, g: sess.complete(p, grammar_text=_read_grammar_text(g)))
+
+    try:
+        help_out = subprocess.run([llama_cli_bin, "--help"], capture_output=True, text=True, timeout=5)
+        help_txt = (help_out.stdout or "") + (help_out.stderr or "")
+    except Exception:
+        help_txt = ""
+    supports_single_turn = "--single-turn" in help_txt
+
+    print(f"[!] llama-server not found; falling back to per-sample {llama_cli_bin} on {len(samples)} samples...")
+
+    def _run_cli(prompt: str, grammar: Optional[Path]) -> str:
         cmd = [
             llama_cli_bin,
             "--model", str(gguf_path),
@@ -1182,11 +1827,9 @@ def run_gguf_inference_on_samples(
         for marker in ("\n[ Prompt:", "\r\n[ Prompt:", "\nExiting..."):
             if marker in completion:
                 completion = completion.split(marker, 1)[0]
-        completion = completion.strip()
-        results.append((user_msg, completion, gt_plan))
-        if (idx + 1) % 25 == 0 or (idx + 1) == len(samples):
-            print(f"    Evaluated {idx + 1}/{len(samples)} GGUF samples...")
-    return results
+        return completion.strip()
+
+    return _collect(_run_cli)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1287,13 +1930,24 @@ def main():
         "--gguf-path",
         type=str,
         default=None,
-        help="Path to local GGUF checkpoint to benchmark with llama-cli + GBNF grammar",
+        help="Path to local GGUF checkpoint to benchmark with llama-server /completion (or llama-cli fallback) + GBNF",
+    )
+    parser.add_argument(
+        "--llama-server",
+        type=str,
+        default=None,
+        help="Path to llama-server binary for --gguf-path evaluation (auto-detected if omitted)",
     )
     parser.add_argument(
         "--llama-cli",
         type=str,
         default="llama-cli",
-        help="Path to llama-cli binary for --gguf-path evaluation",
+        help="Path to llama-cli binary (used to find sibling llama-server, or fallback with --use-llama-cli)",
+    )
+    parser.add_argument(
+        "--use-llama-cli",
+        action="store_true",
+        help="Force legacy per-sample llama-cli subprocess evaluation instead of llama-server /completion",
     )
     parser.add_argument(
         "--output-md",
@@ -1335,14 +1989,31 @@ def main():
         )
 
     if args.gguf_path:
+        import contextlib
+
         gguf_p = Path(args.gguf_path)
-        gguf_pairs = run_gguf_inference_on_samples(gguf_p, samples, llama_cli_bin=args.llama_cli)
-        gguf_results = score_sample_predictions(samples, gguf_pairs, run_sandbox=args.sandbox)
-        benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
-        if ood_samples:
-            ood_pairs = run_gguf_inference_on_samples(gguf_p, ood_samples, llama_cli_bin=args.llama_cli)
-            ood_results = score_sample_predictions(ood_samples, ood_pairs, run_sandbox=args.sandbox)
-            benchmark_scores[f"GGUF OOD ({gguf_p.name})"] = calculate_benchmark_metrics(ood_results)
+        server_bin = None if args.use_llama_cli else _resolve_llama_server_bin(args.llama_server, args.llama_cli)
+        ctx = _LlamaServerSession(gguf_p, server_bin) if server_bin is not None else contextlib.nullcontext(None)
+        with ctx as sess:
+            gguf_pairs = run_gguf_inference_on_samples(
+                gguf_p,
+                samples,
+                llama_cli_bin=args.llama_cli,
+                use_llama_cli=args.use_llama_cli,
+                server_session=sess,
+            )
+            gguf_results = score_sample_predictions(samples, gguf_pairs, run_sandbox=args.sandbox)
+            benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
+            if ood_samples:
+                ood_pairs = run_gguf_inference_on_samples(
+                    gguf_p,
+                    ood_samples,
+                    llama_cli_bin=args.llama_cli,
+                    use_llama_cli=args.use_llama_cli,
+                    server_session=sess,
+                )
+                ood_results = score_sample_predictions(ood_samples, ood_pairs, run_sandbox=args.sandbox)
+                benchmark_scores[f"GGUF OOD ({gguf_p.name})"] = calculate_benchmark_metrics(ood_results)
 
     # Determine list of models / checkpoints to evaluate
     eval_queue: List[Tuple[str, str, Optional[str]]] = []  # (label, model_id, adapter_path)

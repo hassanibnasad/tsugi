@@ -1102,6 +1102,284 @@ def train_grpo(
     return trainer
 
 
+def _sha256_file(path: Path) -> str:
+    """Compute lowercase hexadecimal SHA-256 digest of a file."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _dequantize_and_merge_model(model, tokenizer, merged_hf_dir: Path) -> Path:
+    """Dequantize active 4-bit NF4 base weights in-memory, merge LoRA without FP16 base drift, and save HF weights."""
+    import torch
+    import torch.nn as nn
+
+    base_model = (
+        model.get_base_model()
+        if hasattr(model, "get_base_model")
+        else getattr(getattr(model, "base_model", model), "model", model)
+    )
+
+    dequantized = False
+    if hasattr(base_model, "dequantize") and (
+        getattr(base_model, "is_loaded_in_4bit", False)
+        or getattr(base_model, "quantization_method", None) is not None
+        or hasattr(getattr(base_model, "config", None), "quantization_config")
+    ):
+        try:
+            print("[*] Dequantizing active 4-bit NF4 base weights in memory (preventing FP16 merge drift)...")
+            base_model.dequantize()
+            dequantized = True
+        except Exception as exc:
+            print(f"[!] base_model.dequantize() raised ({exc}); trying recursive Linear4bit fallback...")
+
+    # Fallback sweep for any remaining bitsandbytes Linear4bit layers
+    try:
+        import bitsandbytes as bnb  # type: ignore
+
+        target_dtype = torch.float16
+        converted_layers = 0
+
+        def _replace_4bit(mod: nn.Module) -> None:
+            nonlocal converted_layers
+            for child_name, child in list(mod.named_children()):
+                if isinstance(child, bnb.nn.Linear4bit):
+                    qweight = child.weight
+                    deq_w = bnb.functional.dequantize_4bit(
+                        qweight.data,
+                        qweight.quant_state,
+                    ).to(target_dtype)
+                    has_bias = child.bias is not None
+                    linear = nn.Linear(
+                        deq_w.shape[1],
+                        deq_w.shape[0],
+                        bias=has_bias,
+                        dtype=target_dtype,
+                        device=deq_w.device,
+                    )
+                    with torch.no_grad():
+                        linear.weight.copy_(deq_w)
+                        if has_bias:
+                            linear.bias.copy_(child.bias.data.to(target_dtype))
+                    setattr(mod, child_name, linear)
+                    converted_layers += 1
+                else:
+                    _replace_4bit(child)
+
+        _replace_4bit(base_model)
+        if converted_layers > 0:
+            print(f"[*] Dequantized {converted_layers} remaining Linear4bit layer(s) to {target_dtype}.")
+            dequantized = True
+    except ImportError:
+        pass
+
+    for obj in (model, base_model):
+        for flag_attr in ("is_loaded_in_4bit", "is_loaded_in_8bit", "is_quantized"):
+            if hasattr(obj, flag_attr):
+                try:
+                    setattr(obj, flag_attr, False)
+                except Exception:
+                    pass
+        cfg = getattr(obj, "config", None)
+        if cfg is not None:
+            if hasattr(cfg, "quantization_config"):
+                try:
+                    delattr(cfg, "quantization_config")
+                except Exception:
+                    cfg.quantization_config = None
+            cfg.torch_dtype = torch.float16
+
+    if hasattr(model, "merge_and_unload"):
+        print("[*] Merging LoRA adapter weights into dequantized base weights (`merge_and_unload`)...")
+        merged_model = model.merge_and_unload()
+    else:
+        merged_model = model
+
+    try:
+        merged_model = merged_model.to(torch.float16)
+    except Exception:
+        pass
+
+    merged_cfg = getattr(merged_model, "config", None)
+    if merged_cfg is not None:
+        if hasattr(merged_cfg, "quantization_config"):
+            try:
+                delattr(merged_cfg, "quantization_config")
+            except Exception:
+                merged_cfg.quantization_config = None
+        merged_cfg.torch_dtype = torch.float16
+
+    merged_hf_dir.mkdir(parents=True, exist_ok=True)
+    save_params, _ = _accepted_params(merged_model.save_pretrained)
+    save_kwargs: Dict[str, Any] = {"safe_serialization": True}
+    if "save_original_format" in save_params:
+        save_kwargs["save_original_format"] = False
+    print(f"[*] Saving merged HF checkpoint to scratch dir: {merged_hf_dir} (dequantized={dequantized})...")
+    merged_model.save_pretrained(str(merged_hf_dir), **save_kwargs)
+    tokenizer.save_pretrained(str(merged_hf_dir))
+
+    # Strip any residual quantization_config from written config.json so convert_hf_to_gguf.py accepts it cleanly
+    cfg_json = merged_hf_dir / "config.json"
+    if cfg_json.is_file():
+        try:
+            raw_cfg = json.loads(cfg_json.read_text(encoding="utf-8"))
+            if "quantization_config" in raw_cfg or raw_cfg.get("torch_dtype") != "float16":
+                raw_cfg.pop("quantization_config", None)
+                raw_cfg["torch_dtype"] = "float16"
+                cfg_json.write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+        except Exception as exc:
+            print(f"[!] Warning: Could not clean merged config.json metadata: {exc}")
+
+    return merged_hf_dir
+
+
+def _find_or_prepare_llama_cpp(scratch_dir: Path, need_quantize: bool = True):
+    """Locate convert_hf_to_gguf.py and llama-quantize (cloning/building CPU llama.cpp on Linux/Colab if missing)."""
+    import subprocess
+
+    def _find_existing():
+        conv_cands = [
+            Path("/content/llama.cpp/convert_hf_to_gguf.py"),
+            Path.cwd() / "llama.cpp" / "convert_hf_to_gguf.py",
+            Path.home() / ".unsloth" / "llama.cpp" / "convert_hf_to_gguf.py",
+            scratch_dir / "llama.cpp" / "convert_hf_to_gguf.py",
+        ]
+        which_conv = shutil.which("convert_hf_to_gguf.py")
+        if which_conv:
+            conv_cands.insert(0, Path(which_conv))
+        conv = next((p for p in conv_cands if p.is_file()), None)
+
+        quant_cands = [
+            Path("/content/llama.cpp/build/bin/llama-quantize"),
+            Path("/content/llama.cpp/llama-quantize"),
+            Path.cwd() / "llama.cpp" / "build" / "bin" / "llama-quantize",
+            Path.cwd() / "llama.cpp" / "llama-quantize",
+            Path.home() / ".unsloth" / "llama.cpp" / "llama-quantize",
+            Path.home() / ".tsugi" / "bin" / "llama-quantize",
+            scratch_dir / "llama.cpp" / "build" / "bin" / "llama-quantize",
+        ]
+        which_q = shutil.which("llama-quantize")
+        if which_q:
+            quant_cands.insert(0, Path(which_q))
+        quant = next((p for p in quant_cands if p.is_file()), None)
+        return conv, quant
+
+    conv, quant = _find_existing()
+    if conv is not None and (not need_quantize or quant is not None):
+        return conv, quant
+
+    if os.name == "nt":
+        return conv, quant
+
+    # On Linux/Colab, reuse /content/llama.cpp when possible so eval_bench.py also finds llama-server
+    repo_dir = Path("/content/llama.cpp") if Path("/content").exists() else (scratch_dir / "llama.cpp")
+    if not (repo_dir / "convert_hf_to_gguf.py").is_file():
+        print(f"[*] Cloning llama.cpp into {repo_dir} for drift-free GGUF conversion...")
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(repo_dir)],
+            check=True,
+        )
+
+    try:
+        import gguf  # type: ignore  # noqa: F401
+    except ImportError:
+        print("[*] Installing gguf Python package for convert_hf_to_gguf.py...")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gguf"], check=True)
+
+    conv = repo_dir / "convert_hf_to_gguf.py"
+    quant = next(
+        (p for p in (repo_dir / "build" / "bin" / "llama-quantize", repo_dir / "llama-quantize") if p.is_file()),
+        None,
+    )
+    server = next(
+        (p for p in (repo_dir / "build" / "bin" / "llama-server", repo_dir / "llama-server") if p.is_file()),
+        None,
+    )
+    if (need_quantize and quant is None) or server is None:
+        print(f"[*] Building llama-quantize and llama-server in {repo_dir}/build (CPU build)...")
+        build_dir = repo_dir / "build"
+        subprocess.run(
+            ["cmake", "-B", str(build_dir), "-S", str(repo_dir), "-DBUILD_SHARED_LIBS=OFF"],
+            check=True,
+        )
+        subprocess.run(
+            ["cmake", "--build", str(build_dir), "--target", "llama-quantize", "llama-server", "-j"],
+            check=True,
+        )
+        quant = next(
+            (p for p in (build_dir / "bin" / "llama-quantize", repo_dir / "llama-quantize") if p.is_file()),
+            None,
+        )
+    return conv, quant
+
+
+def _export_dequantized_gguf(
+    model,
+    tokenizer,
+    local_scratch_dir: Path,
+    export_quant: str,
+) -> List[Tuple[Path, str]]:
+    """Export Q8_0 and/or Q4_K_M GGUF files from a dequantized 4-bit merge without FP16 base drift."""
+    import subprocess
+
+    merged_hf_dir = local_scratch_dir / "merged_hf"
+    _dequantize_and_merge_model(model, tokenizer, merged_hf_dir)
+
+    want_q8 = export_quant in ("q8_0", "both")
+    want_q4 = export_quant in ("q4_k_m", "both")
+
+    conv_py, quant_bin = _find_or_prepare_llama_cpp(local_scratch_dir, need_quantize=want_q4 or want_q8)
+    outputs: List[Tuple[Path, str]] = []
+
+    if conv_py is not None and (not want_q4 or quant_bin is not None):
+        if want_q8 and not want_q4 and quant_bin is None:
+            q8_out = local_scratch_dir / "tsugi-1.5b-q8_0.gguf"
+            print(f"[*] Converting dequantized merged HF model directly to Q8_0 GGUF: {q8_out}...")
+            subprocess.run(
+                [sys.executable, str(conv_py), str(merged_hf_dir), "--outfile", str(q8_out), "--outtype", "q8_0"],
+                check=True,
+            )
+            outputs.append((q8_out, "tsugi-1.5b-q8_0.gguf"))
+        else:
+            f16_gguf = local_scratch_dir / "tsugi-1.5b-f16.gguf"
+            print(f"[*] Converting dequantized merged HF model to intermediate F16 GGUF: {f16_gguf}...")
+            subprocess.run(
+                [sys.executable, str(conv_py), str(merged_hf_dir), "--outfile", str(f16_gguf), "--outtype", "f16"],
+                check=True,
+            )
+            if quant_bin is None:
+                raise RuntimeError("llama-quantize binary not found after building llama.cpp")
+            if want_q8:
+                q8_out = local_scratch_dir / "tsugi-1.5b-q8_0.gguf"
+                print(f"[*] Quantizing F16 GGUF -> Q8_0: {q8_out}...")
+                subprocess.run([str(quant_bin), str(f16_gguf), str(q8_out), "Q8_0"], check=True)
+                outputs.append((q8_out, "tsugi-1.5b-q8_0.gguf"))
+            if want_q4:
+                q4_out = local_scratch_dir / "tsugi-1.5b-q4_k_m.gguf"
+                print(f"[*] Quantizing F16 GGUF -> Q4_K_M: {q4_out}...")
+                subprocess.run([str(quant_bin), str(f16_gguf), str(q4_out), "Q4_K_M"], check=True)
+                outputs.append((q4_out, "tsugi-1.5b-q4_k_m.gguf"))
+            if f16_gguf.exists():
+                f16_gguf.unlink()
+        return outputs
+
+    # Fallback only if llama.cpp converter cannot run cleanly
+    print("[!] Warning: llama.cpp converter unavailable; falling back to Unsloth save_pretrained_gguf.")
+    q_method = "q8_0" if (want_q8 and not want_q4) else "q4_k_m"
+    local_export_path = local_scratch_dir / f"tsugi-1.5b-{q_method}"
+    model.save_pretrained_gguf(str(local_export_path), tokenizer, quantization_method=q_method)
+    produced = [
+        f for f in local_scratch_dir.rglob("*.gguf")
+        if f.is_file() and not f.name.endswith(".F16.gguf") and "f16" not in f.name.lower()
+    ]
+    if produced:
+        produced.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        outputs.append((produced[0], f"tsugi-1.5b-{q_method}.gguf"))
+    return outputs
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Main Pipeline
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1123,8 +1401,8 @@ def main():
     parser.add_argument(
         "--sft-epochs",
         type=int,
-        default=2,
-        help="Number of full training epochs for SFT stage",
+        default=1,
+        help="Number of full training epochs for SFT stage (default: 1; ~1,425 unpacked steps on 12k rows)",
     )
     parser.add_argument(
         "--grpo-steps",
@@ -1159,7 +1437,13 @@ def main():
         "--no-export-gguf",
         action="store_false",
         dest="export_gguf",
-        help="Skip GGUF export after training (useful for Stage 1 SFT Colab sessions)",
+        help="Skip GGUF export after training (recommended for Stage 1 SFT & Stage 2 GRPO Colab cells)",
+    )
+    parser.add_argument(
+        "--export-quant",
+        choices=["q8_0", "q4_k_m", "both"],
+        default="both",
+        help="Quantization format(s) to export from the dequantized merged checkpoint (default: both)",
     )
     args = parser.parse_args()
 
@@ -1273,15 +1557,11 @@ def main():
         model.save_pretrained(str(lora_save_path))
         tokenizer.save_pretrained(str(lora_save_path))
 
-    # 7. GGUF Export
+    # 7. GGUF Export (dequantized 4-bit merge -> Q8_0 / Q4_K_M via llama.cpp)
     if args.export_gguf:
         print(f"\n{'='*60}")
-        print("[*] Exporting model to GGUF format (Q4_K_M)...")
+        print(f"[*] Exporting dequantized merged model to GGUF ({args.export_quant})...")
         print(f"{'='*60}\n")
-
-        FastLanguageModel.for_inference(model)
-
-        gguf_output_name = "qwen2.5-coder-1.5b-instruct-q4_k_m"
 
         # Export to fast local scratch disk first to avoid Google Drive FUSE I/O bottleneck & quota errors
         if Path("/content").exists():
@@ -1292,52 +1572,38 @@ def main():
         if local_scratch_dir.exists():
             shutil.rmtree(local_scratch_dir, ignore_errors=True)
         local_scratch_dir.mkdir(parents=True, exist_ok=True)
-        local_export_path = local_scratch_dir / gguf_output_name
 
-        print(f"[*] Exporting intermediate FP16 & quantized GGUF to local scratch disk: {local_export_path}...")
-        print("    (Prevents 6.2 GB temporary FP16 safetensors/GGUF from choking Google Drive FUSE mount)")
-
-        model.save_pretrained_gguf(
-            str(local_export_path),
-            tokenizer,
-            quantization_method="q4_k_m",
+        exported_ggufs = _export_dequantized_gguf(
+            model=model,
+            tokenizer=tokenizer,
+            local_scratch_dir=local_scratch_dir,
+            export_quant=args.export_quant,
         )
 
-        # Locate produced final .gguf file(s) in scratch disk (search recursively)
-        produced_gguf_files = [f for f in local_scratch_dir.rglob("*.gguf") if f.is_file()]
-        # Filter out intermediate F16 files if quantized exists
-        quant_files = [f for f in produced_gguf_files if not f.name.endswith(".F16.gguf") and "f16" not in f.name.lower()]
-        if quant_files:
-            produced_gguf_files = quant_files
-
-        if not produced_gguf_files:
-            print(f"[!] Warning: No .gguf files found in {local_scratch_dir}")
+        if not exported_ggufs:
+            print(f"[!] Warning: No .gguf files produced in {local_scratch_dir}")
         else:
-            produced_gguf_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            gguf_file = produced_gguf_files[0]
-
             models_dir.mkdir(parents=True, exist_ok=True)
             local_user_models = Path.home() / ".tsugi" / "models"
             local_user_models.mkdir(parents=True, exist_ok=True)
             copy_to_local = local_user_models.resolve() != models_dir.resolve()
-            canonical_name = "tsugi-1.5b-q4_k_m.gguf"
 
-            file_mb = gguf_file.stat().st_size / (1024 * 1024)
-            hasher = hashlib.sha256()
-            with gguf_file.open("rb") as f:
-                for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
-                    hasher.update(chunk)
-            sha = hasher.hexdigest()
-            print(f"[*] SHA-256 ({gguf_file.name}): {sha}")
+            for gguf_file, canonical_name in exported_ggufs:
+                file_mb = gguf_file.stat().st_size / (1024 * 1024)
+                sha = _sha256_file(gguf_file)
+                print(f"[*] SHA-256 ({canonical_name}): {sha}")
 
-            dest = models_dir / canonical_name
-            print(f"[*] Copying final quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
-            shutil.copy2(gguf_file, dest)
-            print(f"[+] Persisted {dest.name} -> {models_dir}")
-            if copy_to_local:
-                local_dest = local_user_models / canonical_name
-                shutil.copy2(gguf_file, local_dest)
-                print(f"[+] Copied GGUF to local engine path: {local_dest}")
+                dest = models_dir / canonical_name
+                print(f"[*] Copying quantized GGUF ({file_mb:.1f} MB) to persistent storage: {dest}...")
+                shutil.copy2(gguf_file, dest)
+                print(f"[+] Persisted {dest.name} -> {models_dir}")
+                if copy_to_local:
+                    local_dest = local_user_models / canonical_name
+                    shutil.copy2(gguf_file, local_dest)
+                    print(f"[+] Copied GGUF to local engine path: {local_dest}")
+
+        # Clean up large intermediate HF shards while keeping final persisted copies intact
+        shutil.rmtree(local_scratch_dir, ignore_errors=True)
 
         print(f"\n[+] Training & GGUF export complete! Models saved in: {models_dir}")
         print("    Ready to test with: tsugi fix")
