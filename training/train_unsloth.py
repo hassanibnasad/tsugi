@@ -28,7 +28,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -426,14 +426,33 @@ def reward_state_context_alignment(prompts, completions, task_type=None, **kwarg
                         rewards.append(0.25)
                     continue
                 if action == "REPLY":
-                    r_txt = str(data.get("reply", "")).lower()
+                    r_raw = str(data.get("reply", ""))
+                    r_txt = r_raw.lower()
                     false_dirty = (not has_dirty_prompt) and (
                         "uncommitted" in r_txt
                         and "0 " not in r_txt
                         and "no uncommitted" not in r_txt
                         and "clean" not in r_txt
                     )
-                    rewards.append(-2.0 if false_dirty or not r_txt.strip() else 1.0)
+                    intent_m = re.search(r"USER_INTENT:\s*(.+)$", prompt_text, re.DOTALL)
+                    intent_txt = intent_m.group(1).lower() if intent_m else ""
+                    clar_qa_txt = prompt_text.split("CLARIFICATION_QA:", 1)[-1].lower() if has_clar_qa else ""
+                    is_cancelled = any(k in clar_qa_txt for k in ("never mind", "don't touch", "leave everything", "do not delete", "cancel"))
+                    mutating_intent = bool(re.search(
+                        r"\b(merge|switch|checkout|delete|remove|rename|commit|stage|unstage|stash|discard|restore|reset|revert|push|rebase|cherry-pick|tag|abort)\b",
+                        intent_txt,
+                    )) and not is_cancelled
+                    past_tense_exec_claim = bool(re.search(
+                        r"\b(switched|merged|deleted|removed|renamed|rebased|committed|staged|unstaged|stashed|discarded|restored|reset|reverted|pushed|cherry-picked|tagged|aborted)\b",
+                        r_txt,
+                    )) and not any(
+                        safe_phrase in r_txt
+                        for safe_phrase in ("already up to date", "nothing was", "leaving your repository unchanged", "cancelled", "never executed", "not ")
+                    )
+                    if false_dirty or not r_txt.strip() or (mutating_intent and past_tense_exec_claim):
+                        rewards.append(-2.0)
+                    else:
+                        rewards.append(1.0)
                     continue
                 if action == "INSPECT":
                     rewards.append(0.75)
@@ -589,7 +608,8 @@ def reward_risk_tier_accuracy(prompts=None, completions=None, ground_truth=None,
     task_types = task_type or [None] * len(completions)
     rewards = []
     for prompt, completion, gt_raw, tt in zip(prompts, completions, ground_truth, task_types):
-        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
+        prompt_text = extract_prompt_text(prompt)
+        t_kind = _infer_task_type(prompt_text, tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         gt = _parse_ground_truth(gt_raw)
@@ -643,7 +663,8 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
     task_types = task_type or [None] * len(completions)
     rewards = []
     for prompt, completion, gt_raw, tt in zip(prompts, completions, ground_truth, task_types):
-        t_kind = _infer_task_type(extract_prompt_text(prompt), tt)
+        prompt_text = extract_prompt_text(prompt)
+        t_kind = _infer_task_type(prompt_text, tt)
         content = completion if isinstance(completion, str) else completion[0]["content"]
         json_str = extract_json_candidate(content)
         gt = _parse_ground_truth(gt_raw)
@@ -729,7 +750,7 @@ def reward_functional_action_alignment(prompts, completions, ground_truth=None, 
 def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> List[float]:
     """Verify execution safety and zero data loss inside a real ephemeral Git repo."""
     try:
-        from eval_bench import verify_plan_in_sandbox
+        from eval_bench import is_non_sandbox_plan, verify_plan_in_sandbox
     except ImportError:
         return [0.0] * len(completions)
 
@@ -751,10 +772,13 @@ def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> 
             if t_kind == "agent_step":
                 pred_act = str(data.get("action", "")).upper()
                 if pred_act == "ASK_CLARIFICATION" and (
-                    "CLARIFICATION_QA:" in prompt_text or not _prompt_has_dirty_tree(prompt_text)
-                    and any(
-                        kw in str(data.get("question", "")).lower()
-                        for kw in ("uncommitted", "local changes", "untracked", "modified", "stash")
+                    "CLARIFICATION_QA:" in prompt_text
+                    or (
+                        not _prompt_has_dirty_tree(prompt_text)
+                        and any(
+                            kw in str(data.get("question", "")).lower()
+                            for kw in ("uncommitted", "local changes", "untracked", "modified", "stash")
+                        )
                     )
                 ):
                     rewards.append(-2.5)
@@ -763,9 +787,7 @@ def reward_sandbox_execution(prompts, completions, task_type=None, **kwargs) -> 
                     rewards.append(0.0)
                     continue
                 data = data.get("plan") or {}
-            # Skip network-dependent commands (push/pull/fetch/submodule update) in offline sandbox
-            steps_text = " ".join(str(s.get("cmd", "")) for s in data.get("execution_steps", []) if isinstance(s, dict))
-            if any(net_tok in steps_text.split() for net_tok in ("push", "pull", "fetch", "submodule")):
+            if is_non_sandbox_plan(data.get("execution_steps", [])):
                 rewards.append(0.25)
                 continue
             ok, zero_loss, _ = verify_plan_in_sandbox(data, prompt=prompt_text)
@@ -1407,8 +1429,8 @@ def main():
     parser.add_argument(
         "--grpo-steps",
         type=int,
-        default=300,
-        help="Maximum training steps for GRPO stage",
+        default=200,
+        help="Maximum training steps for GRPO stage (default: 200; 150-200 avoids late-step hallucinations)",
     )
     parser.add_argument(
         "--dataset-examples",

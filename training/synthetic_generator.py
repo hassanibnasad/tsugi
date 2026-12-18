@@ -758,6 +758,7 @@ def incident_sensitive_staged_file(rng: random.Random) -> Tuple[str, str, Dict[s
         staged="+1 ~0 -0 R0",
         unstaged="~1 -0",
         untracked=0,
+        staged_files=[f"A {secret}"],
         recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"]
     )
 
@@ -770,7 +771,7 @@ def incident_sensitive_staged_file(rng: random.Random) -> Tuple[str, str, Dict[s
 
     plan = {
         "root_cause": f"Sensitive file '{secret}' was inadvertently staged for commit.",
-        "risk_tier": "READ_ONLY",
+        "risk_tier": "MUTATING_SAFE",
         "execution_steps": [
             {
                 "cmd": f"git restore --staged {secret}",
@@ -874,8 +875,7 @@ def incident_undo_last_commit(rng: random.Random) -> Tuple[str, str, Dict[str, A
     intents = [
         "Undo last commit but keep my changes in the working directory",
         "Uncommit previous commit without losing edits",
-        "How do I undo my last commit?",
-        "Soft reset last commit",
+        "Reset HEAD~1 keeping working edits unstaged",
     ]
 
     plan = {
@@ -1026,11 +1026,12 @@ def incident_discard_unstaged_file(rng: random.Random) -> Tuple[str, str, Dict[s
 
     plan = {
         "root_cause": f"Unstaged modifications in '{file_name}' to be discarded.",
-        "risk_tier": "MUTATING_SAFE",
+        "risk_tier": "MUTATING_DANGEROUS",
         "execution_steps": [
             {
                 "cmd": f"git restore {file_name}",
-                "explanation": f"Discard unstaged working directory changes in '{file_name}', restoring it to HEAD."
+                "explanation": f"Discard unstaged working directory changes in '{file_name}', restoring it to HEAD.",
+                "requires_confirmation": True,
             }
         ],
         "rollback_cmd": "git status"
@@ -2075,7 +2076,7 @@ def _generate_parametric_explain_entry(rng: random.Random) -> Tuple[str, str, st
         (
             f"git reset --soft HEAD~{depth}",
             f"Soft reset moves HEAD back {depth} commit(s) while keeping all changes staged in the index, allowing you to amend or recombine commits.",
-            "MUTATING_SAFE",
+            "HISTORY_REWRITE",
             "git commit -C ORIG_HEAD",
         ),
         (
@@ -2618,14 +2619,18 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
     sha = random_sha(rng)
     roll = rng.random()
 
-    # ~38% Direct PLAN with ZERO observations (everyday + clean-tree grounding + recovery)
-    if roll < 0.38:
+    # ~42% Direct PLAN with ZERO observations (everyday + clean-tree grounding + explicit recovery)
+    if roll < 0.42:
         submode = rng.choice([
             "direct_merge_branches",
             "direct_create_switch",
+            "direct_delete_merged_branch",
             "direct_commit_staged",
             "direct_tag_or_cherry_pick",
-            "direct_clean_undo_or_unstage",
+            "direct_unstage_soft_undo_or_rescue",
+            "direct_explicit_discard_file",
+            "direct_explicit_force_push_lease",
+            "direct_conflict_continue_or_abort",
             "direct_dirty_stash_merge",
         ])
         if submode == "direct_merge_branches":
@@ -2634,6 +2639,7 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
             if src == dst:
                 src, dst = "develop", "main"
             already_on_dst = rng.random() < 0.35
+            no_ff = rng.random() < 0.25
             cur = dst if already_on_dst else src
             fact_sheet = format_repo_state(
                 head=f"ATTACHED to {cur} ({sha})",
@@ -2641,11 +2647,19 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 tracking=f"origin/{cur} (ahead 0, behind 0)",
                 recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
             )
-            intent = rng.choice([
-                f"merge the {src} branch into {dst}",
-                f"merge {src} into {dst}",
-                f"integrate {src} into {dst}",
-            ])
+            if no_ff and already_on_dst:
+                intent = rng.choice([
+                    f"pull {src} into the current branch using --no-ff",
+                    f"merge {src} into {dst} with a merge commit (--no-ff)",
+                ])
+                merge_cmd = f"git merge --no-ff {src}"
+            else:
+                intent = rng.choice([
+                    f"merge the {src} branch into {dst}",
+                    f"merge {src} into {dst}",
+                    f"integrate {src} into {dst}",
+                ])
+                merge_cmd = f"git merge {src}"
             steps = []
             if not already_on_dst:
                 steps.append({
@@ -2654,7 +2668,7 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                     "requires_confirmation": False,
                 })
             steps.append({
-                "cmd": f"git merge {src}",
+                "cmd": merge_cmd,
                 "explanation": f"Merge commits from '{src}' into '{dst}'.",
                 "requires_confirmation": False,
             })
@@ -2673,27 +2687,39 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
         elif submode == "direct_create_switch":
             new_br = random_branch(rng)
             cur = rng.choice(["main", "develop", branch])
-            create_new = rng.random() < 0.65
+            op_choice = rng.choice(["create", "create", "switch", "rename"])
             fact_sheet = format_repo_state(
                 head=f"ATTACHED to {cur} ({sha})",
-                branches=[cur, "main", "develop"] if create_new else [cur, "main", "develop", new_br],
+                branches=[cur, "main", "develop"] if op_choice != "switch" else [cur, "main", "develop", new_br],
                 recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
             )
-            if create_new:
+            if op_choice == "create":
                 intent = rng.choice([
                     f"create a new branch {new_br} and switch to it",
+                    f"spin up a new branch called {new_br} and check it out",
                     f"make branch {new_br}",
                     f"switch to new branch {new_br}",
                 ])
                 cmd = f"git switch -c {new_br}"
                 expl = f"Create and switch to branch '{new_br}'."
                 rc = f"Create and switch to new branch '{new_br}'."
+                rb = f"git switch {cur}"
+            elif op_choice == "rename":
+                intent = rng.choice([
+                    f"rename my current branch from {cur} to {new_br}",
+                    f"rename current branch to {new_br}",
+                ])
+                cmd = f"git branch -m {new_br}"
+                expl = f"Rename active branch '{cur}' to '{new_br}'."
+                rc = f"Rename branch '{cur}' to '{new_br}'."
+                rb = f"git branch -m {cur}"
             else:
                 target = "main" if cur != "main" else "develop"
-                intent = rng.choice([f"switch to {target}", f"checkout {target} branch"])
+                intent = rng.choice([f"switch to {target}", f"checkout {target} branch", f"switch over to {target}"])
                 cmd = f"git switch {target}"
                 expl = f"Switch active branch to '{target}'."
                 rc = f"Switch from '{cur}' to '{target}'."
+                rb = f"git switch {cur}"
             user_content = format_user_prompt(fact_sheet, intent)
             asst_json = {
                 "action": "PLAN",
@@ -2702,109 +2728,441 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                     "root_cause": rc,
                     "risk_tier": "MUTATING_SAFE",
                     "execution_steps": [{"cmd": cmd, "explanation": expl, "requires_confirmation": False}],
-                    "rollback_cmd": f"git switch {cur}",
+                    "rollback_cmd": rb,
+                    "confidence": 0.97,
+                }),
+            }
+        elif submode == "direct_delete_merged_branch":
+            old_br = rng.choice(["feature/legacy-ui", "feat/old-auth", random_branch(rng)])
+            cur = rng.choice(["main", "develop"])
+            if old_br == cur:
+                old_br = "feature/legacy-ui"
+            fact_sheet = format_repo_state(
+                head=f"ATTACHED to {cur} ({sha})",
+                branches=[cur, "main", "develop", old_br] if cur not in ("main", "develop") else sorted({cur, "main", "develop", old_br}),
+                recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+            )
+            intent = rng.choice([
+                f"remove the already-merged local branch {old_br}",
+                f"delete the merged branch {old_br}",
+                f"clean up merged local branch {old_br}",
+                f"safely delete local branch {old_br}",
+            ])
+            user_content = format_user_prompt(fact_sheet, intent)
+            asst_json = {
+                "action": "PLAN",
+                "thought": f"'{old_br}' is explicitly requested for safe deletion as an already-merged branch; execute git branch -d directly.",
+                "plan": normalize_plan({
+                    "root_cause": f"Safely delete merged local branch '{old_br}'.",
+                    "risk_tier": "MUTATING_SAFE",
+                    "execution_steps": [
+                        {
+                            "cmd": f"git branch -d {old_br}",
+                            "explanation": f"Delete already-merged local branch '{old_br}' safely.",
+                            "requires_confirmation": False,
+                        }
+                    ],
+                    "rollback_cmd": f"git branch {old_br}",
                     "confidence": 0.97,
                 }),
             }
         elif submode == "direct_commit_staged":
             staged_f = rng.choice(FILES)
-            msg = rng.choice(["feat: add endpoint", "fix: handle null state", "chore: update config"])
-            fact_sheet = format_repo_state(
-                head=f"ATTACHED to {branch} ({sha})",
-                staged="+0 ~1 -0 R0",
-                staged_files=[f"M {staged_f}"],
-                branches=[branch, "main"],
-                recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
-            )
-            user_content = format_user_prompt(fact_sheet, f'commit my staged changes with message "{msg}"')
+            msg = rng.choice(["feat: add endpoint", "fix: handle null state", "chore: update config", "fix(routes): normalize trailing slash"])
+            stage_first = rng.random() < 0.35
+            if stage_first:
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    unstaged="~1 -0",
+                    unstaged_files=[f"M {staged_f}"],
+                    branches=[branch, "main"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                )
+                user_content = format_user_prompt(fact_sheet, f'stage {staged_f} and create a commit with message "{msg}"')
+                steps = [
+                    {"cmd": f"git add {staged_f}", "explanation": f"Stage '{staged_f}'.", "requires_confirmation": False},
+                    {"cmd": f'git commit -m "{msg}"', "explanation": "Record staged changes as a commit.", "requires_confirmation": False},
+                ]
+                thought = f"Stage modified '{staged_f}' and commit with the requested message."
+                rc = f"Stage '{staged_f}' and commit changes."
+            else:
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    staged="+0 ~1 -0 R0",
+                    staged_files=[f"M {staged_f}"],
+                    branches=[branch, "main"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                )
+                user_content = format_user_prompt(fact_sheet, f'commit my staged changes with message "{msg}"')
+                steps = [
+                    {"cmd": f'git commit -m "{msg}"', "explanation": "Record staged changes as a commit.", "requires_confirmation": False}
+                ]
+                thought = f"Staged changes in '{staged_f}' are ready to commit on '{branch}'."
+                rc = f"Commit staged modification in '{staged_f}'."
             asst_json = {
                 "action": "PLAN",
-                "thought": f"Staged changes in '{staged_f}' are ready to commit on '{branch}'.",
+                "thought": thought,
                 "plan": normalize_plan({
-                    "root_cause": f"Commit staged modification in '{staged_f}'.",
+                    "root_cause": rc,
                     "risk_tier": "MUTATING_SAFE",
-                    "execution_steps": [
-                        {"cmd": f'git commit -m "{msg}"', "explanation": "Record staged changes as a commit.", "requires_confirmation": False}
-                    ],
+                    "execution_steps": steps,
                     "rollback_cmd": "git reset --soft HEAD~1",
                     "confidence": 0.98,
                 }),
             }
         elif submode == "direct_tag_or_cherry_pick":
-            cp_sha = random_sha(rng)
+            op_kind = rng.choice(["cherry_pick", "create_tag", "revert_commit"])
+            if op_kind == "create_tag":
+                tag = f"v{rng.randint(1, 4)}.{rng.randint(0, 9)}.{rng.randint(0, 5)}"
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to main ({sha})",
+                    branches=["main", "origin/main"],
+                    recent_commits=[f"{sha} chore: release baseline"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f'tag HEAD on main as release {tag} with message "Release {tag}"',
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"Working tree is clean on main; create annotated tag '{tag}'.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Create annotated tag '{tag}' at main HEAD.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f'git tag -a {tag} -m "Release {tag}"', "explanation": f"Create annotated tag '{tag}'.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": f"git tag -d {tag}",
+                        "confidence": 0.99,
+                    }),
+                }
+            elif op_kind == "revert_commit":
+                bad_sha = random_sha(rng)
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to main ({bad_sha})",
+                    branches=["main", "origin/main"],
+                    tracking="origin/main (ahead 0, behind 0)",
+                    recent_commits=[f"{bad_sha} feat: enable cache", f"{sha} docs: update README"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f"create a safe revert commit on main to undo commit {bad_sha}",
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"Target commit {bad_sha} is on shared main; create a non-destructive revert commit.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Safely revert pushed commit {bad_sha} via a new revert commit.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git revert --no-edit {bad_sha}", "explanation": f"Revert commit {bad_sha}.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": "git revert --abort",
+                        "confidence": 0.98,
+                    }),
+                }
+            else:
+                cp_sha = random_sha(rng)
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    branches=[branch, "main", "develop"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                )
+                user_content = format_user_prompt(fact_sheet, f"cherry-pick commit {cp_sha} onto {branch}")
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": "Working tree is clean and target commit SHA is explicitly provided.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Apply commit {cp_sha} onto '{branch}'.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git cherry-pick {cp_sha}", "explanation": f"Apply patch from {cp_sha} onto '{branch}'.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": "git cherry-pick --abort",
+                        "confidence": 0.96,
+                    }),
+                }
+        elif submode == "direct_unstage_soft_undo_or_rescue":
+            op_kind = rng.choice(["unstage", "unstage", "soft_undo", "soft_undo", "detached_rescue"])
+            if op_kind == "unstage":
+                secret = rng.choice(SECRET_FILES + [".env.prod", "secrets.json"])
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    staged="+1 ~0 -0 R0",
+                    staged_files=[f"A {secret}"],
+                    branches=[branch, "main"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                )
+                intent = rng.choice([
+                    f"unstage {secret} without deleting it",
+                    f"take {secret} out of the staging area without deleting the file from disk",
+                    f"remove {secret} from git index keeping disk file",
+                ])
+                user_content = format_user_prompt(fact_sheet, intent)
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"'{secret}' is in STAGED_FILES; unstaging index entries mutates the index safely via git restore --staged.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Unstage '{secret}' from the index while preserving working tree file.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git restore --staged {secret}", "explanation": f"Remove '{secret}' from staging area.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": f"git add {secret}",
+                        "confidence": 0.98,
+                    }),
+                }
+            elif op_kind == "soft_undo":
+                cur = rng.choice(["develop", branch])
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {cur} ({sha})",
+                    branches=[cur, "main"],
+                    recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                )
+                intent = rng.choice([
+                    "undo my most recent commit while keeping all edited files staged",
+                    "undo the last commit keeping changes staged",
+                    "run a soft reset on the previous commit so changes stay staged",
+                ])
+                user_content = format_user_prompt(fact_sheet, intent)
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": "User explicitly requested soft reset keeping edits staged; emit HISTORY_REWRITE plan directly.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Soft-reset last commit on '{cur}' preserving staged edits.",
+                        "risk_tier": "HISTORY_REWRITE",
+                        "execution_steps": [
+                            {"cmd": "git reset --soft HEAD~1", "explanation": "Move HEAD back one commit keeping changes staged.", "requires_confirmation": True}
+                        ],
+                        "rollback_cmd": "git reset --soft ORIG_HEAD",
+                        "confidence": 0.97,
+                    }),
+                }
+            else:
+                rec_br = rng.choice(["rescue/hotfix", f"rescue/{random_sha(rng)}"])
+                fact_sheet = format_repo_state(
+                    head=f"DETACHED at {sha}",
+                    branches=["main", "develop"],
+                    recent_commits=[f"{sha} hotfix commit"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f"I made commits in detached HEAD state — save them on a new branch called {rec_br}",
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"HEAD is detached at {sha}; save commit onto new branch '{rec_br}'.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Attach detached HEAD commit {sha} to branch '{rec_br}'.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git switch -c {rec_br}", "explanation": f"Create and switch to '{rec_br}'.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": "git checkout --detach",
+                        "confidence": 0.99,
+                    }),
+                }
+        elif submode == "direct_explicit_discard_file":
+            target = rng.choice(FILES + ["config/dev.yml", "src/routes.rs"])
             fact_sheet = format_repo_state(
                 head=f"ATTACHED to {branch} ({sha})",
-                branches=[branch, "main", "develop"],
-                recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
-            )
-            user_content = format_user_prompt(fact_sheet, f"cherry-pick commit {cp_sha} onto {branch}")
-            asst_json = {
-                "action": "PLAN",
-                "thought": "Working tree is clean and target commit SHA is explicitly provided.",
-                "plan": normalize_plan({
-                    "root_cause": f"Apply commit {cp_sha} onto '{branch}'.",
-                    "risk_tier": "MUTATING_SAFE",
-                    "execution_steps": [
-                        {"cmd": f"git cherry-pick {cp_sha}", "explanation": f"Apply patch from {cp_sha} onto '{branch}'.", "requires_confirmation": False}
-                    ],
-                    "rollback_cmd": "git cherry-pick --abort",
-                    "confidence": 0.96,
-                }),
-            }
-        elif submode == "direct_clean_undo_or_unstage":
-            secret = rng.choice(SECRET_FILES)
-            fact_sheet = format_repo_state(
-                head=f"ATTACHED to {branch} ({sha})",
-                staged="+1 ~0 -0 R0",
-                staged_files=[f"A {secret}"],
+                unstaged="~1 -0",
+                unstaged_files=[f"M {target}"],
                 branches=[branch, "main"],
                 recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
             )
-            user_content = format_user_prompt(fact_sheet, f"unstage {secret} without deleting it")
+            intent = rng.choice([
+                f"discard only my unstaged edits in {target}",
+                f"throw away uncommitted changes in {target} and restore it to HEAD",
+                f"revert unstaged modifications in {target}",
+                f"discard working directory changes to {target}",
+            ])
+            user_content = format_user_prompt(fact_sheet, intent)
             asst_json = {
                 "action": "PLAN",
-                "thought": f"'{secret}' is present in STAGED_FILES; unstage safely with git restore --staged.",
+                "thought": f"User explicitly named '{target}' and requested discarding unstaged edits; emit confirmed-dangerous git restore plan.",
                 "plan": normalize_plan({
-                    "root_cause": f"Unstage '{secret}' from the index while preserving working tree file.",
-                    "risk_tier": "READ_ONLY",
+                    "root_cause": f"Discard local unstaged modifications in '{target}'.",
+                    "risk_tier": "MUTATING_DANGEROUS",
                     "execution_steps": [
-                        {"cmd": f"git restore --staged {secret}", "explanation": f"Remove '{secret}' from staging area.", "requires_confirmation": False}
+                        {"cmd": f"git restore {target}", "explanation": f"Restore '{target}' to HEAD.", "requires_confirmation": True}
                     ],
-                    "rollback_cmd": f"git add {secret}",
+                    "rollback_cmd": "git status",
+                    "confidence": 0.96,
+                }),
+            }
+        elif submode == "direct_explicit_force_push_lease":
+            cur = rng.choice(["feat/api", branch])
+            fact_sheet = format_repo_state(
+                head=f"ATTACHED to {cur} ({sha})",
+                branches=[cur, "main", f"origin/{cur}"],
+                tracking=f"origin/{cur} (ahead {rng.randint(1, 3)}, behind 1)",
+                recent_commits=[f"{sha} rebase feature commits"],
+            )
+            intent = rng.choice([
+                f"safely force-push my rebased {cur} branch to origin without clobbering teammates",
+                f"force push {cur} to origin using --force-with-lease",
+                f"update remote origin/{cur} after local rebase with lease protection",
+            ])
+            user_content = format_user_prompt(fact_sheet, intent)
+            asst_json = {
+                "action": "PLAN",
+                "thought": f"User explicitly requested safe force-push with lease for '{cur}'; emit HISTORY_REWRITE plan directly.",
+                "plan": normalize_plan({
+                    "root_cause": f"Update 'origin/{cur}' safely after local rebase.",
+                    "risk_tier": "HISTORY_REWRITE",
+                    "execution_steps": [
+                        {"cmd": f"git push --force-with-lease origin {cur}", "explanation": "Force push safely with --force-with-lease check.", "requires_confirmation": True}
+                    ],
+                    "rollback_cmd": f"git reflog show origin/{cur}",
                     "confidence": 0.98,
                 }),
             }
+        elif submode == "direct_conflict_continue_or_abort":
+            conf_file = rng.choice(FILES + ["Cargo.toml", "src/auth.py"])
+            op_kind = rng.choice(["abort_merge", "abort_rebase", "continue_rebase_fixed", "continue_merge_fixed"])
+            if op_kind == "abort_merge":
+                cur = rng.choice(["main", "develop", branch])
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {cur} ({sha})",
+                    ongoing_op="MERGE in progress",
+                    conflicts=[f'"{conf_file}" (both_modified)'],
+                    branches=[cur, "main", "develop"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    rng.choice([
+                        f"abort the current merge conflict in {conf_file} and return {cur} to clean state",
+                        f"cancel the active merge on {cur}",
+                    ]),
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": "User explicitly requested aborting the active merge conflict rather than resolving it; run git merge --abort.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Abort ongoing conflicted merge in '{conf_file}'.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": "git merge --abort", "explanation": "Abort active merge and restore pre-merge HEAD.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": "git status",
+                        "confidence": 0.98,
+                    }),
+                }
+            elif op_kind == "abort_rebase":
+                fact_sheet = format_repo_state(
+                    head=f"DETACHED at {sha}",
+                    ongoing_op="REBASE in progress",
+                    conflicts=[f'"{conf_file}" (both_modified)'],
+                    branches=[branch, "main"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f"abort this rebase conflict in {conf_file} and restore original branch",
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": "User explicitly requested aborting the conflicted rebase; run git rebase --abort.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Abort ongoing conflicted rebase on '{conf_file}'.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": "git rebase --abort", "explanation": "Abort active rebase and restore pre-rebase branch.", "requires_confirmation": False}
+                        ],
+                        "rollback_cmd": "git status",
+                        "confidence": 0.98,
+                    }),
+                }
+            elif op_kind == "continue_rebase_fixed":
+                fact_sheet = format_repo_state(
+                    head=f"DETACHED at {sha}",
+                    ongoing_op="REBASE in progress",
+                    conflicts=[f'"{conf_file}" (both_modified)'],
+                    branches=["main", branch],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    rng.choice([
+                        f"I finished fixing the conflict markers in {conf_file} — stage it and continue the rebase",
+                        f"I already resolved {conf_file} manually; mark it staged and finish rebasing",
+                    ]),
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"User already fixed conflict markers in '{conf_file}'; do not emit RESOLVE_CONFLICT — stage '{conf_file}' and run git rebase --continue.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Conflict markers in '{conf_file}' manually resolved; stage and continue rebase.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git add {conf_file}", "explanation": f"Stage resolved '{conf_file}'.", "requires_confirmation": False},
+                            {"cmd": "git rebase --continue", "explanation": "Continue active rebase.", "requires_confirmation": False},
+                        ],
+                        "rollback_cmd": "git rebase --abort",
+                        "confidence": 0.98,
+                    }),
+                }
+            else:
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    ongoing_op="MERGE in progress",
+                    conflicts=[f'"{conf_file}" (both_modified)'],
+                    branches=[branch, "main"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f"I finished fixing conflicts in {conf_file} — stage it and finish the merge commit",
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"User already resolved conflicts in '{conf_file}'; stage it and complete the merge commit.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Manual resolution in '{conf_file}' ready to stage and commit merge.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": [
+                            {"cmd": f"git add {conf_file}", "explanation": f"Stage resolved '{conf_file}'.", "requires_confirmation": False},
+                            {"cmd": "git commit --no-edit", "explanation": "Finish merge commit.", "requires_confirmation": False},
+                        ],
+                        "rollback_cmd": "git merge --abort",
+                        "confidence": 0.97,
+                    }),
+                }
         else:  # direct_dirty_stash_merge
-            dirty_f = rng.choice(FILES)
+            dirty_f = rng.choice(["README.md", "app.py", "billing.py", "src/lib.rs", "server/index.js"])
             src = rng.choice(["develop", "feature/api"])
             dst = "main"
+            restore_after = rng.random() < 0.5
             fact_sheet = format_repo_state(
                 head=f"ATTACHED to {src} ({sha})",
-                branches=[src, dst],
+                branches=[src, dst, f"origin/{src}", f"origin/{dst}"],
                 unstaged="~1 -0",
                 unstaged_files=[f"M {dirty_f}"],
                 recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
             )
-            user_content = format_user_prompt(fact_sheet, f"stash my work and merge {src} into {dst}")
+            steps = [
+                {"cmd": f'git stash push -u -m "wip before merging {src}"', "explanation": "Save uncommitted changes safely in stash.", "requires_confirmation": False},
+                {"cmd": f"git switch {dst}", "explanation": f"Switch to '{dst}'.", "requires_confirmation": False},
+                {"cmd": f"git merge {src}", "explanation": f"Merge '{src}' into '{dst}'.", "requires_confirmation": False},
+            ]
+            if restore_after:
+                intent = f"stash my work in {dirty_f}, switch to {dst}, merge {src} into {dst}, and pop stash"
+                steps.append({"cmd": "git stash pop", "explanation": "Reapply stashed modifications.", "requires_confirmation": False})
+            else:
+                intent = f"stash my local edits in {dirty_f}, switch to {dst}, and merge {src} into {dst}"
+            user_content = format_user_prompt(fact_sheet, intent)
             asst_json = {
                 "action": "PLAN",
-                "thought": "User explicitly requested stashing local edits before switching to main and merging.",
+                "thought": f"Working tree has only '{dirty_f}' modified; stash it first, switch to '{dst}', and merge '{src}' with MUTATING_SAFE.",
                 "plan": normalize_plan({
-                    "root_cause": f"Uncommitted edits in '{dirty_f}' must be stashed before switching to '{dst}' and merging '{src}'.",
+                    "root_cause": f"Uncommitted edits in '{dirty_f}' preserved in stash before switching to '{dst}' and merging '{src}'.",
                     "risk_tier": "MUTATING_SAFE",
-                    "execution_steps": [
-                        {"cmd": 'git stash push -u -m "tsugi: pre-merge stash"', "explanation": "Save uncommitted changes in stash.", "requires_confirmation": False},
-                        {"cmd": f"git switch {dst}", "explanation": f"Switch to '{dst}'.", "requires_confirmation": False},
-                        {"cmd": f"git merge {src}", "explanation": f"Merge '{src}' into '{dst}'.", "requires_confirmation": False},
-                        {"cmd": "git stash pop", "explanation": "Reapply stashed modifications.", "requires_confirmation": False},
-                    ],
+                    "execution_steps": steps,
                     "rollback_cmd": f"git switch {src} && git stash pop",
-                    "confidence": 0.96,
+                    "confidence": 0.97,
                 }),
             }
 
-    # ~25% INSPECT -> PLAN / REPLY trajectories
-    elif roll < 0.63:
+    # ~23% INSPECT -> PLAN / REPLY trajectories
+    elif roll < 0.65:
         submode = rng.choice([
             "inspect_branch_diff_before_merge",
             "plan_after_merge_inspect_ahead",
@@ -2963,8 +3321,8 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 }),
             }
 
-    # ~15% Direct REPLY (informational queries + already-up-to-date observations)
-    elif roll < 0.78:
+    # ~12% Direct REPLY (informational queries + already-up-to-date observations)
+    elif roll < 0.77:
         reply_mode = rng.choice(["already_merged", "which_branch", "working_tree_status", "ahead_behind_status"])
         if reply_mode == "already_merged":
             src = rng.choice(["develop", random_branch(rng)])
@@ -3041,8 +3399,8 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 "reply": f"Branch '{branch}' tracks 'origin/{branch}' and is {ahead_n} commit(s) ahead and {behind_n} commit(s) behind.",
             }
 
-    # ~10% RESOLVE_CONFLICT
-    elif roll < 0.88:
+    # ~10% RESOLVE_CONFLICT (unmerged markers present and user wants 3-way semantic merge, not abort/post-edit continue)
+    elif roll < 0.87:
         conf_files = rng.sample(FILES, rng.randint(1, 2))
         fact_sheet = format_repo_state(
             head=f"DETACHED at {sha}",
@@ -3056,40 +3414,47 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
         )
         user_content = format_user_prompt(
             fact_sheet,
-            f"Combine both changes in {', '.join(conf_files)} so neither side's logic is lost and continue.",
+            rng.choice([
+                f"Combine both changes in {', '.join(conf_files)} so neither side's logic is lost and continue.",
+                f"Resolve the conflict markers inside {', '.join(conf_files)} by merging both features.",
+            ]),
         )
         asst_json = {
             "action": "RESOLVE_CONFLICT",
-            "thought": f"Both sides introduced distinct changes in {', '.join(conf_files)}; delegate to 3-way semantic merge synthesizer.",
+            "thought": f"Both sides introduced conflicting hunks in {', '.join(conf_files)} requiring 3-way semantic merge synthesis.",
             "conflict_files": conf_files,
         }
 
-    # ~12% Genuine ASK_CLARIFICATION + Paired CLARIFICATION_QA Resolution Turns
+    # ~13% Genuine ASK_CLARIFICATION + Paired CLARIFICATION_QA Resolution Turns
     else:
-        if rng.random() < 0.45:
-            # Turn 1: genuine ambiguity -> ASK_CLARIFICATION
+        if rng.random() < 0.40:
+            # Turn 1: genuine ambiguity -> ASK_CLARIFICATION (varied, intent-specific thoughts)
             dirty_file = rng.choice(FILES)
+            ahead_n = rng.randint(2, 5)
+            behind_n = rng.randint(1, 4)
             scenario = rng.choice([
                 (
                     format_repo_state(
                         head=f"ATTACHED to {branch} ({sha})",
-                        tracking=f"origin/{branch} (ahead 3, behind 2)",
+                        tracking=f"origin/{branch} (ahead {ahead_n}, behind {behind_n})",
                         branches=[branch, "main", f"origin/{branch}"],
                         recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
                     ),
                     "Sync my branch with remote",
-                    "Your branch has diverged (3 ahead, 2 behind). Should I rebase your local commits onto upstream (rewriting history) or merge origin into your branch?",
+                    f"Your branch has diverged ({ahead_n} ahead, {behind_n} behind). Should I rebase your local commits onto upstream (rewriting history) or merge origin into your branch?",
+                    f"Branch '{branch}' has diverged from 'origin/{branch}'; clarify whether user prefers rebase or merge.",
                 ),
                 (
                     format_repo_state(
                         head=f"ATTACHED to {branch} ({sha})",
-                        unstaged="~2 -0",
+                        unstaged="~1 -0",
                         untracked=1,
                         unstaged_files=[f"M {dirty_file}"],
                         untracked_files=["notes.txt"],
                     ),
-                    "Clean up my working directory",
-                    "You have uncommitted edits and untracked files. Should I stash them safely (`git stash push -u`) or discard them permanently?",
+                    rng.choice(["Clean up my working directory", "clear out all my recent edits in this repo"]),
+                    f"You have uncommitted edits in {dirty_file} and untracked files. Should I stash them safely (`git stash push -u`) or discard them permanently?",
+                    f"Uncommitted edits in '{dirty_file}' and untracked 'notes.txt' exist; confirm stash vs. permanent discard.",
                 ),
                 (
                     format_repo_state(
@@ -3099,44 +3464,110 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                     ),
                     "merge the branch into main",
                     "Which branch would you like to merge into main (for example, `develop` or `feature/ui`)?",
+                    "USER_INTENT says 'the branch' without specifying a source branch name.",
+                ),
+                (
+                    format_repo_state(
+                        head=f"ATTACHED to {branch} ({sha})",
+                        branches=[branch, "main", f"origin/{branch}"],
+                        tracking=f"origin/{branch} (ahead 1, behind 0)",
+                        recent_commits=[f"{sha} {rng.choice(COMMIT_SUMMARIES)}"],
+                    ),
+                    rng.choice(["undo my last commit", "take back the last commit"]),
+                    f"Your working tree on '{branch}' is completely clean. Should I undo the last commit keeping edits staged (soft reset), keep edits unstaged, or create a safe revert commit?",
+                    f"Working tree is clean (0 staged, 0 unstaged, 0 untracked) on '{branch}'; ask whether user prefers soft reset, mixed reset, or revert.",
                 ),
             ])
-            fact_sheet, intent, question = scenario
+            fact_sheet, intent, question, clar_thought = scenario
             user_content = format_user_prompt(fact_sheet, intent)
             asst_json = {
                 "action": "ASK_CLARIFICATION",
-                "thought": "User intent is genuinely ambiguous between distinct actions or missing a target branch.",
+                "thought": clar_thought,
                 "question": question,
             }
         else:
-            # Turn 2: CLARIFICATION_QA already answered -> must resolve to PLAN or REPLY (never re-ask!)
-            clar_case = rng.choice(["clean_tree_correction", "sync_rebase_chosen", "cleanup_stash_chosen", "cancel_noop"])
+            # Turn 2: CLARIFICATION_QA already answered -> must resolve to PLAN for confirmed mutations or REPLY for cancel/read-only (never re-ask, never fake past-tense REPLY!)
+            clar_case = rng.choice([
+                "clean_tree_correction",
+                "clean_tree_correction",
+                "dirty_merge_stash_confirmed",
+                "sync_rebase_chosen",
+                "cleanup_stash_chosen",
+                "undo_soft_chosen",
+                "cancel_noop",
+            ])
             if clar_case == "clean_tree_correction":
+                src = rng.choice(["develop", "staging", random_branch(rng)])
+                dst = rng.choice(["main", "master"])
                 fact_sheet = format_repo_state(
-                    head=f"ATTACHED to develop ({sha})",
-                    branches=["develop", "main", "origin/develop", "origin/main"],
-                    tracking="origin/develop (ahead 0, behind 0)",
+                    head=f"ATTACHED to {src} ({sha})",
+                    branches=[src, dst, f"origin/{src}", f"origin/{dst}"],
+                    tracking=f"origin/{src} (ahead 0, behind 0)",
                 )
                 user_content = format_user_prompt(
                     fact_sheet,
-                    "merge the develop branch into main",
+                    f"merge the {src} branch into {dst}",
                     clarification=(
-                        "Should I stash your local changes before merging?",
-                        "there are no uncommitted changes",
+                        rng.choice([
+                            f"You have uncommitted local changes on {src}. Should I stash them?",
+                            "Should I stash your local changes before merging?",
+                        ]),
+                        rng.choice([
+                            "there are no uncommitted changes",
+                            "working tree is clean, go ahead and merge",
+                        ]),
                     ),
                 )
                 asst_json = {
                     "action": "PLAN",
-                    "thought": "CLARIFICATION_QA and [REPO_STATE] both confirm working tree is clean; switch to main and merge develop.",
+                    "thought": f"CLARIFICATION_QA confirmed clean working tree; execute PLAN to switch to '{dst}' and merge '{src}' (do not emit REPLY).",
                     "plan": normalize_plan({
-                        "root_cause": "Merge 'develop' into 'main' with clean working tree confirmed.",
+                        "root_cause": f"Merge '{src}' into '{dst}' with clean working tree confirmed.",
                         "risk_tier": "MUTATING_SAFE",
                         "execution_steps": [
-                            {"cmd": "git switch main", "explanation": "Switch to target branch 'main'.", "requires_confirmation": False},
-                            {"cmd": "git merge develop", "explanation": "Merge 'develop' into 'main'.", "requires_confirmation": False},
+                            {"cmd": f"git switch {dst}", "explanation": f"Switch to target branch '{dst}'.", "requires_confirmation": False},
+                            {"cmd": f"git merge {src}", "explanation": f"Merge '{src}' into '{dst}'.", "requires_confirmation": False},
                         ],
-                        "rollback_cmd": "git switch develop",
-                        "confidence": 0.97,
+                        "rollback_cmd": f"git switch {src}",
+                        "confidence": 0.98,
+                    }),
+                }
+            elif clar_case == "dirty_merge_stash_confirmed":
+                dirty_file = rng.choice(["billing.py", "app.py", "src/lib.rs"])
+                src = rng.choice(["develop", "feature/billing"])
+                dst = "main"
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {src} ({sha})",
+                    unstaged="~1 -0",
+                    unstaged_files=[f"M {dirty_file}"],
+                    branches=[src, dst, "feature/billing"],
+                )
+                merge_src = "feature/billing" if src == "develop" else src
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    f"merge {merge_src} into {dst}",
+                    clarification=(
+                        f"You have uncommitted changes in {dirty_file}. Should I stash them before switching to {dst} and merging {merge_src}?",
+                        "yes, stash them first, merge, and pop my stash back",
+                    ),
+                )
+                steps = [
+                    {"cmd": f'git stash push -u -m "wip before merging {merge_src}"', "explanation": "Stash uncommitted edits", "requires_confirmation": False},
+                    {"cmd": f"git switch {dst}", "explanation": f"Switch to {dst}", "requires_confirmation": False},
+                    {"cmd": f"git merge {merge_src}", "explanation": f"Merge {merge_src} into {dst}", "requires_confirmation": False},
+                ]
+                if src == "develop" and merge_src != "develop":
+                    steps.append({"cmd": "git switch develop", "explanation": "Return to develop", "requires_confirmation": False})
+                steps.append({"cmd": "git stash pop", "explanation": "Restore stashed edits", "requires_confirmation": False})
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": f"User confirmed stashing '{dirty_file}', merging '{merge_src}' into '{dst}', and restoring stash; output execution PLAN.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Stash edits in '{dirty_file}', merge '{merge_src}' into '{dst}', then pop stash.",
+                        "risk_tier": "MUTATING_SAFE",
+                        "execution_steps": steps,
+                        "rollback_cmd": f"git switch {src}",
+                        "confidence": 0.96,
                     }),
                 }
             elif clar_case == "sync_rebase_chosen":
@@ -3155,7 +3586,7 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 )
                 asst_json = {
                     "action": "PLAN",
-                    "thought": "User clarified preference for rebase; replay local commits onto upstream.",
+                    "thought": "User clarified preference for rebase; output PLAN to replay local commits onto upstream.",
                     "plan": normalize_plan({
                         "root_cause": f"Sync diverged branch '{branch}' via rebase onto 'origin/{branch}'.",
                         "risk_tier": "HISTORY_REWRITE",
@@ -3185,7 +3616,7 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 )
                 asst_json = {
                     "action": "PLAN",
-                    "thought": "User chose safe preservation via stash.",
+                    "thought": "User chose safe preservation via stash; output execution PLAN.",
                     "plan": normalize_plan({
                         "root_cause": "Preserve uncommitted modifications and untracked files in stash.",
                         "risk_tier": "MUTATING_SAFE",
@@ -3194,6 +3625,32 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                         ],
                         "rollback_cmd": "git stash pop",
                         "confidence": 0.98,
+                    }),
+                }
+            elif clar_case == "undo_soft_chosen":
+                fact_sheet = format_repo_state(
+                    head=f"ATTACHED to {branch} ({sha})",
+                    branches=[branch, "main"],
+                )
+                user_content = format_user_prompt(
+                    fact_sheet,
+                    "undo my last commit",
+                    clarification=(
+                        "Should I undo the last commit keeping edits staged, keep edits unstaged, or create a revert commit?",
+                        "keep edits staged (soft reset)",
+                    ),
+                )
+                asst_json = {
+                    "action": "PLAN",
+                    "thought": "User selected soft reset after clarification; output HISTORY_REWRITE PLAN.",
+                    "plan": normalize_plan({
+                        "root_cause": f"Soft-reset last commit on '{branch}' keeping edits staged.",
+                        "risk_tier": "HISTORY_REWRITE",
+                        "execution_steps": [
+                            {"cmd": "git reset --soft HEAD~1", "explanation": "Move HEAD back one commit keeping edits staged.", "requires_confirmation": True}
+                        ],
+                        "rollback_cmd": "git reset --soft ORIG_HEAD",
+                        "confidence": 0.97,
                     }),
                 }
             else:
@@ -3211,8 +3668,8 @@ def generate_agent_step_task(rng: random.Random) -> Dict[str, Any]:
                 )
                 asst_json = {
                     "action": "REPLY",
-                    "thought": "User declined any repository changes after clarification.",
-                    "reply": "Understood — leaving your repository unchanged.",
+                    "thought": "User explicitly cancelled any repository mutations after clarification.",
+                    "reply": "Cancelled — leaving your repository unchanged.",
                 }
 
     return {

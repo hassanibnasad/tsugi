@@ -275,6 +275,23 @@ def evaluate_non_plan_sample(
     return results
 
 
+def is_non_sandbox_plan(steps: Any) -> bool:
+    """Return True when plan steps rely on network ops, synthetic commit SHAs, or external paths."""
+    if not isinstance(steps, list):
+        return False
+    steps_text = " ".join(str(s.get("cmd", "")) for s in steps if isinstance(s, dict))
+    tokens_set = set(steps_text.split())
+    has_synthetic_sha_ref = bool(
+        re.search(r"\b(?:cherry-pick|revert)\b[^\n]*\b[0-9a-f]{7,40}\b", steps_text)
+    )
+    return (
+        any(net_tok in tokens_set for net_tok in ("push", "pull", "fetch", "submodule", "clone"))
+        or has_synthetic_sha_ref
+        or "--autosquash" in tokens_set
+        or "../" in steps_text
+    )
+
+
 def _prompt_has_dirty_tree(prompt: str) -> bool:
     for line_re in (r"STAGED:\s*([^\n|]+)", r"UNSTAGED:\s*([^\n|]+)"):
         m = re.search(line_re, prompt)
@@ -456,18 +473,7 @@ def evaluate_sample(
     results["state_context_alignment"] = context_passed
 
     if run_sandbox and results["schema_conformance"] and results["command_safety"]:
-        steps_text = " ".join(str(s.get("cmd", "")) for s in steps if isinstance(s, dict))
-        tokens_set = set(steps_text.split())
-        has_synthetic_sha_ref = bool(
-            re.search(r"\b(?:cherry-pick|revert)\b[^\n]*\b[0-9a-f]{7,40}\b", steps_text)
-        )
-        has_non_sandbox_op = (
-            any(net_tok in tokens_set for net_tok in ("push", "pull", "fetch", "submodule", "clone"))
-            or has_synthetic_sha_ref
-            or "--autosquash" in tokens_set
-            or "../" in steps_text
-        )
-        if not has_non_sandbox_op:
+        if not is_non_sandbox_plan(steps):
             ok, zero_loss, _ = verify_plan_in_sandbox(data, prompt=prompt)
             results["sandbox_exec_ok"] = ok
             results["sandbox_zero_loss"] = zero_loss
@@ -1272,25 +1278,52 @@ def _reconstruct_repo_from_prompt(tmp_path: Path, prompt: str) -> None:
     if conf_m and "CONFLICTS: NONE" not in prompt:
         conf_files = re.findall(r'"([^"]+)"', conf_m.group(1))
         if conf_files:
-            target_branch = head_m.group(1) if head_m else "main"
-            run(["git", "checkout", "-b", "tsugi_conflict_side"], check=False)
-            for cf in conf_files:
-                fp = tmp_path / cf
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text("incoming = 2\n", encoding="utf-8")
-                run(["git", "add", cf], check=False)
-            run(["git", "commit", "-m", "theirs change"], check=False)
-            run(["git", "checkout", target_branch], check=False)
-            for cf in conf_files:
-                fp = tmp_path / cf
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text("ours = 1\n", encoding="utf-8")
-                run(["git", "add", cf], check=False)
-            run(["git", "commit", "-m", "ours change"], check=False)
-            if "REBASE in progress" in prompt or "INTERACTIVE_REBASE" in prompt:
-                run(["git", "rebase", "tsugi_conflict_side"], check=False)
+            if "REVERT in progress" in prompt:
+                for cf in conf_files:
+                    fp = tmp_path / cf
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text("revert_target = 2\n", encoding="utf-8")
+                    run(["git", "add", cf], check=False)
+                run(["git", "commit", "-m", "commit to revert"], check=False)
+                for cf in conf_files:
+                    fp = tmp_path / cf
+                    fp.write_text("newer_change = 3\n", encoding="utf-8")
+                    run(["git", "add", cf], check=False)
+                run(["git", "commit", "-m", "conflicting later commit"], check=False)
+                run(["git", "revert", "--no-edit", "HEAD~1"], check=False)
             else:
-                run(["git", "merge", "tsugi_conflict_side"], check=False)
+                target_branch = head_m.group(1) if head_m else "main"
+                run(["git", "checkout", "-b", "tsugi_conflict_side"], check=False)
+                for cf in conf_files:
+                    fp = tmp_path / cf
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text("incoming = 2\n", encoding="utf-8")
+                    run(["git", "add", cf], check=False)
+                run(["git", "commit", "-m", "theirs change"], check=False)
+                run(["git", "checkout", target_branch], check=False)
+                for cf in conf_files:
+                    fp = tmp_path / cf
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text("ours = 1\n", encoding="utf-8")
+                    run(["git", "add", cf], check=False)
+                run(["git", "commit", "-m", "ours change"], check=False)
+                if "REBASE in progress" in prompt or "INTERACTIVE_REBASE" in prompt:
+                    run(["git", "rebase", "tsugi_conflict_side"], check=False)
+                else:
+                    run(["git", "merge", "tsugi_conflict_side"], check=False)
+    elif "REBASE in progress" in prompt or "INTERACTIVE_REBASE" in prompt:
+        target_branch = head_m.group(1) if head_m else "main"
+        run(["git", "checkout", "-b", "tsugi_conflict_side"], check=False)
+        (tmp_path / "rebased_change.txt").write_text("theirs = 2\n", encoding="utf-8")
+        run(["git", "add", "rebased_change.txt"], check=False)
+        run(["git", "commit", "-m", "theirs rebase target"], check=False)
+        run(["git", "checkout", target_branch], check=False)
+        (tmp_path / "rebased_change.txt").write_text("ours = 1\n", encoding="utf-8")
+        run(["git", "add", "rebased_change.txt"], check=False)
+        run(["git", "commit", "-m", "ours commit to rebase"], check=False)
+        run(["git", "rebase", "tsugi_conflict_side"], check=False)
+        (tmp_path / "rebased_change.txt").write_text("resolved = 3\n", encoding="utf-8")
+        run(["git", "add", "rebased_change.txt"], check=False)
     elif "MERGE in progress" in prompt:
         target_branch = head_m.group(1) if head_m else "main"
         run(["git", "checkout", "-b", "tsugi_merge_side"], check=False)
@@ -1600,6 +1633,7 @@ def _resolve_llama_server_bin(
 
     for cand in (
         "llama-server",
+        "/content/llama-cuda/llama-server",
         "/content/llama.cpp/build/bin/llama-server",
         "/content/llama.cpp/llama-server",
         "llama.cpp/build/bin/llama-server",
@@ -1623,6 +1657,8 @@ class _LlamaServerSession:
         self.port = self._pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.proc = None
+        self._log_fh = None
+        self._log_path: Optional[Path] = None
 
     @staticmethod
     def _pick_free_port() -> int:
@@ -1631,8 +1667,28 @@ class _LlamaServerSession:
             s.bind(("127.0.0.1", 0))
             return int(s.getsockname()[1])
 
+    @staticmethod
+    def _gpu_available() -> bool:
+        import shutil
+        import subprocess
+
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            try:
+                res = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=3)
+                if res.returncode == 0 and res.stdout.strip():
+                    return True
+            except Exception:
+                pass
+        try:
+            import torch  # type: ignore
+            return bool(torch.cuda.is_available())
+        except Exception:
+            return False
+
     def __enter__(self) -> "_LlamaServerSession":
         import subprocess
+        import tempfile
         import time
         import urllib.error
         import urllib.request
@@ -1645,10 +1701,31 @@ class _LlamaServerSession:
             "--port", str(self.port),
             "--parallel", "1",
         ]
+        if self._gpu_available():
+            cmd.extend(["-ngl", "99"])
+
+        server_dir = str(Path(self.server_bin).resolve().parent)
+        env = os.environ.copy()
+        existing_ld = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{server_dir}{os.pathsep}{existing_ld}" if existing_ld else server_dir
+        existing_path = env.get("PATH", "")
+        env["PATH"] = f"{server_dir}{os.pathsep}{existing_path}" if existing_path else server_dir
+
+        # Write stderr to an unbuffered temp log file to prevent 64 KB pipe deadlocks on long eval runs
+        self._log_fh = tempfile.NamedTemporaryFile(
+            mode="w+",
+            prefix="tsugi_llama_server_",
+            suffix=".log",
+            encoding="utf-8",
+            errors="replace",
+            delete=False,
+        )
+        self._log_path = Path(self._log_fh.name)
         self.proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=self._log_fh,
+            env=env,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -1656,8 +1733,14 @@ class _LlamaServerSession:
         deadline = time.time() + 60.0
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                err_txt = (self.proc.stderr.read() if self.proc.stderr else "")[-1500:]
-                raise RuntimeError(f"llama-server exited prematurely ({self.proc.returncode}): {err_txt}")
+                try:
+                    self._log_fh.flush()
+                    err_txt = self._log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                except Exception:
+                    err_txt = ""
+                rc = self.proc.returncode
+                self.__exit__(None, None, None)
+                raise RuntimeError(f"llama-server exited prematurely ({rc}): {err_txt}")
             try:
                 with urllib.request.urlopen(f"{self.base_url}/health", timeout=2.0) as resp:
                     if resp.status == 200:
@@ -1674,11 +1757,18 @@ class _LlamaServerSession:
                 self.proc.wait(timeout=5)
             except Exception:
                 self.proc.kill()
-        if self.proc is not None and self.proc.stderr is not None:
+        if self._log_fh is not None:
             try:
-                self.proc.stderr.close()
+                self._log_fh.close()
             except Exception:
                 pass
+            self._log_fh = None
+        if self._log_path is not None:
+            try:
+                self._log_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._log_path = None
         self.proc = None
 
     def complete(self, prompt: str, grammar_text: Optional[str] = None, n_predict: int = 384) -> str:
