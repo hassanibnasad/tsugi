@@ -7,12 +7,12 @@
 - **Base Model:** [Qwen/Qwen2.5-Coder-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct)
 - **Low-Memory Fallback:** [unsloth/Qwen3-0.6B-GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) (`Qwen3-0.6B-Q4_K_M.gguf`, ~397 MB when free RAM < 1.2 GB)
 - **License:** Apache 2.0
-- **Quantization:** Fine-tuned release (`Q8_0` quantized GGUF distributed as `tsugi-1.5b-q4_k_m.gguf`) / Stock fallback (`Q4_K_M`)
-- **Primary File Format:** GGUF (`tsugi-1.5b-q4_k_m.gguf` / stock `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf`)
+- **Quantization:** Fine-tuned release (`Q8_0` quantized GGUF distributed as `tsugi-1.5b-q8_0.gguf`) / Stock fallback (`Q4_K_M`)
+- **Primary File Format:** GGUF (`tsugi-1.5b-q8_0.gguf` / stock `qwen2.5-coder-1.5b-instruct-q4_k_m.gguf`)
 - **Model Size:** ~1.65 GB fine-tuned / ~1.12 GB stock (`mmap` + `q8_0` KV-cache quantization on 8 GB CPU laptops)
 - **Stock Qwen2.5-Coder-1.5B SHA-256:** `cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046`
-- **Fine-Tuned `tsugi-1.5b-q4_k_m.gguf` SHA-256:** `c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51`
-- **Inference Runtime:** CPU-tuned idle-timeout `llama-server` daemon (with `cache_prompt` KV prefix reuse and `llama-cli` fallback) with GBNF grammar constraints (`tsugi_plan.gbnf`, `tsugi_agent_step.gbnf`, `tsugi_merge.gbnf`, `tsugi_split.gbnf`)
+- **Fine-Tuned `tsugi-1.5b-q8_0.gguf` SHA-256:** `e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821`
+- **Inference Runtime:** CPU-tuned idle-timeout `llama-server` daemon (with `cache_prompt` KV prefix reuse and `llama-cli` fallback) with GBNF grammar constraints (`tsugi_plan.gbnf`, `tsugi_agent_step.gbnf`, `tsugi_agent_step_post_clarify.gbnf`, `tsugi_merge.gbnf`, `tsugi_split.gbnf`)
 
 ---
 
@@ -96,7 +96,7 @@ Developers do not need to manually download model weights or install Python:
 # Automated zero-touch setup: downloads llama-server/llama-cli + fine-tuned tsugi-1.5b & Qwen3-0.6B fallback
 tsugi setup
 tsugi setup --stock                       # Opt into stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
-tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q8_0.gguf
 
 # Check system readiness and warm daemon status
 tsugi status

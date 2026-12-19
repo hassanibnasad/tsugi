@@ -39,14 +39,14 @@ pub const DEFAULT_STOCK_MODEL_SHA256: &str =
 
 /// Swappable custom fine-tuned model URL constant.
 pub const CUSTOM_FINETUNE_MODEL_URL: &str =
-    "https://huggingface.co/hassanibnasad/tsugi-1.5b/resolve/main/tsugi-1.5b-q4_k_m.gguf";
+    "https://huggingface.co/hassanibnasad/tsugi-1.5b/resolve/main/tsugi-1.5b-q8_0.gguf";
 
 /// Default fine-tuned model filename.
-pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "tsugi-1.5b-q4_k_m.gguf";
+pub const CUSTOM_FINETUNE_MODEL_FILENAME: &str = "tsugi-1.5b-q8_0.gguf";
 
-/// Verified SHA-256 for the published fine-tuned GGUF on `hassanibnasad/tsugi-1.5b`
-/// (verified via `eval_bench.py --all-tasks --sandbox --gate`).
-pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = Some("c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51");
+/// Verified SHA-256 for the published v2.1 fine-tuned GGUF on `hassanibnasad/tsugi-1.5b`
+/// (100.0% held-out, 93.3% OOD, 100.0% zero data loss & sandbox exec).
+pub const CUSTOM_FINETUNE_MODEL_SHA256: Option<&str> = Some("e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821");
 
 /// Default low-memory fallback model URL (Qwen3-0.6B Q4_K_M, ~397 MB).
 pub const DEFAULT_FALLBACK_MODEL_URL: &str =

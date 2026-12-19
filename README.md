@@ -71,7 +71,7 @@ tsugi split                               # Interactive review & progressive com
 # Automated zero-touch setup (downloads llama-server/llama-cli + fine-tuned tsugi-1.5b & Qwen3-0.6B fallback into ~/.tsugi/)
 tsugi setup
 tsugi setup --stock                       # Explicitly use stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
-tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q4_k_m.gguf (~1.65 GB)
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q8_0.gguf (~1.65 GB)
 
 # Check system readiness, CPU threading, and daemon status
 tsugi status
@@ -110,7 +110,7 @@ The primary fine-tuned model ([hassanibnasad/tsugi-1.5b](https://huggingface.co/
 
 | Model | Quantization | Size / RAM | Role |
 |-------|-------------|------------|------|
-| [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) (fine-tuned) | `Q8_0` GGUF (`tsugi-1.5b-q4_k_m.gguf`) | ~1.65 GB | Default Primary (≥ 1.2 GB free RAM) |
+| [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) (fine-tuned) | `Q8_0` GGUF (`tsugi-1.5b-q8_0.gguf`) | ~1.65 GB | Default Primary (≥ 1.2 GB free RAM) |
 | Qwen2.5-Coder-1.5B-Instruct (`--stock`) | `Q4_K_M` | ~1.12 GB | Stock Primary fallback |
 | Qwen3-0.6B | `Q4_K_M` | ~397 MB | Low-memory fallback (< 1.2 GB free RAM) |
 

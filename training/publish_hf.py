@@ -22,7 +22,7 @@ from typing import Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_REPO_ID = "hassanibnasad/tsugi-1.5b"
-DEFAULT_GGUF_NAME = "tsugi-1.5b-q4_k_m.gguf"
+DEFAULT_GGUF_NAME = "tsugi-1.5b-q8_0.gguf"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -187,7 +187,7 @@ def main() -> None:
     parser.add_argument(
         "--gguf-path",
         default=str(Path.home() / ".tsugi" / "models" / DEFAULT_GGUF_NAME),
-        help="Path to exported tsugi-1.5b-q4_k_m.gguf",
+        help="Path to exported tsugi-1.5b-q8_0.gguf",
     )
     parser.add_argument("--lora-dir", default=None, help="Optional LoRA adapter directory to include under lora/")
     parser.add_argument("--llama-server", default=None, help="Optional llama-server binary for gate evaluation")
