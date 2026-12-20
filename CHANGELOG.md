@@ -6,6 +6,30 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- **Direct `REPLY` action & post-clarification GBNF grammar (`grammars/`, `tsugi-core`, `tsugi-cli`)**:
+  - Added `REPLY` to `tsugi_agent_step.gbnf` (`AgentDecision::Reply`, `AgentPlanOutcome::Reply`) for read-only Q&A and no-op states, and added `tsugi_agent_step_post_clarify.gbnf` omitting `ASK_CLARIFICATION` to prevent clarification loops.
+  - Added structured `CLARIFICATION_QA:` context (`ClarificationContext`, `plan_agentic_after_clarification`) across `tsugi fix` and the interactive REPL.
+- **Multi-branch rollback snapshots (`safety_vault.rs`, `ledger.rs`)**:
+  - Snapshot, pin, and restore all local `refs/heads/*` branch tips alongside `HEAD` and stash snapshots on `tsugi undo`.
+- **Expanded read-only inspection whitelist (`guardrail.rs`)**:
+  - Permitted `rev-list`, `cherry`, `for-each-ref`, `describe`, `shortlog`, `count-objects`, and read-only `remote` queries during bounded agentic `INSPECT` loops.
+- **v2.1 fine-tuned model & evaluation pipeline (`training/`, `config.rs`, `MODEL_CARD.md`)**:
+  - Pinned published `hassanibnasad/tsugi-1.5b` v2.1 `Q8_0` artifact (`tsugi-1.5b-q8_0.gguf`, SHA-256 `e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821`: `100.0%` on 200 held-out scenarios, `93.3%` / 28/30 on curated OOD suite, `100.0%` zero data loss & sandbox execution).
+  - Updated `synthetic_generator.py` (12k multi-task v2.1 data, expanded zero-observation direct `PLAN`, varied `ASK_CLARIFICATION` thoughts, clean-tree grounding), `train_unsloth.py` (assistant-only loss masking, `--sft-epochs 1` / `--grpo-steps 200` defaults, drift-free dequantized 4-bit merge & `Q8_0`/`Q4_K_M` export, anti-hallucination GRPO penalties), and `eval_bench.py` (`llama-server` `/completion` runner with temp stderr log & GPU flags, post-clarify grammar routing, 30-scenario `--ood-eval`, improved sandbox reconstruction).
+
+### Changed
+- Switched `plan_with_history` and `plan_agentic` to LLM-first routing whenever the inference backend is ready and `user_intent` is non-empty, reserving Tier-0 for empty-intent `tsugi fix`/`diagnose` or offline/error fallback.
+- Prioritized configured `openai_api_base` endpoints ahead of starting the local `llama-server` daemon in `query_llm_with_messages` and `ReplSession::new`.
+- Updated `MODEL_CARD.md`, `README.md`, and `training/publish_hf.py` defaults to reference `tsugi-1.5b-q8_0.gguf` and `tsugi_agent_step_post_clarify.gbnf`.
+
+### Fixed
+- Eliminated clean-tree dirty-file hallucinations and post-clarification repeat loops seen in v1 (verified live in scratch-repo CPU smoke tests covering `REPLY`, branch merge `PLAN`, `tsugi undo`, and `undo my last commit` clarification → soft reset).
+- Fixed inconsistent `risk_tier` labels for `git restore --staged` (`MUTATING_SAFE`), single-file `git restore` (`MUTATING_DANGEROUS`), and `git reset --soft` (`HISTORY_REWRITE`), plus missing `Tuple` import in `train_unsloth.py` and `stderr=subprocess.PIPE` deadlock in `eval_bench.py`.
+- Warned during `tsugi undo` when the prior operation executed `git push`.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
