@@ -4,7 +4,7 @@
 //! (`:1:` ancestor base, `:2:` ours, `:3:` theirs), hunk-level splicing for large files,
 //! optional verification hooks, and atomic rollback protection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -19,12 +19,13 @@ use crate::backend_client::{
 };
 use crate::engine::{format_chatml_prompt, query_llm_with_messages};
 use crate::guardrail;
-use crate::probe::{ConflictStageBlobs, read_conflict_stage_blobs};
+use crate::probe::read_conflict_stage_blobs;
+use crate::read_tools;
 use crate::safety_vault::SafetyVault;
 use crate::types::{
     ConflictEntry, ConflictType, EscalatedEndpoint, EscalationTaskKind, ExecutionStep,
-    InferenceRoute, MergeSynthesis, PlanSource, RepoState, ResolutionPlan, RiskTier,
-    SnapshotRecord, TsugiConfig, TsugiError,
+    InferenceRoute, MergeSynthesis, PlanSource, ReadOnlyToolCall, RepoState, ResolutionPlan,
+    RiskTier, SnapshotRecord, TsugiConfig, TsugiError, resolve_inference_budgets,
 };
 
 const MERGE_SYSTEM_PROMPT: &str = r#"You are tsugi, an enterprise-grade 3-way Git merge conflict resolver.
@@ -42,6 +43,7 @@ struct ConflictSpan {
     end_line: usize, // exclusive
     ours_label: String,
     theirs_label: String,
+    has_diff3_base: bool,
     base_lines: Vec<String>,
     ours_lines: Vec<String>,
     theirs_lines: Vec<String>,
@@ -79,6 +81,7 @@ fn parse_conflict_spans(lines: &[&str]) -> Vec<ConflictSpan> {
     let mut state = State::Outside;
     let mut start_line = 0;
     let mut ours_label = String::new();
+    let mut has_diff3_base = false;
     let mut base_lines = Vec::new();
     let mut ours_lines = Vec::new();
     let mut theirs_lines = Vec::new();
@@ -88,6 +91,7 @@ fn parse_conflict_spans(lines: &[&str]) -> Vec<ConflictSpan> {
             state = State::Ours;
             start_line = idx;
             ours_label = line.trim_start_matches("<<<<<<<").trim().to_string();
+            has_diff3_base = false;
             base_lines.clear();
             ours_lines.clear();
             theirs_lines.clear();
@@ -95,7 +99,10 @@ fn parse_conflict_spans(lines: &[&str]) -> Vec<ConflictSpan> {
         }
         match state {
             State::Outside => {}
-            State::Ours if line.starts_with("|||||||") => state = State::Base,
+            State::Ours if line.starts_with("|||||||") => {
+                has_diff3_base = true;
+                state = State::Base;
+            }
             State::Ours | State::Base if line.starts_with("=======") => state = State::Theirs,
             State::Theirs if line.starts_with(">>>>>>>") => {
                 let theirs_label = line.trim_start_matches(">>>>>>>").trim().to_string();
@@ -104,6 +111,7 @@ fn parse_conflict_spans(lines: &[&str]) -> Vec<ConflictSpan> {
                     end_line: idx + 1,
                     ours_label: std::mem::take(&mut ours_label),
                     theirs_label,
+                    has_diff3_base,
                     base_lines: std::mem::take(&mut base_lines),
                     ours_lines: std::mem::take(&mut ours_lines),
                     theirs_lines: std::mem::take(&mut theirs_lines),
@@ -146,6 +154,1085 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     format!("{clipped}\n... (truncated)")
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// `:1:` Hunk-Base Extraction (§2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Extract the aligned common-ancestor lines for every conflict span in `working_lines`.
+///
+/// - `diff3` spans (`has_diff3_base == true`) return `Some(span.base_lines)` verbatim (even if empty).
+/// - Missing `:1:` (`base_text == None`) returns `None`.
+/// - Standard `merge` style aligns `working_lines` context windows around each span against `:1:`
+///   with a monotonic `min_cursor` and joint `(b_start, b_end)` scoring across `skip = 0..=4`.
+fn extract_all_hunk_bases(
+    working_lines: &[&str],
+    spans: &[ConflictSpan],
+    base_text: Option<&str>,
+) -> Vec<Option<Vec<String>>> {
+    let base_lines: Option<Vec<&str>> = base_text.map(|b| b.lines().collect());
+    let mut results = Vec::with_capacity(spans.len());
+    let mut min_cursor: usize = 0;
+    let mut prev_aligned = false;
+
+    for (i, span) in spans.iter().enumerate() {
+        if span.has_diff3_base {
+            results.push(Some(span.base_lines.clone()));
+            prev_aligned = false;
+            continue;
+        }
+
+        let Some(ref b_lines) = base_lines else {
+            results.push(None);
+            prev_aligned = false;
+            continue;
+        };
+
+        let m = b_lines.len();
+        let prev_end = if i == 0 { 0 } else { spans[i - 1].end_line };
+        let next_start = if i + 1 == spans.len() {
+            working_lines.len()
+        } else {
+            spans[i + 1].start_line
+        };
+
+        let before_full = &working_lines[prev_end..span.start_line];
+        let before_ctx = if before_full.len() > 80 {
+            &before_full[before_full.len() - 80..]
+        } else {
+            before_full
+        };
+
+        let after_full = &working_lines[span.end_line..next_start];
+        let after_ctx = if after_full.len() > 80 {
+            &after_full[..80]
+        } else {
+            after_full
+        };
+
+        // (pos, match_len, skip)
+        let mut before_candidates: Vec<(usize, usize, usize)> = Vec::new();
+        if span.start_line == 0 || (i > 0 && prev_aligned && prev_end == span.start_line) {
+            before_candidates.push((min_cursor, 100, 0));
+        }
+        if !before_ctx.is_empty() {
+            let mut seen: HashSet<(usize, usize)> = HashSet::new();
+            for skip in 0..=4 {
+                if skip >= before_ctx.len() {
+                    break;
+                }
+                let avail = before_ctx.len() - skip;
+                let anchor_end = before_ctx.len() - skip;
+                for k in (1..=avail.min(10)).rev() {
+                    if min_cursor + k > m {
+                        continue;
+                    }
+                    let needle = &before_ctx[anchor_end - k..anchor_end];
+                    for start in min_cursor..=(m - k) {
+                        if &b_lines[start..start + k] == needle {
+                            let b_start = start + k;
+                            if seen.insert((b_start, skip)) {
+                                before_candidates.push((b_start, k, skip));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut after_candidates: Vec<(usize, usize, usize)> = Vec::new();
+        if span.end_line == working_lines.len() {
+            after_candidates.push((m, 100, 0));
+        }
+        if !after_ctx.is_empty() {
+            let mut seen: HashSet<(usize, usize)> = HashSet::new();
+            for skip in 0..=4 {
+                if skip >= after_ctx.len() {
+                    break;
+                }
+                let avail = after_ctx.len() - skip;
+                for k in (1..=avail.min(10)).rev() {
+                    if min_cursor + k > m {
+                        continue;
+                    }
+                    let needle = &after_ctx[skip..skip + k];
+                    for start in min_cursor..=(m - k) {
+                        if &b_lines[start..start + k] == needle {
+                            let b_end = start;
+                            if seen.insert((b_end, skip)) {
+                                after_candidates.push((b_end, k, skip));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let expected_len = span.ours_lines.len().max(span.theirs_lines.len());
+        let expected_pos = (span.start_line.saturating_mul(m)) / working_lines.len().max(1);
+        let mut best: Option<(isize, usize, usize, usize, usize)> = None;
+
+        for &(b_start, b_len, b_skip) in &before_candidates {
+            for &(b_end, a_len, a_skip) in &after_candidates {
+                if b_start < min_cursor || b_start > b_end || b_end > m {
+                    continue;
+                }
+                if b_len == 0 && a_len == 0 {
+                    continue;
+                }
+                let score =
+                    ((b_len + a_len) as isize) * 100 - ((b_skip + a_skip) as isize) * 25;
+                let distortion = (b_end - b_start).abs_diff(expected_len);
+                let pos_diff = b_start.abs_diff(expected_pos);
+
+                let is_better = match best {
+                    None => true,
+                    Some((best_score, best_dist, best_pos, best_start, _)) => {
+                        (score > best_score)
+                            || (score == best_score && distortion < best_dist)
+                            || (score == best_score
+                                && distortion == best_dist
+                                && pos_diff < best_pos)
+                            || (score == best_score
+                                && distortion == best_dist
+                                && pos_diff == best_pos
+                                && b_start < best_start)
+                    }
+                };
+                if is_better {
+                    best = Some((score, distortion, pos_diff, b_start, b_end));
+                }
+            }
+        }
+
+        if let Some((_, _, _, b_start, b_end)) = best {
+            min_cursor = b_end;
+            prev_aligned = true;
+            results.push(Some(
+                b_lines[b_start..b_end]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ));
+        } else {
+            prev_aligned = false;
+            results.push(None);
+        }
+    }
+
+    results
+}
+
+fn render_base_snippet(extracted: Option<&[String]>, snippet_limit: usize) -> String {
+    match extracted {
+        Some([]) => "(empty common ancestor — pure insertion)".to_string(),
+        Some(lines) => clip_chars(&lines.join("\n"), snippet_limit),
+        None => "(no common ancestor snippet)".to_string(),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Deterministic Whitespace & Import-Order Conflict Resolution (§3.2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeterministicSpanResolution {
+    resolved_lines: Vec<String>,
+    rationale: String,
+}
+
+fn is_indentation_sensitive_file(rel_path: &str) -> bool {
+    let file_name = Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    if file_name == "makefile"
+        || file_name.starts_with("makefile.")
+        || file_name == "gnumakefile"
+    {
+        return true;
+    }
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "py" | "pyi"
+            | "yaml"
+            | "yml"
+            | "mk"
+            | "nim"
+            | "hs"
+            | "jade"
+            | "pug"
+            | "coffee"
+            | "styl"
+            | "sass"
+    )
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_delim_punct(c: char) -> bool {
+    matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+}
+
+/// Normalize horizontal whitespace within a single line while preserving identifier boundaries.
+fn normalize_horizontal_ws(line: &str) -> String {
+    let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
+    let mut out = String::with_capacity(trimmed.len());
+    let mut pending_ws = false;
+    let mut last_char: Option<char> = None;
+
+    for c in trimmed.chars() {
+        if c == ' ' || c == '\t' {
+            if last_char.is_some() {
+                pending_ws = true;
+            }
+            continue;
+        }
+        if pending_ws {
+            if let Some(prev) = last_char {
+                let both_ident = is_ident_char(prev) && is_ident_char(c);
+                let both_non_delim_punct = !is_ident_char(prev)
+                    && !is_delim_punct(prev)
+                    && !is_ident_char(c)
+                    && !is_delim_punct(c);
+                if both_ident || both_non_delim_punct {
+                    out.push(' ');
+                }
+            }
+            pending_ws = false;
+        }
+        out.push(c);
+        last_char = Some(c);
+    }
+
+    out
+}
+
+fn line_has_string_or_comment_marker(line: &str) -> bool {
+    line.contains('\'')
+        || line.contains('"')
+        || line.contains('`')
+        || line.contains("//")
+        || line.contains('#')
+        || line.contains("/*")
+        || line.contains("*/")
+        || line.contains("--")
+}
+
+fn pick_non_base_side(
+    ours: &[String],
+    theirs: &[String],
+    extracted_base: Option<&[String]>,
+) -> Vec<String> {
+    if let Some(base) = extracted_base
+        && ours == base
+        && theirs != base
+    {
+        return theirs.to_vec();
+    }
+    ours.to_vec()
+}
+
+fn try_resolve_whitespace_span(
+    rel_path: &str,
+    span: &ConflictSpan,
+    extracted_base: Option<&[String]>,
+) -> Option<DeterministicSpanResolution> {
+    let ours = &span.ours_lines;
+    let theirs = &span.theirs_lines;
+
+    // Rule A1: Exact / EOL / trailing-WS / blank-line equivalence (safe for all extensions)
+    let ours_a1: Vec<&str> = ours
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect();
+    let theirs_a1: Vec<&str> = theirs
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect();
+
+    if ours_a1 == theirs_a1 {
+        let resolved_lines = pick_non_base_side(ours, theirs, extracted_base);
+        return Some(DeterministicSpanResolution {
+            resolved_lines,
+            rationale: "trailing whitespace / blank-line equivalence".to_string(),
+        });
+    }
+
+    // Rule A2: Indentation / horizontal whitespace equivalence (non-indentation-sensitive only)
+    if is_indentation_sensitive_file(rel_path) {
+        return None;
+    }
+
+    let ours_nb: Vec<&str> = ours
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let theirs_nb: Vec<&str> = theirs
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+
+    if ours_nb.is_empty() || ours_nb.len() != theirs_nb.len() {
+        return None;
+    }
+
+    for (&o_line, &t_line) in ours_nb.iter().zip(theirs_nb.iter()) {
+        if o_line != t_line
+            && (line_has_string_or_comment_marker(o_line)
+                || line_has_string_or_comment_marker(t_line))
+        {
+            return None;
+        }
+        if normalize_horizontal_ws(o_line) != normalize_horizontal_ws(t_line) {
+            return None;
+        }
+    }
+
+    let resolved_lines = pick_non_base_side(ours, theirs, extracted_base);
+    Some(DeterministicSpanResolution {
+        resolved_lines,
+        rationale: "horizontal whitespace / indentation equivalence".to_string(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportLang {
+    Rust,
+    JsTs,
+    Python,
+    Go,
+    Java,
+    Kotlin,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedImport {
+    canonical_key: String,
+    bindings: Vec<String>,
+    original_line: String,
+}
+
+fn detect_import_lang(rel_path: &str) -> Option<ImportLang> {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(ImportLang::Rust),
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Some(ImportLang::JsTs),
+        "py" | "pyi" => Some(ImportLang::Python),
+        "go" => Some(ImportLang::Go),
+        "java" => Some(ImportLang::Java),
+        "kt" | "kts" => Some(ImportLang::Kotlin),
+        _ => None,
+    }
+}
+
+fn collapse_single_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_valid_simple_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn split_top_level_commas(s: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    Some(parts)
+}
+
+fn extract_rust_use_bindings(expr: &str, parent_last: Option<&str>, out: &mut Vec<String>) -> bool {
+    let trimmed = expr.trim().trim_start_matches("::").trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return false;
+    }
+
+    if let Some(brace_open) = trimmed.find('{') {
+        if !trimmed.ends_with('}') {
+            return false;
+        }
+        let prefix = trimmed[..brace_open].trim().trim_end_matches("::").trim();
+        let next_parent = prefix
+            .rsplit("::")
+            .next()
+            .filter(|s| !s.is_empty())
+            .or(parent_last);
+        let inner = &trimmed[brace_open + 1..trimmed.len() - 1];
+        let Some(items) = split_top_level_commas(inner) else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        for item in items {
+            if !extract_rust_use_bindings(item, next_parent, out) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if trimmed.contains('}') {
+        return false;
+    }
+
+    if let Some((_path, alias)) = trimmed.split_once(" as ") {
+        let alias = alias.trim();
+        if !is_valid_simple_ident(alias) {
+            return false;
+        }
+        out.push(alias.to_string());
+        return true;
+    }
+
+    let last = trimmed.rsplit("::").next().unwrap_or("").trim();
+    if last == "self" {
+        if let Some(parent) = parent_last
+            && is_valid_simple_ident(parent)
+        {
+            out.push(parent.to_string());
+            return true;
+        }
+        return false;
+    }
+
+    if !is_valid_simple_ident(last) {
+        return false;
+    }
+    out.push(last.to_string());
+    true
+}
+
+fn parse_rust_import_line(raw_line: &str) -> Option<ParsedImport> {
+    let t = raw_line.trim();
+    if t.contains("//") || t.contains("/*") || t.contains("*/") || t.contains('*') {
+        return None;
+    }
+    let body = t.strip_prefix("use ")?.strip_suffix(';')?.trim();
+    if body.is_empty() || body.contains(';') {
+        return None;
+    }
+    let mut bindings = Vec::new();
+    if !extract_rust_use_bindings(body, None, &mut bindings) || bindings.is_empty() {
+        return None;
+    }
+    Some(ParsedImport {
+        canonical_key: collapse_single_spaces(t),
+        bindings,
+        original_line: raw_line.to_string(),
+    })
+}
+
+fn parse_js_ts_import_line(raw_line: &str) -> Option<ParsedImport> {
+    let t = raw_line.trim();
+    if t.contains("//")
+        || t.contains("/*")
+        || t.contains("*/")
+        || t.contains("require(")
+        || !t.starts_with("import")
+    {
+        return None;
+    }
+    let mut no_semi = t;
+    if let Some(stripped) = no_semi.strip_suffix(';') {
+        no_semi = stripped.trim_end();
+    }
+    if no_semi.contains(';') {
+        return None;
+    }
+    let after_import = no_semi.strip_prefix("import")?.trim_start();
+    // Exclude bare side-effect imports (`import './foo'`, `import "pkg"`)
+    if after_import.starts_with('\'') || after_import.starts_with('"') {
+        return None;
+    }
+
+    // Must have `from '...'` or `from "..."` at the end
+    let quote = if after_import.ends_with('\'') {
+        '\''
+    } else if after_import.ends_with('"') {
+        '"'
+    } else {
+        return None;
+    };
+    let without_end_q = &after_import[..after_import.len() - 1];
+    let mod_start_q = without_end_q.rfind(quote)?;
+    let mod_spec = &without_end_q[mod_start_q + 1..];
+    if mod_spec.is_empty() {
+        return None;
+    }
+    let before_mod = without_end_q[..mod_start_q].trim_end();
+    let clause = before_mod.strip_suffix("from")?.trim();
+    if clause.is_empty() {
+        return None;
+    }
+
+    // Strip optional `type ` prefix (`import type { Foo } from ...`)
+    let clause = clause
+        .strip_prefix("type ")
+        .map(str::trim_start)
+        .unwrap_or(clause);
+    if clause.is_empty() {
+        return None;
+    }
+
+    // Check brace balance in clause
+    let open_braces = clause.matches('{').count();
+    let close_braces = clause.matches('}').count();
+    if open_braces != close_braces || open_braces > 1 {
+        return None;
+    }
+
+    let mut bindings = Vec::new();
+    if let Some(brace_start) = clause.find('{') {
+        let brace_end = clause.rfind('}')?;
+        if brace_end < brace_start {
+            return None;
+        }
+        let prefix = clause[..brace_start].trim();
+        if !prefix.is_empty() {
+            let def_name = prefix.strip_suffix(',')?.trim();
+            if !is_valid_simple_ident(def_name) {
+                return None;
+            }
+            bindings.push(def_name.to_string());
+        }
+        let suffix = clause[brace_end + 1..].trim();
+        if !suffix.is_empty() {
+            return None;
+        }
+        let inner = &clause[brace_start + 1..brace_end];
+        let items = split_top_level_commas(inner)?;
+        if items.is_empty() {
+            return None;
+        }
+        for item in items {
+            let item = item.strip_prefix("type ").map(str::trim_start).unwrap_or(item);
+            if let Some((orig, alias)) = item.split_once(" as ") {
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if !is_valid_simple_ident(orig) || !is_valid_simple_ident(alias) {
+                    return None;
+                }
+                bindings.push(alias.to_string());
+            } else {
+                if !is_valid_simple_ident(item) {
+                    return None;
+                }
+                bindings.push(item.to_string());
+            }
+        }
+    } else if let Some(ns_rest) = clause.strip_prefix('*') {
+        let alias = ns_rest.trim().strip_prefix("as ")?.trim();
+        if !is_valid_simple_ident(alias) {
+            return None;
+        }
+        bindings.push(alias.to_string());
+    } else {
+        if !is_valid_simple_ident(clause) {
+            return None;
+        }
+        bindings.push(clause.to_string());
+    }
+
+    if bindings.is_empty() {
+        return None;
+    }
+
+    Some(ParsedImport {
+        canonical_key: collapse_single_spaces(t),
+        bindings,
+        original_line: raw_line.to_string(),
+    })
+}
+
+fn is_valid_py_dotted(s: &str, allow_leading_dots: bool) -> bool {
+    let trimmed = if allow_leading_dots {
+        s.trim_start_matches('.')
+    } else {
+        s
+    };
+    if trimmed.is_empty() {
+        return allow_leading_dots && !s.is_empty() && s.chars().all(|c| c == '.');
+    }
+    trimmed.split('.').all(is_valid_simple_ident)
+}
+
+fn parse_python_import_line(raw_line: &str) -> Option<ParsedImport> {
+    // Top-level imports only (zero leading whitespace)
+    if raw_line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let t = raw_line.trim_end();
+    if t.contains('#')
+        || t.contains('\\')
+        || t.contains('(')
+        || t.contains(')')
+        || t.contains(';')
+        || t.contains('*')
+    {
+        return None;
+    }
+
+    let canonical_key = collapse_single_spaces(t);
+    if canonical_key.starts_with("from __future__ import ") {
+        return None;
+    }
+
+    let mut bindings = Vec::new();
+    if let Some(rest) = canonical_key.strip_prefix("import ") {
+        for part in rest.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            if let Some((mod_name, alias)) = p.split_once(" as ") {
+                let mod_name = mod_name.trim();
+                let alias = alias.trim();
+                if !is_valid_py_dotted(mod_name, false) || !is_valid_simple_ident(alias) {
+                    return None;
+                }
+                bindings.push(alias.to_string());
+            } else {
+                if !is_valid_py_dotted(p, false) {
+                    return None;
+                }
+                bindings.push(p.to_string());
+            }
+        }
+    } else {
+        let rest = canonical_key.strip_prefix("from ")?;
+        let (mod_name, names_str) = rest.split_once(" import ")?;
+        let mod_name = mod_name.trim();
+        if !is_valid_py_dotted(mod_name, true) {
+            return None;
+        }
+        for part in names_str.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            if let Some((orig, alias)) = p.split_once(" as ") {
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if !is_valid_simple_ident(orig) || !is_valid_simple_ident(alias) {
+                    return None;
+                }
+                bindings.push(alias.to_string());
+            } else {
+                if !is_valid_simple_ident(p) {
+                    return None;
+                }
+                bindings.push(p.to_string());
+            }
+        }
+    }
+
+    if bindings.is_empty() {
+        return None;
+    }
+
+    Some(ParsedImport {
+        canonical_key,
+        bindings,
+        original_line: raw_line.to_string(),
+    })
+}
+
+fn is_inside_go_import_block(working_lines: &[&str], span_start: usize) -> bool {
+    for idx in (0..span_start).rev() {
+        let line = working_lines[idx].trim();
+        let code = line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code == ")" || code.starts_with(')') {
+            return false;
+        }
+        if code.starts_with("import (") || code == "import(" {
+            return true;
+        }
+        if code.starts_with("const (")
+            || code.starts_with("const(")
+            || code.starts_with("const ")
+            || code.starts_with("var (")
+            || code.starts_with("var(")
+            || code.starts_with("var ")
+            || code.starts_with("type (")
+            || code.starts_with("type(")
+            || code.starts_with("type ")
+            || code.starts_with("func ")
+            || code.starts_with("package ")
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn parse_go_import_spec(spec: &str) -> Option<String> {
+    let s = spec.trim();
+    if !s.ends_with('"') {
+        return None;
+    }
+    let open_q = s.find('"')?;
+    let pkg = &s[open_q + 1..s.len() - 1];
+    if pkg.is_empty() || pkg.contains('"') || pkg == "C" {
+        return None;
+    }
+    let alias = s[..open_q].trim();
+    if alias.is_empty() {
+        let pkg_name = pkg.rsplit('/').next().unwrap_or("").trim();
+        if !is_valid_simple_ident(pkg_name) {
+            return None;
+        }
+        return Some(pkg_name.to_string());
+    }
+    // Exclude blank side-effect (`_ "pkg"`) and dot imports (`. "pkg"`)
+    if alias == "_" || alias == "." || !is_valid_simple_ident(alias) {
+        return None;
+    }
+    Some(alias.to_string())
+}
+
+fn parse_go_import_line(raw_line: &str, inside_import_block: bool) -> Option<ParsedImport> {
+    let t = raw_line.trim();
+    if t.contains("//") || t.contains("/*") || t.contains("*/") || t == "(" || t == ")" {
+        return None;
+    }
+
+    let binding = if let Some(rest) = t.strip_prefix("import ") {
+        if raw_line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let rest_trim = rest.trim();
+        if rest_trim.starts_with('(') {
+            return None;
+        }
+        parse_go_import_spec(rest_trim)?
+    } else if inside_import_block {
+        parse_go_import_spec(t)?
+    } else {
+        return None;
+    };
+
+    Some(ParsedImport {
+        canonical_key: collapse_single_spaces(t),
+        bindings: vec![binding],
+        original_line: raw_line.to_string(),
+    })
+}
+
+fn parse_java_kt_import_line(raw_line: &str, lang: ImportLang) -> Option<ParsedImport> {
+    let t = raw_line.trim();
+    if t.contains("//") || t.contains("/*") || t.contains("*/") || t.contains('*') {
+        return None;
+    }
+    let after_import = t.strip_prefix("import ")?.trim();
+    let without_semi = match lang {
+        ImportLang::Java => {
+            let s = after_import.strip_suffix(';')?;
+            if s.contains(';') {
+                return None;
+            }
+            s.trim()
+        }
+        ImportLang::Kotlin => {
+            let s = after_import.strip_suffix(';').unwrap_or(after_import);
+            if s.contains(';') {
+                return None;
+            }
+            s.trim()
+        }
+        _ => return None,
+    };
+
+    let body = if lang == ImportLang::Java {
+        without_semi
+            .strip_prefix("static ")
+            .map(str::trim_start)
+            .unwrap_or(without_semi)
+    } else {
+        without_semi
+    };
+
+    let binding = if lang == ImportLang::Kotlin
+        && let Some((path_part, alias)) = body.split_once(" as ")
+    {
+        if !is_valid_py_dotted(path_part.trim(), false) || !is_valid_simple_ident(alias.trim()) {
+            return None;
+        }
+        alias.trim().to_string()
+    } else {
+        if !is_valid_py_dotted(body, false) {
+            return None;
+        }
+        body.rsplit('.').next()?.trim().to_string()
+    };
+
+    Some(ParsedImport {
+        canonical_key: collapse_single_spaces(t),
+        bindings: vec![binding],
+        original_line: raw_line.to_string(),
+    })
+}
+
+fn parse_import_line(
+    raw_line: &str,
+    lang: ImportLang,
+    go_inside_import_block: bool,
+) -> Option<ParsedImport> {
+    match lang {
+        ImportLang::Rust => parse_rust_import_line(raw_line),
+        ImportLang::JsTs => parse_js_ts_import_line(raw_line),
+        ImportLang::Python => parse_python_import_line(raw_line),
+        ImportLang::Go => parse_go_import_line(raw_line, go_inside_import_block),
+        ImportLang::Java | ImportLang::Kotlin => parse_java_kt_import_line(raw_line, lang),
+    }
+}
+
+fn parse_import_block(
+    lines: &[String],
+    lang: ImportLang,
+    go_inside_import_block: bool,
+) -> Option<Vec<ParsedImport>> {
+    let mut parsed = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        parsed.push(parse_import_line(line, lang, go_inside_import_block)?);
+    }
+    Some(parsed)
+}
+
+fn try_resolve_import_order_span(
+    rel_path: &str,
+    working_lines: &[&str],
+    span: &ConflictSpan,
+    extracted_base: Option<&[String]>,
+) -> Option<DeterministicSpanResolution> {
+    let lang = detect_import_lang(rel_path)?;
+    let go_inside_import_block = if lang == ImportLang::Go {
+        is_inside_go_import_block(working_lines, span.start_line)
+    } else {
+        false
+    };
+
+    let ours_parsed = parse_import_block(&span.ours_lines, lang, go_inside_import_block)?;
+    let theirs_parsed = parse_import_block(&span.theirs_lines, lang, go_inside_import_block)?;
+    if ours_parsed.is_empty() && theirs_parsed.is_empty() {
+        return None;
+    }
+
+    let base_parsed = match extracted_base {
+        Some(base_lines) => Some(parse_import_block(base_lines, lang, go_inside_import_block)?),
+        None => None,
+    };
+
+    let mut ours_map: HashMap<String, &ParsedImport> = HashMap::new();
+    for item in &ours_parsed {
+        ours_map.entry(item.canonical_key.clone()).or_insert(item);
+    }
+    let mut theirs_map: HashMap<String, &ParsedImport> = HashMap::new();
+    for item in &theirs_parsed {
+        theirs_map.entry(item.canonical_key.clone()).or_insert(item);
+    }
+
+    let ours_keys: HashSet<&str> = ours_parsed.iter().map(|i| i.canonical_key.as_str()).collect();
+    let theirs_keys: HashSet<&str> = theirs_parsed.iter().map(|i| i.canonical_key.as_str()).collect();
+
+    let should_keep = |key: &str| -> bool {
+        match &base_parsed {
+            Some(base_items) => {
+                let base_keys: HashSet<&str> =
+                    base_items.iter().map(|i| i.canonical_key.as_str()).collect();
+                (ours_keys.contains(key) && theirs_keys.contains(key))
+                    || (ours_keys.contains(key) && !base_keys.contains(key))
+                    || (theirs_keys.contains(key) && !base_keys.contains(key))
+            }
+            None => ours_keys.contains(key) || theirs_keys.contains(key),
+        }
+    };
+
+    // Build deduplicated merged list in ours-first order followed by theirs-only additions
+    let mut merged: Vec<&ParsedImport> = Vec::new();
+    let mut emitted_keys: HashSet<String> = HashSet::new();
+
+    for item in &ours_parsed {
+        if should_keep(&item.canonical_key) && emitted_keys.insert(item.canonical_key.clone()) {
+            merged.push(item);
+        }
+    }
+    for item in &theirs_parsed {
+        if should_keep(&item.canonical_key) && emitted_keys.insert(item.canonical_key.clone()) {
+            let preferred = ours_map
+                .get(&item.canonical_key)
+                .copied()
+                .unwrap_or(item);
+            merged.push(preferred);
+        }
+    }
+
+    // Bail out if any two distinct normalized imports bind the same local identifier/alias
+    let mut seen_bindings: HashMap<&str, &str> = HashMap::new();
+    for item in &merged {
+        for b in &item.bindings {
+            if let Some(&prev_key) = seen_bindings.get(b.as_str()) {
+                if prev_key != item.canonical_key {
+                    return None;
+                }
+            } else {
+                seen_bindings.insert(b.as_str(), item.canonical_key.as_str());
+            }
+        }
+    }
+
+    let ours_was_sorted = ours_parsed
+        .windows(2)
+        .all(|w| w[0].canonical_key <= w[1].canonical_key);
+    if ours_was_sorted {
+        merged.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+    }
+
+    let resolved_lines: Vec<String> = merged
+        .iter()
+        .map(|item| item.original_line.clone())
+        .collect();
+
+    Some(DeterministicSpanResolution {
+        rationale: format!("merged {} import(s) deterministically", resolved_lines.len()),
+        resolved_lines,
+    })
+}
+
+fn try_resolve_span_deterministically(
+    rel_path: &str,
+    working_lines: &[&str],
+    span: &ConflictSpan,
+    extracted_base: Option<&[String]>,
+) -> Option<DeterministicSpanResolution> {
+    if let Some(ws) = try_resolve_whitespace_span(rel_path, span, extracted_base) {
+        return Some(ws);
+    }
+    try_resolve_import_order_span(rel_path, working_lines, span, extracted_base)
+}
+
+/// Attempt to resolve an entire conflicted file deterministically (pure whitespace/EOL or
+/// pure non-colliding import-order conflicts) without calling any LLM.
+///
+/// Returns `Ok(None)` cleanly on missing/binary files, files without markers, or any hunk
+/// requiring semantic LLM resolution.
+pub fn try_resolve_file_deterministically(
+    repo_path: &Path,
+    conflict: &ConflictEntry,
+) -> Result<Option<MergeSynthesis>, TsugiError> {
+    if is_generated_lockfile(&conflict.path) {
+        return Ok(None);
+    }
+
+    let blobs = read_conflict_stage_blobs(repo_path, &conflict.path)?;
+    let Some(working) = blobs.working.as_deref() else {
+        return Ok(None);
+    };
+
+    let uses_crlf = working.contains("\r\n");
+    let line_ending = if uses_crlf { "\r\n" } else { "\n" };
+    let trailing_newline = working.ends_with('\n');
+    let lines: Vec<&str> = working.lines().collect();
+    let spans = parse_conflict_spans(&lines);
+    if spans.is_empty() {
+        return Ok(None);
+    }
+
+    let extracted_bases = extract_all_hunk_bases(&lines, &spans, blobs.base.as_deref());
+    let mut output_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut rationales: Vec<String> = Vec::with_capacity(spans.len());
+    let mut cursor = 0;
+
+    for (hunk_idx, span) in spans.iter().enumerate() {
+        let Some(det) = try_resolve_span_deterministically(
+            &conflict.path,
+            &lines,
+            span,
+            extracted_bases[hunk_idx].as_deref(),
+        ) else {
+            return Ok(None);
+        };
+
+        for line in &lines[cursor..span.start_line] {
+            output_lines.push((*line).to_string());
+        }
+        output_lines.extend(det.resolved_lines);
+        rationales.push(format!("Hunk {}: {}", hunk_idx + 1, det.rationale));
+        cursor = span.end_line;
+    }
+
+    for line in &lines[cursor..] {
+        output_lines.push((*line).to_string());
+    }
+
+    let mut resolved_content = output_lines.join(line_ending);
+    if trailing_newline && !resolved_content.ends_with('\n') {
+        resolved_content.push_str(line_ending);
+    }
+
+    if contains_conflict_markers(&resolved_content) {
+        return Ok(None);
+    }
+
+    Ok(Some(MergeSynthesis {
+        file_path: conflict.path.clone(),
+        resolved_content,
+        rationale: format!("Deterministic (no LLM): {}", rationales.join(" | ")),
+        confidence: 1.0,
+    }))
+}
+
 /// Synthesize a conflict-free merged file for `conflict` using 3-way blobs and hunk splicing.
 pub fn synthesize_conflict_resolution(
     repo_path: &Path,
@@ -181,6 +1268,9 @@ pub fn synthesize_conflict_resolution(
         )));
     }
 
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+    let extracted_bases = extract_all_hunk_bases(&lines, &spans, blobs.base.as_deref());
+
     let mut output_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut rationales: Vec<String> = Vec::with_capacity(spans.len());
     let mut min_conf: f64 = 1.0;
@@ -192,15 +1282,38 @@ pub fn synthesize_conflict_resolution(
             output_lines.push((*line).to_string());
         }
 
-        let ctx_before_start = span.start_line.saturating_sub(15);
-        let ctx_after_end = (span.end_line + 15).min(lines.len());
-        let ctx_before = clip_chars(&lines[ctx_before_start..span.start_line].join("\n"), 1200);
-        let ctx_after = clip_chars(&lines[span.end_line..ctx_after_end].join("\n"), 1200);
+        if let Some(det) = try_resolve_span_deterministically(
+            &conflict.path,
+            &lines,
+            span,
+            extracted_bases[hunk_idx].as_deref(),
+        ) {
+            output_lines.extend(det.resolved_lines);
+            rationales.push(format!(
+                "Hunk {}: Deterministic (no LLM): {}",
+                hunk_idx + 1,
+                det.rationale
+            ));
+            cursor = span.end_line;
+            continue;
+        }
+
+        let ctx_before_start = span.start_line.saturating_sub(budgets.hunk_context_lines);
+        let ctx_after_end = (span.end_line + budgets.hunk_context_lines).min(lines.len());
+        let ctx_before = clip_chars(
+            &lines[ctx_before_start..span.start_line].join("\n"),
+            budgets.hunk_snippet_char_limit,
+        );
+        let ctx_after = clip_chars(
+            &lines[span.end_line..ctx_after_end].join("\n"),
+            budgets.hunk_snippet_char_limit,
+        );
 
         let (sys, usr) = build_hunk_prompt(
             state,
             conflict,
-            &blobs,
+            extracted_bases[hunk_idx].as_deref(),
+            budgets.hunk_snippet_char_limit,
             hunk_idx + 1,
             spans.len(),
             span,
@@ -215,7 +1328,7 @@ pub fn synthesize_conflict_resolution(
             &usr,
             &chatml,
             Some(("tsugi_merge.gbnf", crate::engine::TSUGI_MERGE_GBNF)),
-            config.max_generation_tokens.max(512),
+            budgets.merge_generation_tokens,
             config,
         )?;
 
@@ -267,7 +1380,8 @@ pub fn synthesize_conflict_resolution(
 fn build_hunk_prompt(
     state: &RepoState,
     conflict: &ConflictEntry,
-    blobs: &ConflictStageBlobs,
+    extracted_base: Option<&[String]>,
+    snippet_limit: usize,
     hunk_num: usize,
     total_hunks: usize,
     span: &ConflictSpan,
@@ -292,16 +1406,9 @@ fn build_hunk_prompt(
             .join("; ")
     };
 
-    let base_snippet = if !span.base_lines.is_empty() {
-        clip_chars(&span.base_lines.join("\n"), 1200)
-    } else if let Some(ref base_full) = blobs.base {
-        clip_chars(&base_full.lines().take(40).collect::<Vec<_>>().join("\n"), 1200)
-    } else {
-        String::from("(no common ancestor snippet)")
-    };
-
-    let ours_block = clip_chars(&span.ours_lines.join("\n"), 1200);
-    let theirs_block = clip_chars(&span.theirs_lines.join("\n"), 1200);
+    let base_snippet = render_base_snippet(extracted_base, snippet_limit);
+    let ours_block = clip_chars(&span.ours_lines.join("\n"), snippet_limit);
+    let theirs_block = clip_chars(&span.theirs_lines.join("\n"), snippet_limit);
 
     let user = format!(
         "FILE: {}\nCONFLICT_TYPE: {}\nHUNK: {}/{}\nONGOING_OP: {}\nINCOMING_COMMITS: {}\n\n\
@@ -458,13 +1565,14 @@ pub fn apply_resolved_file(
 // ─────────────────────────────────────────────────────────────────────────────
 
 const VERIFY_TIMEOUT_SECS: u64 = 120;
-const WHOLE_FILE_ESCALATION_MAX_CHARS: usize = 24_000;
+const LOCKFILE_REGEN_TIMEOUT_SECS: u64 = 30;
 const REPAIR_MAX_FILES: usize = 20;
 const REPAIR_MAX_FILE_BYTES: usize = 512 * 1024;
 const REPAIR_MAX_TOOL_TURNS_PER_ITER: usize = 8;
 
 const ESCALATED_WHOLE_FILE_PROMPT: &str = r#"You are tsugi, an enterprise-grade 3-way Git merge conflict resolver.
 You receive a full conflicted file, 3-way stage blobs (:1: base, :2: ours, :3: theirs), all conflict hunks, incoming commits, and sibling conflicted files.
+You also have bounded read-only codebase tools (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`) if you need to check callers, imports, or recent commit context.
 Synthesize the complete, conflict-marker-free file content so all changes integrate cleanly and compile/pass tests together.
 
 Rules:
@@ -474,6 +1582,7 @@ Rules:
 
 const ESCALATED_HUNK_PROMPT: &str = r#"You are tsugi, an enterprise-grade 3-way Git merge conflict resolver.
 You receive a large file's conflicted hunk with expanded surrounding context, 3-way ancestor/ours/theirs windows, incoming commits, and sibling conflicted files.
+You also have bounded read-only codebase tools (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`) if needed before submitting.
 Synthesize the exact merged replacement lines for this conflicted hunk only.
 
 Rules:
@@ -484,7 +1593,10 @@ Rules:
 const REPAIR_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous repository verification repair agent.
 A batch 3-way merge resolution was applied across conflicted files, and repo-wide verification failed.
 Diagnose compiler, typecheck, import, signature, or test errors from the verification output and fix them using tools:
-- `read_repo_file`: read lines from repository files
+- `read_file` / `read_repo_file`: read lines from repository files
+- `search_code`: search repository files for an exact literal substring
+- `git_show_commit`: inspect a single commit's metadata and diff
+- `list_all_conflicts`: list active repository conflicts
 - `git_inspect`: run a strictly read-only git command
 - `patch_repo_file`: replace an exact unique substring in a repository file
 - `write_repo_file`: write complete content to a repository file (only when creating a file or replacing a whole file cleanly)
@@ -965,12 +2077,22 @@ fn run_verification_command(repo_path: &Path, cmd: &str) -> Result<VerifyOutcome
 // Phase 2A: Two-Phase Batch Conflict Synthesis, Apply, Verify & Bounded Repair
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Outcome of handling a single conflicted generated lockfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockfileOutcome {
+    pub path: String,
+    pub regenerated: bool,
+    pub command: Option<String>,
+    pub note: String,
+}
+
 /// Output of Phase 1 read-only conflict synthesis across a batch of conflicted files.
 #[derive(Debug, Clone)]
 pub struct BatchSynthesisPlan {
     pub syntheses: Vec<MergeSynthesis>,
     pub lockfiles: Vec<ConflictEntry>,
     pub skipped_tree_conflicts: Vec<ConflictEntry>,
+    pub deterministic_files: Vec<String>,
 }
 
 /// Summary of a completed (or rolled-back) batch merge + verification + repair transaction.
@@ -979,6 +2101,8 @@ pub struct BatchMergeResult {
     pub resolved_files: Vec<String>,
     pub repair_files: Vec<String>,
     pub lockfiles_handled: Vec<String>,
+    pub lockfile_outcomes: Vec<LockfileOutcome>,
+    pub deterministic_files: Vec<String>,
     pub verify_command: Option<String>,
     pub repair_iterations_used: usize,
     pub rolled_back: bool,
@@ -1078,6 +2202,7 @@ fn synthesize_escalated_conflict(
         )));
     }
 
+    let budgets = resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), config);
     let op_desc = state
         .ongoing_operation
         .as_ref()
@@ -1085,7 +2210,7 @@ fn synthesize_escalated_conflict(
         .unwrap_or_else(|| "NONE".to_string());
     let incoming = format_incoming_commits_for_merge(state, 15);
 
-    if working.chars().count() <= WHOLE_FILE_ESCALATION_MAX_CHARS {
+    if working.chars().count() <= budgets.whole_file_escalation_max_chars {
         let base_text = blobs
             .base
             .as_deref()
@@ -1141,13 +2266,15 @@ Call `submit_merge_resolution` with the complete conflict-free file content in `
             working
         );
 
-        let result: StructuredMergeResult = backend_client::query_structured_merge_synthesis(
-            endpoint,
-            ESCALATED_WHOLE_FILE_PROMPT,
-            &user_prompt,
-            endpoint.generation_tokens,
-            config,
-        )?;
+        let result: StructuredMergeResult =
+            backend_client::query_structured_merge_synthesis_with_tools(
+                repo_path,
+                endpoint,
+                ESCALATED_WHOLE_FILE_PROMPT,
+                &user_prompt,
+                budgets.merge_generation_tokens,
+                config,
+            )?;
 
         if contains_conflict_markers(&result.resolved_code) {
             return Err(TsugiError::InferenceError(format!(
@@ -1173,7 +2300,10 @@ Call `submit_merge_resolution` with the complete conflict-free file content in `
         });
     }
 
-    // Large file (> 24,000 chars): expanded hunk-by-hunk splicing
+    // Large file (> whole_file_escalation_max_chars): expanded hunk-by-hunk splicing
+    let extracted_bases = extract_all_hunk_bases(&lines, &spans, blobs.base.as_deref());
+    let ctx_char_limit = (budgets.hunk_snippet_char_limit / 2).max(1_200);
+
     let mut output_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut rationales: Vec<String> = Vec::with_capacity(spans.len());
     let mut min_conf: f64 = 1.0;
@@ -1184,20 +2314,39 @@ Call `submit_merge_resolution` with the complete conflict-free file content in `
             output_lines.push((*line).to_string());
         }
 
-        let ctx_before_start = span.start_line.saturating_sub(60);
-        let ctx_after_end = (span.end_line + 60).min(lines.len());
-        let ctx_before = clip_chars(&lines[ctx_before_start..span.start_line].join("\n"), 4_000);
-        let ctx_after = clip_chars(&lines[span.end_line..ctx_after_end].join("\n"), 4_000);
+        if let Some(det) = try_resolve_span_deterministically(
+            &conflict.path,
+            &lines,
+            span,
+            extracted_bases[hunk_idx].as_deref(),
+        ) {
+            output_lines.extend(det.resolved_lines);
+            rationales.push(format!(
+                "Hunk {}: Deterministic (no LLM): {}",
+                hunk_idx + 1,
+                det.rationale
+            ));
+            cursor = span.end_line;
+            continue;
+        }
 
-        let base_snippet = if !span.base_lines.is_empty() {
-            clip_chars(&span.base_lines.join("\n"), 8_000)
-        } else if let Some(ref base_full) = blobs.base {
-            clip_chars(base_full, 8_000)
-        } else {
-            "(no common ancestor snippet)".to_string()
-        };
-        let ours_block = clip_chars(&span.ours_lines.join("\n"), 8_000);
-        let theirs_block = clip_chars(&span.theirs_lines.join("\n"), 8_000);
+        let ctx_before_start = span.start_line.saturating_sub(budgets.hunk_context_lines);
+        let ctx_after_end = (span.end_line + budgets.hunk_context_lines).min(lines.len());
+        let ctx_before = clip_chars(
+            &lines[ctx_before_start..span.start_line].join("\n"),
+            ctx_char_limit,
+        );
+        let ctx_after = clip_chars(
+            &lines[span.end_line..ctx_after_end].join("\n"),
+            ctx_char_limit,
+        );
+
+        let base_snippet = render_base_snippet(
+            extracted_bases[hunk_idx].as_deref(),
+            budgets.hunk_snippet_char_limit,
+        );
+        let ours_block = clip_chars(&span.ours_lines.join("\n"), budgets.hunk_snippet_char_limit);
+        let theirs_block = clip_chars(&span.theirs_lines.join("\n"), budgets.hunk_snippet_char_limit);
 
         let user_prompt = format!(
             "FILE: {}\nCONFLICT_TYPE: {}\nHUNK: {}/{}\nONGOING_OP: {}\n\n\
@@ -1225,11 +2374,12 @@ Call `submit_merge_resolution` with the merged replacement lines for this hunk o
             ctx_after
         );
 
-        let result = backend_client::query_structured_merge_synthesis(
+        let result = backend_client::query_structured_merge_synthesis_with_tools(
+            repo_path,
             endpoint,
             ESCALATED_HUNK_PROMPT,
             &user_prompt,
-            endpoint.generation_tokens,
+            budgets.merge_generation_tokens,
             config,
         )?;
 
@@ -1276,8 +2426,8 @@ Call `submit_merge_resolution` with the merged replacement lines for this hunk o
     })
 }
 
-/// Phase 1 (Read-Only): Partition target conflicts into lockfiles, tree conflicts, and
-/// AI-synthesizable code/text conflicts without touching disk.
+/// Phase 1 (Read-Only): Partition target conflicts into lockfiles, tree conflicts, deterministic
+/// resolutions, and AI-synthesizable code/text conflicts without touching disk.
 pub fn synthesize_batch_conflicts(
     repo_path: &Path,
     state: &RepoState,
@@ -1287,6 +2437,7 @@ pub fn synthesize_batch_conflicts(
     let mut syntheses = Vec::new();
     let mut lockfiles = Vec::new();
     let mut skipped_tree_conflicts = Vec::new();
+    let mut deterministic_files = Vec::new();
 
     let mut code_conflicts = Vec::new();
     for conflict in target_conflicts {
@@ -1299,68 +2450,285 @@ pub fn synthesize_batch_conflicts(
         {
             skipped_tree_conflicts.push(conflict.clone());
         } else {
-            code_conflicts.push(conflict);
+            guardrail::validate_repo_relative_path(repo_path, &conflict.path)?;
+            if let Some(det_synth) = try_resolve_file_deterministically(repo_path, conflict)? {
+                deterministic_files.push(conflict.path.replace('\\', "/"));
+                syntheses.push(det_synth);
+            } else {
+                code_conflicts.push(conflict);
+            }
         }
     }
 
-    let task = if target_conflicts.len() > 1 {
-        EscalationTaskKind::MultiFileMerge
-    } else {
-        EscalationTaskKind::SemanticConflict
-    };
-    let route = select_inference_route(task, state, config);
+    if !code_conflicts.is_empty() {
+        let task = if target_conflicts.len() > 1 {
+            EscalationTaskKind::MultiFileMerge
+        } else {
+            EscalationTaskKind::SemanticConflict
+        };
+        let route = select_inference_route(task, state, config);
 
-    for conflict in code_conflicts {
-        guardrail::validate_repo_relative_path(repo_path, &conflict.path)?;
-        let sibling_summaries = format_sibling_conflict_summaries(target_conflicts, &conflict.path);
+        for conflict in code_conflicts {
+            let sibling_summaries =
+                format_sibling_conflict_summaries(target_conflicts, &conflict.path);
 
-        let synthesis = match &route {
-            InferenceRoute::Escalated(endpoint) => {
-                match synthesize_escalated_conflict(
-                    repo_path,
-                    state,
-                    conflict,
-                    &sibling_summaries,
-                    endpoint,
-                    config,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if config.escalation_fallback_to_local && has_local_1_5b_available(config) {
-                            warn!(
-                                "Escalated synthesis failed for '{}' ({e}); falling back to local 1.5B",
-                                conflict.path
-                            );
-                            synthesize_conflict_resolution(repo_path, state, conflict, config)?
-                        } else {
-                            return Err(e);
+            let synthesis = match &route {
+                InferenceRoute::Escalated(endpoint) => {
+                    match synthesize_escalated_conflict(
+                        repo_path,
+                        state,
+                        conflict,
+                        &sibling_summaries,
+                        endpoint,
+                        config,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if config.escalation_fallback_to_local
+                                && has_local_1_5b_available(config)
+                            {
+                                warn!(
+                                    "Escalated synthesis failed for '{}' ({e}); falling back to local 1.5B",
+                                    conflict.path
+                                );
+                                synthesize_conflict_resolution(repo_path, state, conflict, config)?
+                            } else {
+                                return Err(e);
+                            }
                         }
                     }
                 }
-            }
-            InferenceRoute::Local1_5B => {
-                synthesize_conflict_resolution(repo_path, state, conflict, config)?
-            }
-        };
+                InferenceRoute::Local1_5B => {
+                    synthesize_conflict_resolution(repo_path, state, conflict, config)?
+                }
+            };
 
-        if contains_conflict_markers(&synthesis.resolved_content) {
-            return Err(TsugiError::InferenceError(format!(
-                "Synthesized file '{}' still contains conflict markers",
-                conflict.path
-            )));
+            if contains_conflict_markers(&synthesis.resolved_content) {
+                return Err(TsugiError::InferenceError(format!(
+                    "Synthesized file '{}' still contains conflict markers",
+                    conflict.path
+                )));
+            }
+
+            syntheses.push(synthesis);
         }
-
-        syntheses.push(synthesis);
     }
 
     Ok(BatchSynthesisPlan {
         syntheses,
         lockfiles,
         skipped_tree_conflicts,
+        deterministic_files,
     })
 }
 
-fn handle_conflicted_lockfile(repo_path: &Path, rel_path: &str) -> Result<(), TsugiError> {
+fn find_cargo_manifest_in_ancestors(lock_dir: &Path, repo_root: &Path) -> bool {
+    let canon_root = std::fs::canonicalize(repo_root).ok();
+    let mut cur = Some(lock_dir);
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            return true;
+        }
+        if let Some(ref cr) = canon_root
+            && std::fs::canonicalize(dir).ok().as_ref() == Some(cr)
+        {
+            break;
+        }
+        if dir == repo_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn normalize_windows_lockfile_candidates(prog: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec![prog.to_string()];
+    }
+    match prog.to_ascii_lowercase().as_str() {
+        "npm" => vec!["npm.cmd".to_string(), "npm".to_string()],
+        "pnpm" => vec!["pnpm.cmd".to_string(), "pnpm".to_string()],
+        "yarn" => vec!["yarn.cmd".to_string(), "yarn".to_string()],
+        "npx" => vec!["npx.cmd".to_string(), "npx".to_string()],
+        "bundle" => vec![
+            "bundle.cmd".to_string(),
+            "bundle.bat".to_string(),
+            "bundle".to_string(),
+        ],
+        _ => vec![prog.to_string()],
+    }
+}
+
+fn run_lockfile_regen_command(
+    lock_dir: &Path,
+    prog: &str,
+    args: &[&str],
+) -> Result<(), String> {
+    let candidates = normalize_windows_lockfile_candidates(prog);
+    let mut spawned = None;
+    let mut last_err = String::new();
+
+    for cand in candidates {
+        match Command::new(&cand)
+            .args(args)
+            .current_dir(lock_dir)
+            .env("CI", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => {
+                spawned = Some(c);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = format!("{cand}: {e}");
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("failed to spawn '{cand}': {e}"));
+            }
+        }
+    }
+
+    let mut child = match spawned {
+        Some(c) => c,
+        None => {
+            return Err(if last_err.is_empty() {
+                format!("tool '{prog}' not found")
+            } else {
+                format!("tool '{prog}' not found ({last_err})")
+            });
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<(bool, String)>();
+    let stdout_handle = child.stdout.take().map(|out| {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || pump_verify_stream(out, false, tx_out))
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        let tx_err = tx.clone();
+        std::thread::spawn(move || pump_verify_stream(err, true, tx_err))
+    });
+    drop(tx);
+
+    let timeout = Duration::from_secs(LOCKFILE_REGEN_TIMEOUT_SECS);
+    let started = Instant::now();
+    let mut stderr_buf = String::new();
+    let mut status_opt = None;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((true, text)) => {
+                if stderr_buf.len() < 4096 {
+                    stderr_buf.push_str(&text);
+                }
+            }
+            Ok((false, _)) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if status_opt.is_none() {
+                    status_opt = child.wait().ok();
+                }
+                break;
+            }
+        }
+
+        if status_opt.is_none()
+            && let Ok(Some(st)) = child.try_wait()
+        {
+            status_opt = Some(st);
+        }
+
+        if status_opt.is_none() && started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(format!("timed out after {LOCKFILE_REGEN_TIMEOUT_SECS}s"));
+        }
+    }
+
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+
+    match status_opt {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => {
+            let detail = stderr_buf.trim();
+            if detail.is_empty() {
+                Err(format!("exited with status {:?}", st.code()))
+            } else {
+                Err(clip_chars(detail, 240))
+            }
+        }
+        None => Err("failed to obtain exit status".to_string()),
+    }
+}
+
+fn resolve_lockfile_regen_spec(
+    file_name_lower: &str,
+    lock_dir: &Path,
+    repo_path: &Path,
+) -> Option<(&'static str, Vec<&'static str>, &'static str)> {
+    match file_name_lower {
+        "cargo.lock" if find_cargo_manifest_in_ancestors(lock_dir, repo_path) => {
+            Some(("cargo", vec!["generate-lockfile"], "cargo generate-lockfile"))
+        }
+        "package-lock.json" if lock_dir.join("package.json").is_file() => Some((
+            "npm",
+            vec!["install", "--package-lock-only", "--ignore-scripts"],
+            "npm install --package-lock-only --ignore-scripts",
+        )),
+        "pnpm-lock.yaml" if lock_dir.join("package.json").is_file() => Some((
+            "pnpm",
+            vec!["install", "--lockfile-only", "--ignore-scripts"],
+            "pnpm install --lockfile-only --ignore-scripts",
+        )),
+        "yarn.lock" if lock_dir.join("package.json").is_file() => Some((
+            "yarn",
+            vec!["install", "--mode=update-lockfile"],
+            "yarn install --mode=update-lockfile",
+        )),
+        "bun.lock" | "bun.lockb" if lock_dir.join("package.json").is_file() => Some((
+            "bun",
+            vec!["install", "--lockfile-only", "--ignore-scripts"],
+            "bun install --lockfile-only --ignore-scripts",
+        )),
+        "poetry.lock" if lock_dir.join("pyproject.toml").is_file() => {
+            Some(("poetry", vec!["lock"], "poetry lock"))
+        }
+        "go.sum" if lock_dir.join("go.mod").is_file() => {
+            Some(("go", vec!["mod", "tidy"], "go mod tidy"))
+        }
+        "gemfile.lock" if lock_dir.join("Gemfile").is_file() => {
+            Some(("bundle", vec!["lock"], "bundle lock"))
+        }
+        _ => None,
+    }
+}
+
+fn handle_conflicted_lockfile(
+    repo_path: &Path,
+    rel_path: &str,
+) -> Result<LockfileOutcome, TsugiError> {
+    // Step 0: Validate repository-relative read path before invoking git or package managers
+    let validated_path = guardrail::validate_repo_relative_read_path(repo_path, rel_path)?;
+    let rel_norm = rel_path.trim().replace('\\', "/");
+
+    // Step 1: Clear conflict markers via checkout --ours (fallback --theirs, fallback git rm -f)
+    let mut cleared_by_rm = false;
     let ours_out = Command::new("git")
         .args(["checkout", "--ours", "--", rel_path])
         .current_dir(repo_path)
@@ -1369,38 +2737,143 @@ fn handle_conflicted_lockfile(repo_path: &Path, rel_path: &str) -> Result<(), Ts
             cmd: format!("git checkout --ours -- {rel_path}"),
             reason: e.to_string(),
         })?;
-    if ours_out.status.success() {
-        return Ok(());
+
+    if !ours_out.status.success() {
+        let theirs_out = Command::new("git")
+            .args(["checkout", "--theirs", "--", rel_path])
+            .current_dir(repo_path)
+            .output()
+            .map_err(|e| TsugiError::ExecutionFailed {
+                cmd: format!("git checkout --theirs -- {rel_path}"),
+                reason: e.to_string(),
+            })?;
+
+        if !theirs_out.status.success() {
+            let rm_out = Command::new("git")
+                .args(["rm", "-f", "--", rel_path])
+                .current_dir(repo_path)
+                .output()
+                .map_err(|e| TsugiError::ExecutionFailed {
+                    cmd: format!("git rm -f -- {rel_path}"),
+                    reason: e.to_string(),
+                })?;
+            if !rm_out.status.success() {
+                return Err(TsugiError::ExecutionFailed {
+                    cmd: format!("handle lockfile {rel_path}"),
+                    reason: String::from_utf8_lossy(&rm_out.stderr).trim().to_string(),
+                });
+            }
+            cleared_by_rm = true;
+        }
     }
 
-    let theirs_out = Command::new("git")
-        .args(["checkout", "--theirs", "--", rel_path])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| TsugiError::ExecutionFailed {
-            cmd: format!("git checkout --theirs -- {rel_path}"),
-            reason: e.to_string(),
-        })?;
-    if theirs_out.status.success() {
-        return Ok(());
+    if cleared_by_rm || !validated_path.exists() {
+        return Ok(LockfileOutcome {
+            path: rel_norm,
+            regenerated: false,
+            command: None,
+            note: "cleared lockfile via `git rm -f`".to_string(),
+        });
     }
 
-    let rm_out = Command::new("git")
-        .args(["rm", "-f", "--", rel_path])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| TsugiError::ExecutionFailed {
-            cmd: format!("git rm -f -- {rel_path}"),
-            reason: e.to_string(),
-        })?;
-    if rm_out.status.success() {
-        return Ok(());
+    // Step 2: Snapshot clean marker-free bytes (plus go.mod for go.sum)
+    let clean_backup = std::fs::read(&validated_path).map_err(|e| TsugiError::ExecutionFailed {
+        cmd: format!("read {rel_path}"),
+        reason: e.to_string(),
+    })?;
+
+    let file_name_lower = Path::new(&rel_norm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&rel_norm)
+        .to_ascii_lowercase();
+    let lock_dir = validated_path.parent().unwrap_or(repo_path);
+    let go_mod_path = lock_dir.join("go.mod");
+    let go_mod_backup = if file_name_lower == "go.sum" {
+        std::fs::read(&go_mod_path).ok()
+    } else {
+        None
+    };
+
+    // Step 3: Run mapped package-manager regeneration command if manifest exists
+    let Some((prog, args, cmd_display)) =
+        resolve_lockfile_regen_spec(&file_name_lower, lock_dir, repo_path)
+    else {
+        return Ok(LockfileOutcome {
+            path: rel_norm,
+            regenerated: false,
+            command: None,
+            note: "markers cleared (--ours); manifest not found for regeneration".to_string(),
+        });
+    };
+
+    let regen_res = if file_name_lower == "cargo.lock" {
+        match run_lockfile_regen_command(lock_dir, "cargo", &["generate-lockfile", "--offline"]) {
+            Ok(()) => Ok(()),
+            Err(_) => run_lockfile_regen_command(lock_dir, prog, &args),
+        }
+    } else {
+        run_lockfile_regen_command(lock_dir, prog, &args)
+    };
+
+    // Step 4: Guard go.mod against unexpected mutation and verify marker-free lockfile output
+    if let Some(ref orig_go_mod) = go_mod_backup {
+        let current_go_mod = std::fs::read(&go_mod_path).ok();
+        if current_go_mod.as_ref() != Some(orig_go_mod) {
+            let _ = std::fs::write(&go_mod_path, orig_go_mod);
+        }
     }
 
-    Err(TsugiError::ExecutionFailed {
-        cmd: format!("handle lockfile {rel_path}"),
-        reason: String::from_utf8_lossy(&rm_out.stderr).trim().to_string(),
-    })
+    match regen_res {
+        Ok(()) if validated_path.is_file() => {
+            let new_bytes = std::fs::read(&validated_path).unwrap_or_default();
+            let has_markers = if file_name_lower == "bun.lockb" {
+                false
+            } else {
+                contains_conflict_markers(&String::from_utf8_lossy(&new_bytes))
+            };
+            if !has_markers {
+                Ok(LockfileOutcome {
+                    path: rel_norm,
+                    regenerated: true,
+                    command: Some(cmd_display.to_string()),
+                    note: format!("regenerated via `{cmd_display}`"),
+                })
+            } else {
+                let _ = std::fs::write(&validated_path, &clean_backup);
+                Ok(LockfileOutcome {
+                    path: rel_norm,
+                    regenerated: false,
+                    command: Some(cmd_display.to_string()),
+                    note: format!(
+                        "markers cleared (--ours); restored backup after `{cmd_display}` left markers"
+                    ),
+                })
+            }
+        }
+        Ok(()) => {
+            let _ = std::fs::write(&validated_path, &clean_backup);
+            Ok(LockfileOutcome {
+                path: rel_norm,
+                regenerated: false,
+                command: Some(cmd_display.to_string()),
+                note: format!(
+                    "markers cleared (--ours); restored backup after `{cmd_display}` removed file"
+                ),
+            })
+        }
+        Err(reason) => {
+            let _ = std::fs::write(&validated_path, &clean_backup);
+            Ok(LockfileOutcome {
+                path: rel_norm,
+                regenerated: false,
+                command: Some(cmd_display.to_string()),
+                note: format!(
+                    "markers cleared (--ours); `{cmd_display}` fallback ({reason})"
+                ),
+            })
+        }
+    }
 }
 
 fn stage_resolved_paths(repo_path: &Path, paths: &[String]) -> Result<(), TsugiError> {
@@ -1522,6 +2995,7 @@ fn execute_repair_tool_action(
     conflicted_set: &BTreeSet<String>,
     non_conflicted_repair_files: &mut BTreeSet<String>,
     all_repair_files: &mut BTreeSet<String>,
+    inspect_char_limit: usize,
 ) -> (String, bool, bool) {
     match action {
         RepairToolAction::ReadRepoFile {
@@ -1529,9 +3003,41 @@ fn execute_repair_tool_action(
             start_line,
             end_line,
         } => match read_repo_file_bounded(repo_path, &path, start_line, end_line) {
-            Ok(text) => (text, false, false),
+            Ok(text) => (clip_chars(&text, inspect_char_limit), false, false),
             Err(err) => (err, true, false),
         },
+        RepairToolAction::ReadFile { path, start, end } => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::ReadFile { path, start, end },
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
+        RepairToolAction::SearchCode { query, path } => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::SearchCode { query, path },
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
+        RepairToolAction::GitShowCommit { sha, path } => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::GitShowCommit { sha, path },
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
+        RepairToolAction::ListAllConflicts => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::ListAllConflicts,
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
         RepairToolAction::GitInspect { cmd } => {
             if !guardrail::is_read_only_inspection(&cmd) {
                 return (
@@ -1541,7 +3047,7 @@ fn execute_repair_tool_action(
                 );
             }
             match crate::executor::execute_git_command(&cmd, repo_path) {
-                Ok(out) => (clip_chars(&out, 12_000), false, false),
+                Ok(out) => (clip_chars(&out, inspect_char_limit), false, false),
                 Err(e) => (e.to_string(), true, false),
             }
         }
@@ -1713,6 +3219,8 @@ pub fn apply_verify_and_repair_batch(
             resolved_files: Vec::new(),
             repair_files: Vec::new(),
             lockfiles_handled: Vec::new(),
+            lockfile_outcomes: Vec::new(),
+            deterministic_files: plan.deterministic_files.clone(),
             verify_command: None,
             repair_iterations_used: 0,
             rolled_back: false,
@@ -1733,6 +3241,7 @@ pub fn apply_verify_and_repair_batch(
 
     let mut resolved_files = Vec::with_capacity(plan.syntheses.len());
     let mut lockfiles_handled = Vec::with_capacity(plan.lockfiles.len());
+    let mut lockfile_outcomes = Vec::with_capacity(plan.lockfiles.len());
     let mut executed_cmds = Vec::new();
 
     // 1. Write ALL synthesized files in one batch before running verification
@@ -1770,13 +3279,17 @@ pub fn apply_verify_and_repair_batch(
         resolved_files.push(s.file_path.replace('\\', "/"));
     }
 
-    // 2. Clear markers on generated lockfiles before running verification
+    // 2. Clear markers and safely regenerate generated lockfiles before running verification
     for lf in &plan.lockfiles {
-        if let Err(e) = handle_conflicted_lockfile(repo_path, &lf.path) {
-            rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
-            return Err(e);
-        }
-        lockfiles_handled.push(lf.path.replace('\\', "/"));
+        let outcome = match handle_conflicted_lockfile(repo_path, &lf.path) {
+            Ok(o) => o,
+            Err(e) => {
+                rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
+                return Err(e);
+            }
+        };
+        lockfiles_handled.push(outcome.path.clone());
+        lockfile_outcomes.push(outcome);
     }
 
     // 3. If no verification command applies, stage and finish
@@ -1799,6 +3312,8 @@ pub fn apply_verify_and_repair_batch(
             resolved_files,
             repair_files: Vec::new(),
             lockfiles_handled,
+            lockfile_outcomes,
+            deterministic_files: plan.deterministic_files.clone(),
             verify_command: None,
             repair_iterations_used: 0,
             rolled_back: false,
@@ -1834,6 +3349,8 @@ pub fn apply_verify_and_repair_batch(
             resolved_files,
             repair_files: Vec::new(),
             lockfiles_handled,
+            lockfile_outcomes,
+            deterministic_files: plan.deterministic_files.clone(),
             verify_command: Some(vplan.command),
             repair_iterations_used: 0,
             rolled_back: false,
@@ -1846,17 +3363,20 @@ pub fn apply_verify_and_repair_batch(
     let repair_endpoint = match repair_route {
         InferenceRoute::Escalated(ep) => ep,
         InferenceRoute::Local1_5B => {
+            let local_budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
             rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
             return Err(TsugiError::ExecutionFailed {
                 cmd: vplan.command,
                 reason: format!(
                     "Verification failed and no escalated repair backend is configured; SafetyVault rolled back all changes.\n{}",
-                    last_outcome.combined_output_tail(2_000)
+                    last_outcome.combined_output_tail(local_budgets.verify_tail_char_limit)
                 ),
             });
         }
     };
 
+    let repair_budgets =
+        resolve_inference_budgets(&InferenceRoute::Escalated(repair_endpoint.clone()), config);
     let max_iters = config.effective_repair_iterations();
     let conflicted_set: BTreeSet<String> = resolved_files.iter().cloned().collect();
     let mut non_conflicted_repair_files: BTreeSet<String> = BTreeSet::new();
@@ -1887,7 +3407,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                     .collect::<Vec<_>>()
                     .join(", ")
             },
-            last_outcome.combined_output_tail(12_000),
+            last_outcome.combined_output_tail(repair_budgets.verify_tail_char_limit),
         );
 
         let mut conversation = vec![ToolTurnMessage::User(iter_prompt)];
@@ -1897,7 +3417,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                 &repair_endpoint,
                 REPAIR_SYSTEM_PROMPT,
                 &conversation,
-                repair_endpoint.generation_tokens,
+                repair_budgets.merge_generation_tokens,
                 config,
             ) {
                 Ok(r) => r,
@@ -1932,6 +3452,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                             &conflicted_set,
                             &mut non_conflicted_repair_files,
                             &mut all_repair_files,
+                            repair_budgets.inspect_char_limit,
                         ),
                         Err(e) => (e.to_string(), true, false),
                     };
@@ -1981,6 +3502,8 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                 resolved_files,
                 repair_files: all_repair_files.into_iter().collect(),
                 lockfiles_handled,
+                lockfile_outcomes,
+                deterministic_files: plan.deterministic_files.clone(),
                 verify_command: Some(vplan.command),
                 repair_iterations_used: iter,
                 rolled_back: false,
@@ -1994,7 +3517,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
         cmd: vplan.command,
         reason: format!(
             "Verification failed after {max_iters} repair iteration(s); SafetyVault atomically rolled back all changes.\n{}",
-            last_outcome.combined_output_tail(2_000)
+            last_outcome.combined_output_tail(repair_budgets.verify_tail_char_limit)
         ),
     })
 }
@@ -2649,6 +4172,7 @@ let y = 20;
             &conflicted_set,
             &mut non_conflicted,
             &mut all_repairs,
+            12_000,
         );
         assert!(is_err0 && msg0.contains("matched 0 times"));
 
@@ -2663,8 +4187,871 @@ let y = 20;
             &conflicted_set,
             &mut non_conflicted,
             &mut all_repairs,
+            12_000,
         );
         assert!(is_err2 && msg2.contains("matched 2 times"));
         let _ = sig;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Milestone M3 Unit Tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_extract_hunk_bases_diff3_and_pure_insertion_and_deletion() {
+        // 1. diff3 empty base preserved verbatim (never falls back to :1:)
+        let diff3_text = "\
+line 1
+<<<<<<< HEAD
+ours_added
+||||||| base
+=======
+theirs_added
+>>>>>>> feat
+line 2
+";
+        let lines: Vec<&str> = diff3_text.lines().collect();
+        let spans = parse_conflict_spans(&lines);
+        assert!(spans[0].has_diff3_base);
+        let bases = extract_all_hunk_bases(&lines, &spans, Some("line 1\nUNRELATED_BASE\nline 2\n"));
+        assert_eq!(bases, vec![Some(vec![])]);
+        assert_eq!(
+            render_base_snippet(bases[0].as_deref(), 1200),
+            "(empty common ancestor — pure insertion)"
+        );
+
+        // 2. Non-diff3 pure insertion between line 1 and line 2
+        let merge_insert = "\
+line 1
+<<<<<<< HEAD
+ours_added
+=======
+theirs_added
+>>>>>>> feat
+line 2
+";
+        let lines2: Vec<&str> = merge_insert.lines().collect();
+        let spans2 = parse_conflict_spans(&lines2);
+        assert!(!spans2[0].has_diff3_base);
+        let bases2 = extract_all_hunk_bases(&lines2, &spans2, Some("line 1\nline 2\n"));
+        assert_eq!(bases2, vec![Some(vec![])]);
+        assert_eq!(
+            render_base_snippet(bases2[0].as_deref(), 1200),
+            "(empty common ancestor — pure insertion)"
+        );
+
+        // 3. Pure deletion / modification with multi-line ancestor retained
+        let merge_del = "\
+fn head() {}
+<<<<<<< HEAD
+// deleted in ours
+=======
+fn body() { return 2; }
+>>>>>>> feat
+fn tail() {}
+";
+        let lines3: Vec<&str> = merge_del.lines().collect();
+        let spans3 = parse_conflict_spans(&lines3);
+        let base3 = "fn head() {}\nfn old_a() {}\nfn old_b() {}\nfn tail() {}\n";
+        let bases3 = extract_all_hunk_bases(&lines3, &spans3, Some(base3));
+        assert_eq!(
+            bases3,
+            vec![Some(vec![
+                "fn old_a() {}".to_string(),
+                "fn old_b() {}".to_string(),
+            ])]
+        );
+
+        // 4. Missing :1: returns None
+        let bases_none = extract_all_hunk_bases(&lines3, &spans3, None);
+        assert_eq!(bases_none, vec![None]);
+        assert_eq!(
+            render_base_snippet(bases_none[0].as_deref(), 1200),
+            "(no common ancestor snippet)"
+        );
+    }
+
+    #[test]
+    fn test_extract_hunk_bases_multihunk_monotonic_and_skip_ranking_and_unalignable() {
+        // Multi-hunk with identical repeated wrapper lines at top and bottom
+        let working = "\
+fn dup() {
+<<<<<<< HEAD
+let v = 1;
+=======
+let v = 2;
+>>>>>>> feat
+}
+// middle marker
+fn dup() {
+<<<<<<< HEAD
+let w = 10;
+=======
+let w = 20;
+>>>>>>> feat
+}
+";
+        let base = "\
+fn dup() {
+let v = 0;
+}
+// middle marker
+fn dup() {
+let w = 0;
+}
+";
+        let lines: Vec<&str> = working.lines().collect();
+        let spans = parse_conflict_spans(&lines);
+        let bases = extract_all_hunk_bases(&lines, &spans, Some(base));
+        assert_eq!(
+            bases,
+            vec![
+                Some(vec!["let v = 0;".to_string()]),
+                Some(vec!["let w = 0;".to_string()]),
+            ]
+        );
+
+        // skip = 0..=4 multi-occurrence ranking:
+        // At index 2 of :1:, `modified_adjacent` appears spuriously (k=1, skip=0),
+        // while the true section [anchor_a, anchor_b, anchor_c] + modified_adjacent is at index 10..14 (k=3, skip=1).
+        let working_skip = "\
+anchor_a
+anchor_b
+anchor_c
+modified_adjacent
+<<<<<<< HEAD
+let x = 1;
+=======
+let x = 2;
+>>>>>>> feat
+after_1
+after_2
+";
+        let base_skip = "\
+noise_0
+noise_1
+modified_adjacent
+noise_3
+noise_4
+anchor_a
+anchor_b
+anchor_c
+old_adjacent
+let x = 0;
+after_1
+after_2
+";
+        let lines_s: Vec<&str> = working_skip.lines().collect();
+        let spans_s = parse_conflict_spans(&lines_s);
+        let bases_s = extract_all_hunk_bases(&lines_s, &spans_s, Some(base_skip));
+        assert_eq!(
+            bases_s,
+            vec![Some(vec![
+                "old_adjacent".to_string(),
+                "let x = 0;".to_string(),
+            ])]
+        );
+
+        // Unalignable completely rewritten file -> None (not line 1 of :1:)
+        let working_rewritten = "\
+brand_new_before_1
+brand_new_before_2
+<<<<<<< HEAD
+let z = 1;
+=======
+let z = 2;
+>>>>>>> feat
+brand_new_after_1
+brand_new_after_2
+";
+        let base_old = "completely_different_1\ncompletely_different_2\ncompletely_different_3\n";
+        let lines_r: Vec<&str> = working_rewritten.lines().collect();
+        let spans_r = parse_conflict_spans(&lines_r);
+        let bases_r = extract_all_hunk_bases(&lines_r, &spans_r, Some(base_old));
+        assert_eq!(bases_r, vec![None]);
+
+        // Verify build_hunk_prompt uses extracted base and renders all states
+        let tmp = TempDir::new().unwrap();
+        let _repo = git2::Repository::init(tmp.path()).unwrap();
+        let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
+        let conflict = ConflictEntry {
+            path: "src/lib.rs".to_string(),
+            conflict_type: ConflictType::BothModified,
+            primary_hunk: None,
+            hunks: vec![],
+        };
+        let (_sys, usr_empty) = build_hunk_prompt(
+            &state,
+            &conflict,
+            Some(&[]),
+            1200,
+            1,
+            1,
+            &spans[0],
+            "fn dup() {",
+            "}",
+        );
+        assert!(usr_empty.contains("(empty common ancestor — pure insertion)"));
+        let (_sys, usr_none) = build_hunk_prompt(
+            &state,
+            &conflict,
+            None,
+            1200,
+            1,
+            1,
+            &spans[0],
+            "fn dup() {",
+            "}",
+        );
+        assert!(usr_none.contains("(no common ancestor snippet)"));
+    }
+
+    #[test]
+    fn test_deterministic_whitespace_rules_and_bailouts() {
+        // 1. Rule A1: trailing WS + blank lines on Python (safe because leading indent unchanged)
+        let py_a1 = "\
+<<<<<<< HEAD
+def greet(name):   
+
+    return name
+||||||| base
+def greet(name):
+    return name
+=======
+def greet(name):
+    return name\t
+>>>>>>> feat
+";
+        let lines: Vec<&str> = py_a1.lines().collect();
+        let spans = parse_conflict_spans(&lines);
+        let res = try_resolve_span_deterministically("app.py", &lines, &spans[0], Some(&spans[0].base_lines)).unwrap();
+        // ours == base != theirs? Wait: ours has trailing space & blank line, so ours != base, picks ours
+        assert_eq!(res.resolved_lines[0], "def greet(name):   ");
+
+        // When ours == base != theirs in A1, picks theirs
+        let py_a1_base = "\
+<<<<<<< HEAD
+def greet(name):
+    return name
+||||||| base
+def greet(name):
+    return name
+=======
+def greet(name):  
+    return name
+>>>>>>> feat
+";
+        let lines_b: Vec<&str> = py_a1_base.lines().collect();
+        let spans_b = parse_conflict_spans(&lines_b);
+        let res_b = try_resolve_span_deterministically("app.py", &lines_b, &spans_b[0], Some(&spans_b[0].base_lines)).unwrap();
+        assert_eq!(res_b.resolved_lines, vec!["def greet(name):  ", "    return name"]);
+
+        // 2. Rule A2: indentation/horizontal WS resolved for Rust
+        let rs_a2 = "\
+<<<<<<< HEAD
+    let   x  =  compute( a , b );
+=======
+\tlet x=compute(a,b);
+>>>>>>> feat
+";
+        let lines_rs: Vec<&str> = rs_a2.lines().collect();
+        let spans_rs = parse_conflict_spans(&lines_rs);
+        let res_rs = try_resolve_span_deterministically("src/lib.rs", &lines_rs, &spans_rs[0], None).unwrap();
+        assert_eq!(res_rs.resolved_lines, vec!["    let   x  =  compute( a , b );"]);
+
+        // 3. Rule A2 token boundary bailout: `let x` vs `letx` NEVER fuses
+        let rs_tok = "\
+<<<<<<< HEAD
+let x = 1;
+=======
+letx = 1;
+>>>>>>> feat
+";
+        let lines_tok: Vec<&str> = rs_tok.lines().collect();
+        let spans_tok = parse_conflict_spans(&lines_tok);
+        assert!(try_resolve_span_deterministically("src/lib.rs", &lines_tok, &spans_tok[0], None).is_none());
+
+        // 4. Rule A2 indentation-sensitive format bailouts (.py, .yaml, Makefile)
+        let py_indent = "\
+<<<<<<< HEAD
+    x = 1
+=======
+        x = 1
+>>>>>>> feat
+";
+        let lines_py: Vec<&str> = py_indent.lines().collect();
+        let spans_py = parse_conflict_spans(&lines_py);
+        assert!(try_resolve_span_deterministically("mod.py", &lines_py, &spans_py[0], None).is_none());
+        assert!(try_resolve_span_deterministically("config.yaml", &lines_py, &spans_py[0], None).is_none());
+        assert!(try_resolve_span_deterministically("Makefile", &lines_py, &spans_py[0], None).is_none());
+
+        // 5. Rule A2 string literal and comment bailouts
+        let rs_str = "\
+<<<<<<< HEAD
+let msg = \"hello  world\";
+=======
+let msg = \"hello world\";
+>>>>>>> feat
+";
+        let lines_str: Vec<&str> = rs_str.lines().collect();
+        let spans_str = parse_conflict_spans(&lines_str);
+        assert!(try_resolve_span_deterministically("src/lib.rs", &lines_str, &spans_str[0], None).is_none());
+
+        let rs_comment = "\
+<<<<<<< HEAD
+let x = 1; // a  b
+=======
+let x = 1; // a b
+>>>>>>> feat
+";
+        let lines_cmt: Vec<&str> = rs_comment.lines().collect();
+        let spans_cmt = parse_conflict_spans(&lines_cmt);
+        assert!(try_resolve_span_deterministically("src/lib.rs", &lines_cmt, &spans_cmt[0], None).is_none());
+    }
+
+    #[test]
+    fn test_deterministic_import_order_and_bailouts() {
+        // 1. Rust sorted imports + 3-way deletion respect
+        let rs_imports = "\
+<<<<<<< HEAD
+    use crate::alpha;
+    use crate::gamma;
+=======
+    use crate::alpha;
+    use crate::beta;
+    use crate::delta;
+>>>>>>> feat
+";
+        let base_rs = vec![
+            "    use crate::alpha;".to_string(),
+            "    use crate::beta;".to_string(), // deleted by ours!
+        ];
+        let lines_rs: Vec<&str> = rs_imports.lines().collect();
+        let spans_rs = parse_conflict_spans(&lines_rs);
+        let res_rs = try_resolve_span_deterministically("src/lib.rs", &lines_rs, &spans_rs[0], Some(&base_rs)).unwrap();
+        assert_eq!(
+            res_rs.resolved_lines,
+            vec![
+                "    use crate::alpha;",
+                "    use crate::delta;",
+                "    use crate::gamma;",
+            ]
+        );
+
+        // 2. JS/TS non-colliding imports
+        let ts_imports = "\
+<<<<<<< HEAD
+import { Alpha } from './alpha';
+import { Gamma } from './gamma';
+=======
+import { Beta } from './beta';
+import { Gamma } from './gamma';
+>>>>>>> feat
+";
+        let lines_ts: Vec<&str> = ts_imports.lines().collect();
+        let spans_ts = parse_conflict_spans(&lines_ts);
+        let res_ts = try_resolve_span_deterministically("src/app.ts", &lines_ts, &spans_ts[0], None).unwrap();
+        assert_eq!(
+            res_ts.resolved_lines,
+            vec![
+                "import { Alpha } from './alpha';",
+                "import { Beta } from './beta';",
+                "import { Gamma } from './gamma';",
+            ]
+        );
+
+        // 3. Python imports + comma multi-binding collision bailout
+        let py_ok = "\
+<<<<<<< HEAD
+from pkg import alpha
+import os
+=======
+from pkg import beta
+import sys
+>>>>>>> feat
+";
+        let lines_py_ok: Vec<&str> = py_ok.lines().collect();
+        let spans_py_ok = parse_conflict_spans(&lines_py_ok);
+        let res_py = try_resolve_span_deterministically("app.py", &lines_py_ok, &spans_py_ok[0], None).unwrap();
+        assert_eq!(
+            res_py.resolved_lines,
+            vec!["from pkg import alpha", "from pkg import beta", "import os", "import sys"]
+        );
+
+        let py_collide = "\
+<<<<<<< HEAD
+from pkg1 import a, b as shared
+=======
+from pkg2 import shared
+>>>>>>> feat
+";
+        let lines_py_col: Vec<&str> = py_collide.lines().collect();
+        let spans_py_col = parse_conflict_spans(&lines_py_col);
+        assert!(try_resolve_span_deterministically("app.py", &lines_py_col, &spans_py_col[0], None).is_none());
+
+        // 4. Go verified `import (` block preserves tab indentation, while non-import block bails out
+        let go_ok = "\
+package main
+
+import (
+\t\"fmt\"
+<<<<<<< HEAD
+\t\"strings\"
+=======
+\t\"os\"
+>>>>>>> feat
+)
+";
+        let lines_go: Vec<&str> = go_ok.lines().collect();
+        let spans_go = parse_conflict_spans(&lines_go);
+        let res_go = try_resolve_span_deterministically("main.go", &lines_go, &spans_go[0], None).unwrap();
+        assert_eq!(res_go.resolved_lines, vec!["\t\"os\"", "\t\"strings\""]);
+
+        let go_not_import = "\
+package main
+
+import (
+\t\"fmt\"
+)
+
+func f() {
+\ts := []string{
+<<<<<<< HEAD
+\t\t\"a\"
+=======
+\t\t\"b\"
+>>>>>>> feat
+\t}
+}
+";
+        let lines_go_bad: Vec<&str> = go_not_import.lines().collect();
+        let spans_go_bad = parse_conflict_spans(&lines_go_bad);
+        assert!(try_resolve_span_deterministically("main.go", &lines_go_bad, &spans_go_bad[0], None).is_none());
+
+        // 5. Java imports + glob bailout + side-effect bailout + symbol collision bailout
+        let java_ok = "\
+<<<<<<< HEAD
+import java.util.List;
+=======
+import java.util.Map;
+>>>>>>> feat
+";
+        let lines_java: Vec<&str> = java_ok.lines().collect();
+        let spans_java = parse_conflict_spans(&lines_java);
+        assert!(try_resolve_span_deterministically("Main.java", &lines_java, &spans_java[0], None).is_some());
+
+        let rs_glob = "\
+<<<<<<< HEAD
+use crate::prelude::*;
+=======
+use crate::other::Foo;
+>>>>>>> feat
+";
+        let lines_glob: Vec<&str> = rs_glob.lines().collect();
+        let spans_glob = parse_conflict_spans(&lines_glob);
+        assert!(try_resolve_span_deterministically("src/lib.rs", &lines_glob, &spans_glob[0], None).is_none());
+
+        let js_side_effect = "\
+<<<<<<< HEAD
+import './polyfill';
+=======
+import { Foo } from './foo';
+>>>>>>> feat
+";
+        let lines_se: Vec<&str> = js_side_effect.lines().collect();
+        let spans_se = parse_conflict_spans(&lines_se);
+        assert!(try_resolve_span_deterministically("src/index.ts", &lines_se, &spans_se[0], None).is_none());
+
+        let rs_collision = "\
+<<<<<<< HEAD
+use a::Client;
+=======
+use b::Client;
+>>>>>>> feat
+";
+        let lines_col: Vec<&str> = rs_collision.lines().collect();
+        let spans_col = parse_conflict_spans(&lines_col);
+        assert!(try_resolve_span_deterministically("src/lib.rs", &lines_col, &spans_col[0], None).is_none());
+
+        // Unsorted ours order preserved with theirs additions appended
+        let rs_unsorted = "\
+<<<<<<< HEAD
+use crate::zeta;
+use crate::alpha;
+=======
+use crate::beta;
+use crate::alpha;
+>>>>>>> feat
+";
+        let lines_un: Vec<&str> = rs_unsorted.lines().collect();
+        let spans_un = parse_conflict_spans(&lines_un);
+        let res_un = try_resolve_span_deterministically("src/lib.rs", &lines_un, &spans_un[0], None).unwrap();
+        assert_eq!(
+            res_un.resolved_lines,
+            vec!["use crate::zeta;", "use crate::alpha;", "use crate::beta;"]
+        );
+    }
+
+    #[test]
+    fn test_lockfile_regeneration_offline_fallback_and_go_mod_guard() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        // Base commit with Cargo.toml (unreachable dep so offline regen fails) + Cargo.lock + go.mod + go.sum
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"lf_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nnonexistent_tsugi_dep_xyz = { path = \"missing_dir\" }\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("Cargo.lock"), "# base lock\nversion = 3\n").unwrap();
+        let orig_go_mod = "module example.com/app\n\ngo 1.21\n";
+        std::fs::write(tmp.path().join("go.mod"), orig_go_mod).unwrap();
+        std::fs::write(tmp.path().join("go.sum"), "example.com/a v1.0.0 h1:base=\n").unwrap();
+
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "base"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        {
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+
+        // Ours lockfiles
+        std::fs::write(tmp.path().join("Cargo.lock"), "# ours clean lock\nversion = 3\n").unwrap();
+        std::fs::write(tmp.path().join("go.sum"), "example.com/a v1.0.0 h1:ours=\n").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // Theirs lockfiles
+        assert!(Command::new("git").args(["checkout", "feature"]).current_dir(tmp.path()).output().unwrap().status.success());
+        std::fs::write(tmp.path().join("Cargo.lock"), "# theirs clean lock\nversion = 3\n").unwrap();
+        std::fs::write(tmp.path().join("go.sum"), "example.com/a v1.0.0 h1:theirs=\n").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
+        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+
+        // Path traversal rejected in handle_conflicted_lockfile
+        assert!(matches!(
+            handle_conflicted_lockfile(tmp.path(), "../Cargo.lock"),
+            Err(TsugiError::PolicyViolation(_))
+        ));
+
+        // Cargo.lock fails offline regen (missing path dep) -> gracefully restores clean --ours backup
+        let cargo_outcome = handle_conflicted_lockfile(tmp.path(), "Cargo.lock").unwrap();
+        assert!(!cargo_outcome.regenerated);
+        assert_eq!(cargo_outcome.command.as_deref(), Some("cargo generate-lockfile"));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("Cargo.lock"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "# ours clean lock\nversion = 3\n"
+        );
+
+        // go.sum keeps clean --ours backup and never mutates go.mod
+        let go_outcome = handle_conflicted_lockfile(tmp.path(), "go.sum").unwrap();
+        assert_eq!(go_outcome.path, "go.sum");
+        assert!(!contains_conflict_markers(&std::fs::read_to_string(tmp.path().join("go.sum")).unwrap()));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("go.mod"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            orig_go_mod
+        );
+    }
+
+    #[test]
+    fn test_batch_synthesis_resolves_deterministic_files_offline_with_zero_llm() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/imports.rs"),
+            "use std::fmt;\n\npub fn hi() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/ws.rs"),
+            "pub fn f() -> i32 {\n    let x = 1;\n    x\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "base"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        {
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+
+        // Ours
+        std::fs::write(
+            tmp.path().join("src/imports.rs"),
+            "use std::fmt;\nuse std::collections::HashMap;\n\npub fn hi() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/ws.rs"),
+            "pub fn f() -> i32 {\n    let  x = 1;\n    x\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // Theirs
+        assert!(Command::new("git").args(["checkout", "feature"]).current_dir(tmp.path()).output().unwrap().status.success());
+        std::fs::write(
+            tmp.path().join("src/imports.rs"),
+            "use std::fmt;\nuse std::io;\n\npub fn hi() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/ws.rs"),
+            "pub fn f() -> i32 {\n\tlet x=1;\n    x\n}\n",
+        )
+        .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
+        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+
+        let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
+        // Config with NO local model and NO escalated API endpoint!
+        let offline_config = TsugiConfig::default();
+
+        let plan = synthesize_batch_conflicts(tmp.path(), &state, &state.conflicts, &offline_config)
+            .expect("Deterministic conflicts must resolve offline with zero LLM calls");
+
+        assert_eq!(plan.syntheses.len(), 2);
+        assert_eq!(plan.deterministic_files.len(), 2);
+        assert!(plan.deterministic_files.contains(&"src/imports.rs".to_string()));
+        assert!(plan.deterministic_files.contains(&"src/ws.rs".to_string()));
+
+        let imp = plan.syntheses.iter().find(|s| s.file_path == "src/imports.rs").unwrap();
+        assert_eq!(imp.confidence, 1.0);
+        assert!(imp.rationale.contains("Deterministic (no LLM)"));
+        assert!(imp.resolved_content.contains("use std::collections::HashMap;"));
+        assert!(imp.resolved_content.contains("use std::io;"));
+        assert!(!contains_conflict_markers(&imp.resolved_content));
+
+        // Clean non-conflicted file returns Ok(None) from try_resolve_file_deterministically
+        let clean_entry = ConflictEntry {
+            path: "missing_or_clean.rs".to_string(),
+            conflict_type: ConflictType::BothModified,
+            primary_hunk: None,
+            hunks: vec![],
+        };
+        assert!(try_resolve_file_deterministically(tmp.path(), &clean_entry).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_escalated_merge_tools_and_repair_read_tools_and_large_file_hunk_loop() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        // Build a >24,000-char file with TWO hunks:
+        // Hunk 1 is a pure import-order conflict (resolved deterministically with 0 LLM calls).
+        // Hunk 2 is a semantic conflict (resolved by escalated LLM after calling `search_code`!).
+        let mut mid_filler = String::new();
+        for i in 0..700 {
+            mid_filler.push_str(&format!("pub fn filler_{i}() -> usize {{ {i} }}\n"));
+        }
+        assert!(mid_filler.len() > 24_000);
+
+        let base = format!("use std::fmt;\n\n{mid_filler}pub fn target() -> i32 {{ 0 }}\n");
+        let ours = format!(
+            "use std::fmt;\nuse std::collections::HashMap;\n\n{mid_filler}pub fn target() -> i32 {{ 1 }}\n"
+        );
+        let theirs = format!(
+            "use std::fmt;\nuse std::io;\n\n{mid_filler}pub fn target() -> i32 {{ 2 }}\n"
+        );
+
+        std::fs::write(tmp.path().join("big.rs"), &base).unwrap();
+        std::fs::write(tmp.path().join("helper.rs"), "pub const MAGIC_FACTOR: i32 = 42;\n")
+            .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "base"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        {
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+
+        std::fs::write(tmp.path().join("big.rs"), &ours).unwrap();
+        assert!(Command::new("git").args(["add", "big.rs"]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(Command::new("git").args(["checkout", "feature"]).current_dir(tmp.path()).output().unwrap().status.success());
+        std::fs::write(tmp.path().join("big.rs"), &theirs).unwrap();
+        assert!(Command::new("git").args(["add", "big.rs"]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
+        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+
+        let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
+        // Only 2 HTTP responses needed because Hunk 1 (imports) is skipped deterministically!
+        // Response 1: search_code("MAGIC_FACTOR")
+        // Response 2: submit_merge_resolution for Hunk 2
+        let server_url = spawn_scripted_openai_server(vec![
+            tool_call_response(
+                "call_search",
+                "search_code",
+                serde_json::json!({ "query": "MAGIC_FACTOR" }),
+            ),
+            tool_call_response(
+                "call_submit",
+                "submit_merge_resolution",
+                serde_json::json!({
+                    "rationale": "Used MAGIC_FACTOR after search_code",
+                    "resolved_code": "pub fn target() -> i32 { 42 }",
+                    "confidence": 0.96
+                }),
+            ),
+        ]);
+        let config = TsugiConfig {
+            merge_api_base: Some(server_url),
+            merge_model: Some("test-model".to_string()),
+            ..Default::default()
+        };
+
+        let plan = synthesize_batch_conflicts(tmp.path(), &state, &state.conflicts, &config).unwrap();
+        assert_eq!(plan.syntheses.len(), 1);
+        let synth = &plan.syntheses[0];
+        assert!(synth.resolved_content.contains("use std::collections::HashMap;"));
+        assert!(synth.resolved_content.contains("use std::io;"));
+        assert!(synth.resolved_content.contains("pub fn target() -> i32 { 42 }"));
+        assert!(synth.rationale.contains("Hunk 1: Deterministic (no LLM)"));
+        assert!(!contains_conflict_markers(&synth.resolved_content));
+
+        // Verify repair read-only tool actions dispatch cleanly
+        let conflicted_set = BTreeSet::new();
+        let mut non_conflicted = BTreeSet::new();
+        let mut all_repairs = BTreeSet::new();
+
+        let (rf_out, rf_err, rf_fin) = execute_repair_tool_action(
+            tmp.path(),
+            RepairToolAction::ReadFile {
+                path: "helper.rs".to_string(),
+                start: Some(1),
+                end: Some(5),
+            },
+            &conflicted_set,
+            &mut non_conflicted,
+            &mut all_repairs,
+            4096,
+        );
+        assert!(!rf_err && !rf_fin && rf_out.contains("MAGIC_FACTOR"));
+
+        let (sc_out, sc_err, _) = execute_repair_tool_action(
+            tmp.path(),
+            RepairToolAction::SearchCode {
+                query: "MAGIC_FACTOR".to_string(),
+                path: None,
+            },
+            &conflicted_set,
+            &mut non_conflicted,
+            &mut all_repairs,
+            4096,
+        );
+        assert!(!sc_err && sc_out.contains("helper.rs:1:"));
+
+        let (gs_out, gs_err, _) = execute_repair_tool_action(
+            tmp.path(),
+            RepairToolAction::GitShowCommit {
+                sha: "HEAD".to_string(),
+                path: None,
+            },
+            &conflicted_set,
+            &mut non_conflicted,
+            &mut all_repairs,
+            4096,
+        );
+        assert!(!gs_err && gs_out.contains("ours"));
+
+        let (lc_out, lc_err, _) = execute_repair_tool_action(
+            tmp.path(),
+            RepairToolAction::ListAllConflicts,
+            &conflicted_set,
+            &mut non_conflicted,
+            &mut all_repairs,
+            4096,
+        );
+        assert!(!lc_err && lc_out.contains("big.rs"));
     }
 }
