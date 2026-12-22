@@ -287,6 +287,31 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
                     "pending".yellow().to_string()
                 }
             );
+            if let Some(ref merge_base) = config.merge_api_base
+                && !merge_base.trim().is_empty()
+            {
+                let proto = tsugi_core::backend_client::infer_protocol(
+                    merge_base,
+                    config.merge_protocol,
+                );
+                let model = config
+                    .merge_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                println!(
+                    "    · Escalation: {} ({:?}, model: {}) [preserved]",
+                    merge_base.cyan(),
+                    proto,
+                    model
+                );
+            } else {
+                println!(
+                    "    · Escalation: {}",
+                    "not configured (100% offline; optionally set `merge_api_base` in config.json for semantic merge/repair escalation)".dimmed()
+                );
+            }
             println!("\n  Try running {} inside any Git repository to test.", "tsugi diagnose".white().bold());
         }
         _ => {

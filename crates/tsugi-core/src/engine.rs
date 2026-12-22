@@ -33,8 +33,9 @@ use sysinfo::System;
 use tracing::{debug, info, warn};
 
 use crate::types::{
-    AgentDecision, AgentObservation, ChangedFile, ClarificationContext, ExecutionStep, ModelTier,
-    PlanSource, ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
+    AgentDecision, AgentObservation, BackendProtocol, ChangedFile, ClarificationContext,
+    EscalatedEndpoint, EscalationTaskKind, ExecutionStep, InferenceRoute, ModelTier, PlanSource,
+    ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
     TsugiConfig, TsugiError,
 };
 
@@ -49,6 +50,11 @@ use crate::types::{
 pub trait InferenceBackend: Send + Sync {
     /// Check whether this inference backend is ready to produce plans.
     fn is_ready(&self, config: &TsugiConfig) -> bool;
+
+    /// Check whether this inference backend is ready for a specific task kind.
+    fn is_ready_for_task(&self, _task: EscalationTaskKind, config: &TsugiConfig) -> bool {
+        self.is_ready(config)
+    }
 
     /// Generate a resolution plan given the fact sheet and user intent.
     fn generate_plan(
@@ -124,6 +130,30 @@ pub trait InferenceBackend: Send + Sync {
         self.next_agent_step(state, user_intent, observations, history, config)
     }
 
+    /// Perform one bounded agentic reasoning step for a specific [`EscalationTaskKind`].
+    #[allow(clippy::too_many_arguments)]
+    fn next_agent_step_for_task(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        clarification: Option<&ClarificationContext>,
+        allow_clarification: bool,
+        _task: EscalationTaskKind,
+        config: &TsugiConfig,
+    ) -> Result<AgentDecision, TsugiError> {
+        self.next_agent_step_with_options(
+            state,
+            user_intent,
+            observations,
+            history,
+            clarification,
+            allow_clarification,
+            config,
+        )
+    }
+
     /// Cluster uncommitted working-tree changes into logical, atomic Conventional Commits.
     fn split_changes(
         &self,
@@ -150,6 +180,23 @@ impl InferenceBackend for LlamaCliBackend {
             || crate::config::is_llama_server_running(config.llama_server_url.as_deref())
             || crate::daemon::daemon_status(config).healthy
             || matches!(crate::config::check_setup(), crate::config::SetupStatus::Ready { .. })
+    }
+
+    fn is_ready_for_task(&self, task: EscalationTaskKind, config: &TsugiConfig) -> bool {
+        match task {
+            EscalationTaskKind::SemanticConflict
+            | EscalationTaskKind::MultiFileMerge
+            | EscalationTaskKind::FailedVerificationRepair => {
+                let probe_state = empty_probe_state();
+                matches!(
+                    crate::backend_client::select_inference_route(task, &probe_state, config),
+                    InferenceRoute::Escalated(_)
+                ) || self.is_ready(config)
+            }
+            EscalationTaskKind::SimpleGitOrDiagnose
+            | EscalationTaskKind::AgentPlanning
+            | EscalationTaskKind::SplitOrExplain => self.is_ready(config),
+        }
     }
 
     fn generate_plan(
@@ -237,33 +284,68 @@ impl InferenceBackend for LlamaCliBackend {
         allow_clarification: bool,
         config: &TsugiConfig,
     ) -> Result<AgentDecision, TsugiError> {
-        let has_openai = config
-            .openai_api_base
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+        self.next_agent_step_for_task(
+            state,
+            user_intent,
+            observations,
+            history,
+            clarification,
+            allow_clarification,
+            EscalationTaskKind::AgentPlanning,
+            config,
+        )
+    }
 
-        if config.agentic_step_mode || has_openai {
-            resolve_agent_step_with_options(
-                state,
-                user_intent,
-                observations,
-                history,
-                clarification,
-                allow_clarification,
-                config,
-            )
-        } else {
-            let plan = resolve_with_llm_full_context(
-                state,
-                user_intent,
-                observations,
-                history,
-                clarification,
-                config,
-            )?;
-            Ok(AgentDecision::Plan(plan))
+    fn next_agent_step_for_task(
+        &self,
+        state: &RepoState,
+        user_intent: &str,
+        observations: &[AgentObservation],
+        history: &[SessionTurn],
+        clarification: Option<&ClarificationContext>,
+        allow_clarification: bool,
+        task: EscalationTaskKind,
+        config: &TsugiConfig,
+    ) -> Result<AgentDecision, TsugiError> {
+        match crate::backend_client::select_inference_route(task, state, config) {
+            InferenceRoute::Escalated(endpoint) => {
+                match crate::backend_client::query_agent_step_native(
+                    &endpoint,
+                    state,
+                    user_intent,
+                    observations,
+                    history,
+                    clarification,
+                    allow_clarification,
+                    config,
+                ) {
+                    Ok(decision) => return Ok(decision),
+                    Err(e) => {
+                        if config.escalation_fallback_to_local
+                            && task != EscalationTaskKind::FailedVerificationRepair
+                            && is_local_1_5b_ready(config)
+                        {
+                            warn!(
+                                "Escalated agent step failed ({e}); falling back to local 1.5B"
+                            );
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            InferenceRoute::Local1_5B => {}
         }
+
+        run_local_agent_step(
+            state,
+            user_intent,
+            observations,
+            history,
+            clarification,
+            allow_clarification,
+            config,
+        )
     }
 
     fn split_changes(
@@ -483,6 +565,64 @@ pub fn resolve_with_llm_full_context(
     clarification: Option<&ClarificationContext>,
     config: &TsugiConfig,
 ) -> Result<ResolutionPlan, TsugiError> {
+    if let InferenceRoute::Escalated(endpoint) = crate::backend_client::select_inference_route(
+        EscalationTaskKind::AgentPlanning,
+        state,
+        config,
+    ) {
+        let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
+        let fact_sheet = state.to_fact_sheet_expanded(fact_sheet_budget);
+        let (system_prompt, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
+            &fact_sheet,
+            user_intent,
+            observations,
+            session_history,
+            clarification,
+            config.use_few_shot_examples,
+            10,
+            16,
+        );
+        match crate::backend_client::query_plain_completion(
+            &endpoint,
+            &system_prompt,
+            &user_prompt,
+            endpoint.generation_tokens,
+            config,
+        ) {
+            Ok(raw_output) => {
+                debug!("Raw escalated LLM output: {}", raw_output);
+                let mut plan = parse_llm_output(&raw_output)?;
+                plan.source = PlanSource::LlmPrimary;
+                return Ok(plan);
+            }
+            Err(e) => {
+                if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
+                    warn!("Escalated plan generation failed ({e}); falling back to local 1.5B");
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    resolve_with_llm_full_context_local(
+        state,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        config,
+    )
+}
+
+fn resolve_with_llm_full_context_local(
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    config: &TsugiConfig,
+) -> Result<ResolutionPlan, TsugiError> {
     // Step 1: Construct bounded prompt aligned with training schema
     let fact_sheet = state.to_fact_sheet_bounded(4500);
     let (system_prompt, user_prompt) = build_prompt_parts_with_clarification(
@@ -496,10 +636,8 @@ pub fn resolve_with_llm_full_context(
     let chatml_prompt = format_chatml_prompt(&system_prompt, &user_prompt);
     debug!("Constructed prompt ({} chars)", chatml_prompt.len());
 
-    // Step 2: Run inference via server, OpenAI endpoint, or llama-cli subprocess
-    let (raw_output, tier) = query_llm_with_messages(
-        &system_prompt,
-        &user_prompt,
+    // Step 2: Run inference via local 1.5B server or llama-cli subprocess
+    let (raw_output, tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(("tsugi_plan.gbnf", TSUGI_PLAN_GBNF)),
         config.max_generation_tokens.clamp(256, 384),
@@ -547,6 +685,84 @@ pub fn resolve_agent_step_with_options(
     allow_clarification: bool,
     config: &TsugiConfig,
 ) -> Result<AgentDecision, TsugiError> {
+    if let InferenceRoute::Escalated(endpoint) = crate::backend_client::select_inference_route(
+        EscalationTaskKind::AgentPlanning,
+        state,
+        config,
+    ) {
+        match crate::backend_client::query_agent_step_native(
+            &endpoint,
+            state,
+            user_intent,
+            observations,
+            session_history,
+            clarification,
+            allow_clarification,
+            config,
+        ) {
+            Ok(decision) => return Ok(decision),
+            Err(e) => {
+                if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
+                    warn!("Escalated agent step failed ({e}); falling back to local 1.5B");
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    resolve_agent_step_local(
+        state,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        allow_clarification,
+        config,
+    )
+}
+
+fn run_local_agent_step(
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    allow_clarification: bool,
+    config: &TsugiConfig,
+) -> Result<AgentDecision, TsugiError> {
+    if config.agentic_step_mode {
+        resolve_agent_step_local(
+            state,
+            user_intent,
+            observations,
+            session_history,
+            clarification,
+            allow_clarification,
+            config,
+        )
+    } else {
+        let plan = resolve_with_llm_full_context_local(
+            state,
+            user_intent,
+            observations,
+            session_history,
+            clarification,
+            config,
+        )?;
+        Ok(AgentDecision::Plan(plan))
+    }
+}
+
+fn resolve_agent_step_local(
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    allow_clarification: bool,
+    config: &TsugiConfig,
+) -> Result<AgentDecision, TsugiError> {
     let fact_sheet = state.to_fact_sheet_bounded(4500);
     let (_, user_prompt) = build_prompt_parts_with_clarification(
         &fact_sheet,
@@ -576,9 +792,7 @@ pub fn resolve_agent_step_with_options(
         ("tsugi_agent_step_post_clarify.gbnf", TSUGI_AGENT_STEP_POST_CLARIFY_GBNF)
     };
 
-    let (raw_output, tier) = query_llm_with_messages(
-        &system_prompt,
-        &user_prompt,
+    let (raw_output, tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(grammar_spec),
         config.max_generation_tokens.clamp(256, 384),
@@ -619,7 +833,83 @@ pub fn should_prefer_openai_over_local_daemon(config: &TsugiConfig) -> bool {
     !has_explicit_server && has_openai
 }
 
-/// Execute LLM inference across configured vehicles (explicit llama-server, OpenAI-compatible
+pub(crate) fn empty_probe_state() -> RepoState {
+    RepoState {
+        repo_root: PathBuf::new(),
+        head: crate::types::HeadState::Unborn {
+            branch: "main".to_string(),
+        },
+        ongoing_operation: None,
+        conflicts: Vec::new(),
+        working_tree: crate::types::WorkingTreeSummary::default(),
+        recent_commits: Vec::new(),
+        recent_reflog: Vec::new(),
+        tracking: None,
+        stash_count: 0,
+        has_submodules: false,
+        safe_rollback_ref: None,
+        worktrees: Vec::new(),
+        remotes: Vec::new(),
+        submodules: Vec::new(),
+        is_shallow: false,
+        large_files: Vec::new(),
+        installed_hooks: Vec::new(),
+        graph_metrics: None,
+        incoming_commits: Vec::new(),
+        branches: Vec::new(),
+    }
+}
+
+pub(crate) fn is_local_1_5b_ready(config: &TsugiConfig) -> bool {
+    if crate::config::is_llama_server_running(config.llama_server_url.as_deref()) {
+        return true;
+    }
+    if crate::daemon::daemon_status(config).healthy {
+        return true;
+    }
+    let has_local_model = config
+        .primary_model_path
+        .as_ref()
+        .is_some_and(|p| p.exists())
+        || config
+            .fallback_model_path
+            .as_ref()
+            .is_some_and(|p| p.exists());
+    has_local_model
+        && (find_llama_server_with_config(Some(config)).is_ok()
+            || find_llama_cli_with_config(Some(config)).is_ok())
+}
+
+fn build_openai_plain_endpoint(base_url: &str, config: &TsugiConfig) -> EscalatedEndpoint {
+    let base = base_url.trim().to_string();
+    let protocol = crate::backend_client::infer_protocol(&base, config.openai_protocol);
+    let default_model = match protocol {
+        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b",
+        BackendProtocol::Anthropic => "claude-sonnet-4-20250514",
+        BackendProtocol::Gemini => "gemini-2.5-pro",
+    };
+    let model = config
+        .openai_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_model)
+        .to_string();
+
+    EscalatedEndpoint {
+        base_url: base,
+        model,
+        protocol,
+        api_key_env: config.openai_api_key_env.clone(),
+        inline_api_key: None,
+        context_tokens: config.escalated_context_tokens,
+        generation_tokens: config.escalated_generation_tokens,
+        max_agent_steps: config.escalated_max_agent_steps,
+        source_is_merge_config: false,
+    }
+}
+
+/// Execute LLM inference across configured vehicles (explicit llama-server, OpenAI/Anthropic/Gemini
 /// HTTP endpoint, auto-managed llama-server daemon, or local llama-cli subprocess) with optional
 /// GBNF grammar enforcement.
 pub fn query_llm_with_messages(
@@ -660,34 +950,97 @@ pub fn query_llm_with_messages(
                 return Err(TsugiError::InferenceError(reason));
             }
             ServerQueryOutcome::Failed(reason) => {
-                warn!("Explicit llama-server failed ({reason}); trying OpenAI-compatible fallback");
+                warn!("Explicit llama-server failed ({reason}); trying configured API fallback");
             }
             ServerQueryOutcome::Unavailable => {}
         }
     }
 
-    // 2. Explicit OpenAI-compatible HTTP endpoint (Ollama, vLLM, or enterprise gateway)
+    // 2. Explicit API endpoint (`openai_api_base` supporting OpenAiCompatible, Anthropic, Gemini)
     // runs BEFORE auto-spawning the local 1.5B daemon so user-configured larger models win.
     if has_openai
         && let Some(ref base_url) = config.openai_api_base
     {
-        match query_openai_compatible(base_url, system_prompt, user_prompt, max_tokens, config) {
+        let endpoint = build_openai_plain_endpoint(base_url, config);
+        match crate::backend_client::query_plain_completion(
+            &endpoint,
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            config,
+        ) {
             Ok(resp) => {
-                info!("Received inference from OpenAI-compatible endpoint");
+                info!(
+                    "Received plain completion from {:?} endpoint",
+                    endpoint.protocol
+                );
                 return Ok((resp, ModelTier::Primary));
             }
             Err(e) => {
-                let has_local_model = config.primary_model_path.as_ref().is_some_and(|p| p.exists())
-                    || config.fallback_model_path.as_ref().is_some_and(|p| p.exists());
-                if !has_local_model {
+                let can_fallback_local = config.escalation_fallback_to_local
+                    && (config.primary_model_path.as_ref().is_some_and(|p| p.exists())
+                        || config.fallback_model_path.as_ref().is_some_and(|p| p.exists())
+                        || crate::daemon::daemon_status(config).healthy);
+                if !can_fallback_local {
                     return Err(e);
                 }
-                warn!("OpenAI-compatible endpoint failed ({e}); falling back to local runtime");
+                warn!("API endpoint failed ({e}); falling back to local runtime");
             }
         }
     }
 
-    // 3. Auto-managed idle-timeout local llama-server daemon
+    // 3. Auto-managed idle-timeout local llama-server daemon or local llama-cli subprocess
+    query_local_1_5b_with_tier(chatml_prompt, grammar_spec, max_tokens, config, tier)
+}
+
+pub(crate) fn query_local_1_5b_with_messages(
+    chatml_prompt: &str,
+    grammar_spec: Option<(&str, &str)>,
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<(String, ModelTier), TsugiError> {
+    let tier = select_model_tier(config);
+    info!("Selected model tier (local 1.5B): {:?}", tier);
+
+    if config
+        .llama_server_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        match try_query_llama_server(
+            config.llama_server_url.as_deref(),
+            chatml_prompt,
+            grammar_spec.map(|(_, g)| g),
+            max_tokens,
+        ) {
+            ServerQueryOutcome::Response(server_resp) => {
+                info!("Received inference from explicit llama-server HTTP endpoint");
+                return Ok((server_resp, tier));
+            }
+            ServerQueryOutcome::Failed(reason) => {
+                return Err(TsugiError::InferenceError(reason));
+            }
+            ServerQueryOutcome::Unavailable => {}
+        }
+    }
+
+    query_local_1_5b_with_tier(chatml_prompt, grammar_spec, max_tokens, config, tier)
+}
+
+fn query_local_1_5b_with_tier(
+    chatml_prompt: &str,
+    grammar_spec: Option<(&str, &str)>,
+    max_tokens: usize,
+    config: &TsugiConfig,
+    tier: ModelTier,
+) -> Result<(String, ModelTier), TsugiError> {
+    let has_explicit_server = config
+        .llama_server_url
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    // Auto-managed idle-timeout local llama-server daemon
     if !has_explicit_server {
         let managed_url = match crate::daemon::ensure_daemon_ready(config) {
             Ok(Some(url)) => Some(url),
@@ -714,7 +1067,7 @@ pub fn query_llm_with_messages(
         }
     }
 
-    // 3. Local llama-cli subprocess
+    // Local llama-cli subprocess
     let model_path = match tier {
         ModelTier::Primary => config.primary_model_path.as_ref(),
         ModelTier::Fallback => config
@@ -1135,19 +1488,6 @@ fn invoke_llama_cli(
     Ok(strip_cli_prompt_echo(&stdout))
 }
 
-fn shared_http_client() -> Option<&'static reqwest::blocking::Client> {
-    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .connect_timeout(std::time::Duration::from_millis(500))
-                .timeout(std::time::Duration::from_secs(90))
-                .build()
-                .ok()
-        })
-        .as_ref()
-}
-
 fn streaming_http_client() -> Option<&'static reqwest::blocking::Client> {
     static STREAM_CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
     STREAM_CLIENT
@@ -1300,75 +1640,6 @@ fn parse_llama_completion_json(text: &str) -> ServerQueryOutcome {
         Some(content) => ServerQueryOutcome::Response(content.to_string()),
         None => ServerQueryOutcome::Failed("llama-server response missing `content` field".into()),
     }
-}
-
-/// Query an OpenAI-compatible `/v1/chat/completions` endpoint (Ollama, vLLM, or enterprise gateway).
-fn query_openai_compatible(
-    base_url: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    max_tokens: usize,
-    config: &TsugiConfig,
-) -> Result<String, TsugiError> {
-    let base = base_url.trim().trim_end_matches('/');
-    let endpoint = if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else {
-        format!("{base}/chat/completions")
-    };
-
-    let client = shared_http_client()
-        .ok_or_else(|| TsugiError::InferenceError("Failed to initialize HTTP client".into()))?;
-
-    let model = config
-        .openai_model
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("qwen2.5-coder:7b");
-
-    let payload = serde_json::json!({
-        "model": model,
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-
-    let mut req = client
-        .post(&endpoint)
-        .header("Content-Type", "application/json")
-        .body(payload.to_string());
-
-    if let Some(ref env_var) = config.openai_api_key_env
-        && let Ok(key) = std::env::var(env_var)
-            && !key.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", key.trim()));
-            }
-
-    let resp = req
-        .send()
-        .map_err(|e| TsugiError::InferenceError(format!("HTTP request to {endpoint} failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().unwrap_or_default();
-        return Err(TsugiError::InferenceError(format!(
-            "Endpoint returned HTTP {status}: {body}"
-        )));
-    }
-
-    let text = resp
-        .text()
-        .map_err(|e| TsugiError::InferenceError(format!("Failed reading response body: {e}")))?;
-    let val: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| TsugiError::InferenceError(format!("Invalid JSON from endpoint: {e}")))?;
-
-    val["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .ok_or_else(|| TsugiError::InferenceError("Missing choices[0].message.content".into()))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1805,5 +2076,411 @@ Done!"#;
 
         cfg.llama_server_url = Some("http://127.0.0.1:8089".to_string());
         assert!(!should_prefer_openai_over_local_daemon(&cfg));
+    }
+
+    struct CapturedHttpReq {
+        path: String,
+        headers_lower: String,
+        body: serde_json::Value,
+    }
+
+    fn spawn_mock_http_server_with_bodies(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<CapturedHttpReq>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut iter = responses.into_iter();
+            let mut next_item = iter.next();
+            while let Some((status, resp_body)) = next_item.take() {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                if request_line.trim().is_empty() {
+                    // Ignore bare TCP readiness probes without consuming a mocked response.
+                    next_item = Some((status, resp_body));
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+
+                let mut headers_lower = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse::<usize>().unwrap_or(0);
+                    }
+                    headers_lower.push_str(&lower);
+                }
+
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body = serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                captured.push(CapturedHttpReq {
+                    path,
+                    headers_lower,
+                    body,
+                });
+
+                let status_text = if status == 200 { "OK" } else { "ERROR" };
+                let http_resp = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                next_item = iter.next();
+            }
+            captured
+        });
+
+        (url, handle)
+    }
+
+    #[test]
+    fn test_is_ready_for_task_respects_merge_only_and_gates() {
+        let backend = LlamaCliBackend;
+        let mut cfg = TsugiConfig {
+            merge_api_base: Some("https://api.openai.com/v1".to_string()),
+            merge_model: Some("gpt-4o".to_string()),
+            ..Default::default()
+        };
+
+        // Escalation tasks report ready whenever merge_api_base is configured
+        assert!(backend.is_ready_for_task(EscalationTaskKind::SemanticConflict, &cfg));
+        assert!(backend.is_ready_for_task(EscalationTaskKind::MultiFileMerge, &cfg));
+        assert!(backend.is_ready_for_task(EscalationTaskKind::FailedVerificationRepair, &cfg));
+
+        // Non-escalation tasks defer strictly to is_ready(config)
+        let base_ready = backend.is_ready(&cfg);
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::SimpleGitOrDiagnose, &cfg),
+            base_ready
+        );
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::AgentPlanning, &cfg),
+            base_ready
+        );
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::SplitOrExplain, &cfg),
+            base_ready
+        );
+
+        // Disabling gates falls back to is_ready(config)
+        cfg.escalate_semantic_conflicts = false;
+        cfg.escalate_multi_file_merges = false;
+        cfg.escalate_failed_repairs = false;
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::SemanticConflict, &cfg),
+            base_ready
+        );
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::MultiFileMerge, &cfg),
+            base_ready
+        );
+        assert_eq!(
+            backend.is_ready_for_task(EscalationTaskKind::FailedVerificationRepair, &cfg),
+            base_ready
+        );
+    }
+
+    #[test]
+    fn test_local_1_5b_llama_server_retains_chatml_and_gbnf() {
+        let completion_json = serde_json::json!({
+            "content": r#"{"action":"REPLY","thought":"clean","reply":"All good."}"#
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server_with_bodies(vec![(200, completion_json)]);
+
+        let cfg = TsugiConfig {
+            llama_server_url: Some(url),
+            agentic_step_mode: true,
+            ..Default::default()
+        };
+
+        let state = empty_probe_state();
+        let backend = LlamaCliBackend;
+        let decision = backend
+            .next_agent_step_for_task(
+                &state,
+                "check status",
+                &[],
+                &[],
+                None,
+                true,
+                EscalationTaskKind::AgentPlanning,
+                &cfg,
+            )
+            .expect("local 1.5B llama-server should succeed");
+
+        assert!(matches!(decision, AgentDecision::Reply { .. }));
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/completion");
+        let prompt = reqs[0].body["prompt"].as_str().unwrap();
+        assert!(prompt.contains("<|im_start|>system"));
+        assert!(prompt.contains("<|im_end|>"));
+        assert_eq!(reqs[0].body["grammar"].as_str().unwrap(), TSUGI_AGENT_STEP_GBNF);
+        assert_eq!(reqs[0].body["n_predict"].as_u64().unwrap(), 384);
+    }
+
+    #[test]
+    fn test_escalated_next_agent_step_uses_native_tools_without_chatml_or_gbnf() {
+        let tool_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "resolve_conflict",
+                            "arguments": r#"{"thought":"Semantic conflict needs synthesis","files":["src/lib.rs"]}"#
+                        }
+                    }]
+                }
+            }]
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server_with_bodies(vec![(200, tool_resp)]);
+
+        // Even with agentic_step_mode == false, escalated route uses native tool calling
+        let cfg = TsugiConfig {
+            merge_api_base: Some(format!("{url}/v1")),
+            merge_model: Some("gpt-4o".to_string()),
+            agentic_step_mode: false,
+            ..Default::default()
+        };
+
+        let mut state = empty_probe_state();
+        state.conflicts.push(crate::types::ConflictEntry {
+            path: "src/lib.rs".to_string(),
+            conflict_type: crate::types::ConflictType::BothModified,
+            primary_hunk: None,
+            hunks: vec![],
+        });
+
+        let backend = LlamaCliBackend;
+        let decision = backend
+            .next_agent_step_for_task(
+                &state,
+                "resolve conflict",
+                &[],
+                &[],
+                None,
+                true,
+                EscalationTaskKind::SemanticConflict,
+                &cfg,
+            )
+            .expect("escalated native tool call should succeed");
+
+        match decision {
+            AgentDecision::ResolveConflict { files, .. } => {
+                assert_eq!(files, vec!["src/lib.rs".to_string()]);
+            }
+            other => panic!("Expected ResolveConflict, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/v1/chat/completions");
+        assert!(reqs[0].body["tools"].is_array());
+        assert_eq!(reqs[0].body["max_tokens"].as_u64().unwrap(), 4096);
+        let serialized = reqs[0].body.to_string();
+        assert!(!serialized.contains("<|im_start|>"));
+        assert!(!serialized.contains("grammar"));
+    }
+
+    #[test]
+    fn test_escalated_fallback_and_repair_fail_closed() {
+        // Obtain a closed localhost port for unreachable merge_api_base
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let local_resp = serde_json::json!({
+            "content": r#"{"action":"REPLY","thought":"fallback","reply":"Local 1.5B fallback worked."}"#
+        })
+        .to_string();
+        let (local_url, handle) = spawn_mock_http_server_with_bodies(vec![(200, local_resp)]);
+
+        let cfg = TsugiConfig {
+            merge_api_base: Some(format!("http://{closed_addr}/v1")),
+            llama_server_url: Some(local_url),
+            escalation_fallback_to_local: true,
+            ..Default::default()
+        };
+
+        let mut state = empty_probe_state();
+        state.conflicts.push(crate::types::ConflictEntry {
+            path: "src/lib.rs".to_string(),
+            conflict_type: crate::types::ConflictType::BothModified,
+            primary_hunk: None,
+            hunks: vec![],
+        });
+
+        let backend = LlamaCliBackend;
+
+        // 1. FailedVerificationRepair MUST fail closed (never fall back to 1.5B)
+        let repair_res = backend.next_agent_step_for_task(
+            &state,
+            "repair build",
+            &[],
+            &[],
+            None,
+            false,
+            EscalationTaskKind::FailedVerificationRepair,
+            &cfg,
+        );
+        assert!(
+            repair_res.is_err(),
+            "FailedVerificationRepair must not fall back to local 1.5B"
+        );
+
+        // 2. SemanticConflict falls back to local 1.5B when escalation_fallback_to_local == true
+        let conflict_res = backend
+            .next_agent_step_for_task(
+                &state,
+                "resolve conflict",
+                &[],
+                &[],
+                None,
+                true,
+                EscalationTaskKind::SemanticConflict,
+                &cfg,
+            )
+            .expect("SemanticConflict should fall back to local 1.5B");
+        match conflict_res {
+            AgentDecision::Reply { reply, .. } => {
+                assert_eq!(reply, "Local 1.5B fallback worked.");
+            }
+            other => panic!("Expected Reply from fallback, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/completion");
+    }
+
+    #[test]
+    fn test_query_llm_with_messages_supports_anthropic_protocol() {
+        let anthropic_resp = serde_json::json!({
+            "content": [{ "type": "text", "text": "Anthropic completion ok" }]
+        })
+        .to_string();
+        let (url, handle) = spawn_mock_http_server_with_bodies(vec![(200, anthropic_resp)]);
+
+        let cfg = TsugiConfig {
+            openai_api_base: Some(url),
+            openai_protocol: Some(BackendProtocol::Anthropic),
+            openai_model: Some("claude-sonnet-4-20250514".to_string()),
+            merge_api_key: Some("sk-ant-plain".to_string()),
+            ..Default::default()
+        };
+
+        let (text, tier) =
+            query_llm_with_messages("sys prompt", "usr prompt", "<|im_start|>ignored", None, 512, &cfg)
+                .expect("query_llm_with_messages should dispatch Anthropic");
+        assert_eq!(text, "Anthropic completion ok");
+        assert_eq!(tier, ModelTier::Primary);
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/v1/messages");
+        assert!(reqs[0].headers_lower.contains("anthropic-version: 2023-06-01"));
+        assert!(reqs[0].headers_lower.contains("x-api-key: sk-ant-plain"));
+    }
+
+    #[test]
+    fn test_resolve_with_llm_full_context_respects_escalated_context_tokens() {
+        let plan_json = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": r#"{"root_cause":"Big conflict","risk_tier":"MUTATING_SAFE","execution_steps":[{"cmd":"git status","explanation":"Check","requires_confirmation":false}],"rollback_cmd":"git status","confidence":0.9}"#
+                }
+            }]
+        })
+        .to_string();
+
+        let (url, handle) = spawn_mock_http_server_with_bodies(vec![
+            (200, plan_json.clone()),
+            (200, plan_json),
+        ]);
+
+        // Build a large RepoState (> 50k chars of conflict hunks) so the budget cap is exercised
+        let mut state = empty_probe_state();
+        for i in 0..8 {
+            let raw_lines: Vec<String> = (0..60)
+                .map(|l| format!("conflict_{i}_line_{l}_{}", "Z".repeat(100)))
+                .collect();
+            state.conflicts.push(crate::types::ConflictEntry {
+                path: format!("src/mod_{i}.rs"),
+                conflict_type: crate::types::ConflictType::BothModified,
+                primary_hunk: Some(crate::types::ConflictHunk {
+                    file_path: format!("src/mod_{i}.rs"),
+                    ours_branch: "HEAD".to_string(),
+                    theirs_branch: "feature".to_string(),
+                    ours_content: vec![],
+                    theirs_content: vec![],
+                    raw_lines,
+                    total_lines: 60,
+                }),
+                hunks: vec![],
+            });
+        }
+
+        let cfg_small = TsugiConfig {
+            merge_api_base: Some(format!("{url}/v1")),
+            escalated_context_tokens: 8192,
+            ..Default::default()
+        };
+        resolve_with_llm_full_context(&state, "resolve conflicts", &[], &[], None, &cfg_small)
+            .expect("8192 budget plan should succeed");
+
+        let cfg_large = TsugiConfig {
+            merge_api_base: Some(format!("{url}/v1")),
+            escalated_context_tokens: 32768,
+            ..Default::default()
+        };
+        resolve_with_llm_full_context(&state, "resolve conflicts", &[], &[], None, &cfg_large)
+            .expect("32768 budget plan should succeed");
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let msg_small = reqs[0].body["messages"][1]["content"].as_str().unwrap();
+        let msg_large = reqs[1].body["messages"][1]["content"].as_str().unwrap();
+
+        assert!(
+            msg_small.chars().count() <= 8192 + 256,
+            "Expected 8192-bounded prompt, got {} chars",
+            msg_small.chars().count()
+        );
+        assert!(
+            msg_large.chars().count() > 20_000 && msg_large.chars().count() <= 32768 + 256,
+            "Expected ~32768-bounded prompt, got {} chars",
+            msg_large.chars().count()
+        );
     }
 }

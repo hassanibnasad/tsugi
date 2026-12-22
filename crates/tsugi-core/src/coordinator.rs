@@ -24,6 +24,7 @@ use std::path::Path;
 
 use tracing::info;
 
+use crate::backend_client::select_inference_route;
 use crate::engine::{InferenceBackend, default_backend};
 use crate::executor::{
     ExecutionObserver, execute_git_command, execute_plan_with_observer,
@@ -36,8 +37,9 @@ use crate::safety_vault::SafetyVault;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
-    AgentDecision, AgentObservation, ClarificationContext, RepoState, ResolutionPlan, RiskTier,
-    SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
+    AgentDecision, AgentObservation, ClarificationContext, EscalationTaskKind, InferenceRoute,
+    RepoState, ResolutionPlan, RiskTier, SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig,
+    TsugiError,
 };
 
 /// Outcome of the diagnostic planning phase.
@@ -171,7 +173,8 @@ impl TsugiEngine {
         session_history: &[SessionTurn],
     ) -> Result<PlanOutcome, TsugiError> {
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
-        let is_ready = self.inference.is_ready(&self.config);
+        let task_kind = task_kind_for_state(state);
+        let is_ready = self.inference.is_ready_for_task(task_kind, &self.config);
 
         // Path A: Bare zero-intent diagnostic (`tsugi fix` with empty intent) -> Tier-0 fast-path
         if user_intent.trim().is_empty() && session_history.is_empty() && state.conflicts.is_empty()
@@ -276,7 +279,8 @@ impl TsugiEngine {
     ) -> Result<AgentPlanOutcome, TsugiError> {
         let mut state = self.probe(repo_path)?;
         let has_intent = !user_intent.trim().is_empty() || !session_history.is_empty();
-        let is_ready = self.inference.is_ready(&self.config);
+        let task_kind = task_kind_for_state(&state);
+        let is_ready = self.inference.is_ready_for_task(task_kind, &self.config);
 
         // Bare zero-intent (`tsugi fix` / `diagnose`) still resolves deterministically via Tier-0
         if clarification.is_none()
@@ -302,18 +306,25 @@ impl TsugiEngine {
             };
         }
 
-        let max_steps = self.config.max_agent_steps.clamp(1, 6);
+        let (max_steps, inspect_char_limit) =
+            match select_inference_route(task_kind, &state, &self.config) {
+                InferenceRoute::Escalated(endpoint) => {
+                    (endpoint.max_agent_steps.clamp(1, 20), 12_000usize)
+                }
+                InferenceRoute::Local1_5B => (self.config.max_agent_steps.clamp(1, 6), 1200usize),
+            };
         let mut observations: Vec<AgentObservation> = Vec::new();
         let mut guardrail_retried = false;
 
         for step_idx in 0..max_steps {
-            let decision = match self.inference.next_agent_step_with_options(
+            let decision = match self.inference.next_agent_step_for_task(
                 &state,
                 user_intent,
                 &observations,
                 session_history,
                 clarification,
                 allow_clarification,
+                task_kind,
                 &self.config,
             ) {
                 Ok(d) => d,
@@ -347,7 +358,7 @@ impl TsugiEngine {
                                     if trimmed.is_empty() {
                                         "(command succeeded with empty output)".to_string()
                                     } else {
-                                        trimmed.chars().take(1200).collect()
+                                        trimmed.chars().take(inspect_char_limit).collect()
                                     }
                                 }
                                 Err(e) => format!("(inspect command failed: {e})"),
@@ -511,13 +522,29 @@ impl TsugiEngine {
                     reason,
                 },
             )) => {
-                if self.inference.is_ready(&self.config) && !reason.contains("Timed out")
+                if self.inference.is_ready_for_task(
+                    EscalationTaskKind::FailedVerificationRepair,
+                    &self.config,
+                ) && !reason.contains("Timed out")
                     && let Ok(mut new_state) = self.probe(repo_path) {
                         observer.on_step_output("Step failed — checking AI recovery options...");
+                        let (max_recovery_attempts, inspect_char_limit) =
+                            match select_inference_route(
+                                EscalationTaskKind::FailedVerificationRepair,
+                                &new_state,
+                                &self.config,
+                            ) {
+                                InferenceRoute::Escalated(endpoint) => {
+                                    (endpoint.max_agent_steps.clamp(1, 8), 12_000usize)
+                                }
+                                InferenceRoute::Local1_5B => (3usize, 1200usize),
+                            };
+                        let bounded_reason: String =
+                            reason.chars().take(inspect_char_limit).collect();
                         let mut err_obs = vec![AgentObservation {
                             cmd: failed_cmd.clone(),
                             output: format!(
-                                "FAILED: {reason} (prior executed steps: {})",
+                                "FAILED: {bounded_reason} (prior executed steps: {})",
                                 if initial_commands.is_empty() {
                                     "none".to_string()
                                 } else {
@@ -529,12 +556,15 @@ impl TsugiEngine {
                             "Recover from failed step `{failed_cmd}` while addressing: {user_intent}"
                         );
 
-                        for _ in 0..3 {
-                            let Ok(decision) = self.inference.next_agent_step(
+                        for _ in 0..max_recovery_attempts {
+                            let Ok(decision) = self.inference.next_agent_step_for_task(
                                 &new_state,
                                 &recovery_intent,
                                 &err_obs,
                                 &[],
+                                None,
+                                false,
+                                EscalationTaskKind::FailedVerificationRepair,
                                 &self.config,
                             ) else {
                                 break;
@@ -553,7 +583,7 @@ impl TsugiEngine {
                                                     if t.is_empty() {
                                                         "(empty)".to_string()
                                                     } else {
-                                                        t.chars().take(1200).collect()
+                                                        t.chars().take(inspect_char_limit).collect()
                                                     }
                                                 })
                                                 .unwrap_or_else(|e| format!("(failed: {e})"))
@@ -920,6 +950,16 @@ impl TsugiEngine {
     /// Access the active engine configuration.
     pub fn config(&self) -> &TsugiConfig {
         &self.config
+    }
+}
+
+fn task_kind_for_state(state: &RepoState) -> EscalationTaskKind {
+    if state.conflicts.len() > 1 {
+        EscalationTaskKind::MultiFileMerge
+    } else if !state.conflicts.is_empty() {
+        EscalationTaskKind::SemanticConflict
+    } else {
+        EscalationTaskKind::AgentPlanning
     }
 }
 
@@ -1593,5 +1633,424 @@ mod tests {
         assert!(committed.contains("crates/tsugi-core/src/engine.rs"));
         assert!(committed.contains("grammars/tsugi_split.gbnf"));
         assert_eq!(plan.unassigned_files, vec!["debug.log".to_string()]);
+    }
+
+    fn spawn_coordinator_mock_http_server(
+        responses: Vec<serde_json::Value>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, serde_json::Value)>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for resp_json in responses {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                captured.push((path, body));
+
+                let resp_body = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        (url, handle)
+    }
+
+    #[test]
+    fn test_plan_agentic_local_vs_escalated_inspect_truncation_and_step_caps() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let big_payload = "A".repeat(4000);
+        std::fs::write(tmp.path().join("big.txt"), &big_payload).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("big.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial big file", &tree, &[])
+            .unwrap();
+
+        // 1. Local1_5B route: caps max_agent_steps at 6 and truncates INSPECT output at 1200 chars
+        let db1 = TempDir::new().unwrap();
+        let vault1 = SafetyVault::open(&db1.path().join("ledger.sqlite")).unwrap();
+        let mut local_steps = Vec::new();
+        for _ in 0..8 {
+            local_steps.push(AgentDecision::Inspect {
+                thought: "Inspect big file".to_string(),
+                cmds: vec!["git show HEAD:big.txt".to_string()],
+            });
+        }
+        let local_cfg = TsugiConfig {
+            max_agent_steps: 10, // Must still clamp to 6 on Local1_5B
+            ..Default::default()
+        };
+
+        let engine_local = TsugiEngine::with_components(
+            local_cfg,
+            vault1,
+            Box::new(MockInferenceBackend::with_default_test_plan().with_agent_sequence(local_steps)),
+        );
+        match engine_local
+            .plan_agentic(tmp.path(), "inspect big file", &[])
+            .expect("local agentic should succeed via fallback plan")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert_eq!(observations.len(), 6, "Local1_5B must clamp to <= 6 steps");
+                assert_eq!(
+                    observations[0].output.chars().count(),
+                    1200,
+                    "Local1_5B must truncate INSPECT output at 1200 chars"
+                );
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
+
+        // 2. Escalated route: lifts step cap above 6 and preserves > 1200 chars of INSPECT output
+        let db2 = TempDir::new().unwrap();
+        let vault2 = SafetyVault::open(&db2.path().join("ledger.sqlite")).unwrap();
+        let mut esc_steps = Vec::new();
+        for _ in 0..8 {
+            esc_steps.push(AgentDecision::Inspect {
+                thought: "Inspect big file".to_string(),
+                cmds: vec!["git show HEAD:big.txt".to_string()],
+            });
+        }
+        esc_steps.push(AgentDecision::Plan(ResolutionPlan {
+            root_cause: "Inspected full output".to_string(),
+            risk_tier: RiskTier::ReadOnly,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Check status".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.95,
+        }));
+
+        let esc_cfg = TsugiConfig {
+            openai_api_base: Some("http://127.0.0.1:11434/v1".to_string()),
+            escalated_max_agent_steps: 10,
+            ..Default::default()
+        };
+
+        let engine_esc = TsugiEngine::with_components(
+            esc_cfg,
+            vault2,
+            Box::new(MockInferenceBackend::with_default_test_plan().with_agent_sequence(esc_steps)),
+        );
+        match engine_esc
+            .plan_agentic(tmp.path(), "inspect big file", &[])
+            .expect("escalated agentic should succeed")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert_eq!(observations.len(), 8, "Escalated route must support > 6 steps");
+                assert!(
+                    observations[0].output.chars().count() >= 4000,
+                    "Escalated route must preserve 4000-char INSPECT output, got {}",
+                    observations[0].output.chars().count()
+                );
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_plan_agentic_escalated_conflict_via_mock_http_server() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+
+        let long_content = format!("// {}\nfn val() -> i32 {{ 1 }}\n", "X".repeat(3500));
+        std::fs::write(tmp.path().join("conflict.rs"), &long_content).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("conflict.rs")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let base_tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        let base_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "Base", &base_tree, &[])
+            .unwrap();
+        let initial_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+        // Create divergent feature branch
+        let base_commit = repo.find_commit(base_oid).unwrap();
+        repo.branch("feature", &base_commit, false).unwrap();
+
+        // Modify on initial branch
+        std::fs::write(
+            tmp.path().join("conflict.rs"),
+            format!("// {}\nfn val() -> i32 {{ 2 }}\n", "X".repeat(3500)),
+        )
+        .unwrap();
+        let mut idx_main = repo.index().unwrap();
+        idx_main.add_path(Path::new("conflict.rs")).unwrap();
+        idx_main.write().unwrap();
+        let main_tree = repo.find_tree(idx_main.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Main edit", &main_tree, &[&base_commit])
+            .unwrap();
+
+        // Switch to feature and create conflicting edit
+        std::process::Command::new("git")
+            .args(["checkout", "feature"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        std::fs::write(
+            tmp.path().join("conflict.rs"),
+            format!("// {}\nfn val() -> i32 {{ 3 }}\n", "X".repeat(3500)),
+        )
+        .unwrap();
+        let mut idx_feat = repo.index().unwrap();
+        idx_feat.add_path(Path::new("conflict.rs")).unwrap();
+        idx_feat.write().unwrap();
+        let feat_tree = repo.find_tree(idx_feat.write_tree().unwrap()).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Feat edit", &feat_tree, &[&base_commit])
+            .unwrap();
+
+        // Merge initial branch into feature to produce an active conflict
+        let merge_out = std::process::Command::new("git")
+            .args(["merge", &initial_branch])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success(), "expected merge conflict");
+
+        let inspect_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_i1",
+                        "type": "function",
+                        "function": {
+                            "name": "git_inspect",
+                            "arguments": r#"{"thought":"Read full file from HEAD","cmds":["git show HEAD:conflict.rs"]}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        let resolve_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_r1",
+                        "type": "function",
+                        "function": {
+                            "name": "resolve_conflict",
+                            "arguments": r#"{"thought":"Delegate semantic conflict","files":["conflict.rs"]}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        let (url, handle) = spawn_coordinator_mock_http_server(vec![inspect_resp, resolve_resp]);
+
+        let db = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db.path().join("ledger.sqlite")).unwrap();
+        let cfg = TsugiConfig {
+            merge_api_base: Some(format!("{url}/v1")),
+            merge_model: Some("gpt-4o".to_string()),
+            ..Default::default()
+        };
+
+        let engine = TsugiEngine::with_components(
+            cfg,
+            vault,
+            Box::new(crate::engine::LlamaCliBackend),
+        );
+        let pre_state = engine.probe(tmp.path()).unwrap();
+        assert!(
+            !pre_state.conflicts.is_empty(),
+            "expected active merge conflict before plan_agentic"
+        );
+        let outcome = engine
+            .plan_agentic(tmp.path(), "resolve the conflict", &[])
+            .expect("escalated conflict planning should succeed");
+
+        match outcome {
+            AgentPlanOutcome::ResolveConflicts {
+                files,
+                observations,
+                ..
+            } => {
+                assert_eq!(files, vec!["conflict.rs".to_string()]);
+                assert_eq!(observations.len(), 1);
+                assert!(
+                    observations[0].output.chars().count() > 3000,
+                    "Expected > 3000 chars preserved from git_inspect, got {}",
+                    observations[0].output.chars().count()
+                );
+            }
+            other => panic!("Expected ResolveConflicts, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0, "/v1/chat/completions");
+        assert!(reqs[0].1["tools"].is_array());
+        assert!(!reqs[0].1.to_string().contains("<|im_start|>"));
+        // Turn 2 must include the full > 3000 char observation
+        assert!(reqs[1].1.to_string().contains(&"X".repeat(3000)));
+    }
+
+    #[test]
+    fn test_execute_with_recovery_routes_failed_verification_repair_to_merge_api_base() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[])
+            .unwrap();
+
+        let inspect_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_rec_i",
+                        "type": "function",
+                        "function": {
+                            "name": "git_inspect",
+                            "arguments": r#"{"thought":"Inspect repo","cmds":["git branch -a"]}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        let plan_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_rec_p",
+                        "type": "function",
+                        "function": {
+                            "name": "propose_plan",
+                            "arguments": r#"{"root_cause":"Missing branch","risk_tier":"READ_ONLY","execution_steps":[{"cmd":"git status","explanation":"Verify state"}],"rollback_cmd":"git status","confidence":0.92}"#
+                        }
+                    }]
+                }
+            }]
+        });
+        // 4 inspect turns (> hardcoded 3-step limit!) + 1 final plan turn
+        let (url, handle) = spawn_coordinator_mock_http_server(vec![
+            inspect_resp.clone(),
+            inspect_resp.clone(),
+            inspect_resp.clone(),
+            inspect_resp,
+            plan_resp,
+        ]);
+
+        let db = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db.path().join("ledger.sqlite")).unwrap();
+        let cfg = TsugiConfig {
+            merge_api_base: Some(format!("{url}/v1")),
+            merge_model: Some("gpt-4o".to_string()),
+            escalated_max_agent_steps: 8,
+            ..Default::default()
+        };
+
+        let engine = TsugiEngine::with_components(
+            cfg,
+            vault,
+            Box::new(crate::engine::LlamaCliBackend),
+        );
+        let failing_plan = ResolutionPlan {
+            root_cause: "Failing switch".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git switch nonexistent-branch-xyz".to_string(),
+                explanation: "Attempt branch switch".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::Tier0,
+            confidence: 1.0,
+        };
+
+        let observer = CapturingObserver::new(true);
+        let outcome = engine
+            .execute_with_recovery(tmp.path(), &failing_plan, "switch branch", &observer)
+            .expect("recovery should succeed via merge_api_base");
+
+        match outcome {
+            RecoveryExecutionOutcome::Recovered {
+                recovery_commands, ..
+            } => {
+                assert_eq!(recovery_commands, vec!["git status".to_string()]);
+            }
+            other => panic!("Expected Recovered outcome, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(
+            reqs.len(),
+            5,
+            "Escalated recovery must support > 3 iterations via merge_api_base"
+        );
+        assert_eq!(reqs[0].0, "/v1/chat/completions");
+        assert!(reqs[0].1["tools"].is_array());
     }
 }

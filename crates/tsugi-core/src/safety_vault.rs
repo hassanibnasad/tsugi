@@ -16,14 +16,17 @@
 //! 4. **Instant Rollback**: `rollback_latest` or `rollback_snapshot` restores HEAD and
 //!    re-applies dirty working tree state while marking the audit record as rolled back.
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use git2::Repository;
 use tracing::{debug, info, warn};
 
-use crate::ledger::{Ledger, OperationRecord};
+pub use crate::ledger::{
+    ConflictSnapshotMetadata, Ledger, OngoingOpFileEntry, OperationRecord, UnmergedIndexEntry,
+};
 use crate::types::{ResolutionPlan, SnapshotRecord, TsugiError};
 
 /// Unified safety vault managing shadow git snapshots and operation audit trail.
@@ -98,6 +101,16 @@ impl SafetyVault {
             head_sha, head_symbolic_ref, had_ongoing_op
         );
 
+        // 1b. Capture unmerged index stages (:1:/:2:/:3:), pre-existing untracked files,
+        // and active .git/ ongoing-op state BEFORE create_stash_object / create_conflict_snapshot_object.
+        let unmerged_entries = capture_unmerged_index_entries(&repo)?;
+        let pre_existing_untracked = list_untracked_files(&repo_root)?;
+        let ongoing_op_files = if had_ongoing_op {
+            capture_ongoing_op_files(repo.path())?
+        } else {
+            Vec::new()
+        };
+
         // 2. Create stash commit object for working tree without modifying index/refs
         let stash_sha = create_stash_object(&repo_root, &head_sha)?;
 
@@ -159,6 +172,13 @@ impl SafetyVault {
         };
 
         self.ledger.insert_snapshot(&record)?;
+        let conflict_meta = ConflictSnapshotMetadata {
+            snapshot_id: record.id.clone(),
+            unmerged_entries,
+            pre_existing_untracked,
+            ongoing_op_files,
+        };
+        self.ledger.save_conflict_metadata(&conflict_meta)?;
         info!("SafetyVault: checkpoint created with ID {}", record.id);
 
         Ok(record)
@@ -190,29 +210,40 @@ impl SafetyVault {
     ) -> Result<(), TsugiError> {
         info!("SafetyVault: rolling back snapshot {}", snapshot.id);
 
+        let repo = Repository::discover(repo_path).map_err(|e| {
+            TsugiError::SnapshotFailed(format!("Failed to locate repository: {e}"))
+        })?;
+        let repo_root_buf = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let repo_root = repo_root_buf.as_path();
+        let git_dir = repo.path().to_path_buf();
+
         // 1. Clean up any interrupted multi-step operation introduced after snapshot
-        if !snapshot.had_ongoing_op
-            && let Ok(repo) = Repository::discover(repo_path) {
-                let git_dir = repo.path();
-                for dir_name in ["rebase-merge", "rebase-apply"] {
-                    let p = git_dir.join(dir_name);
-                    if p.exists() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    }
-                }
-                for file_name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "SQUASH_MSG", "MERGE_MSG"] {
-                    let p = git_dir.join(file_name);
-                    if p.exists() {
-                        let _ = std::fs::remove_file(&p);
-                    }
+        if !snapshot.had_ongoing_op {
+            for dir_name in ["rebase-merge", "rebase-apply"] {
+                let p = git_dir.join(dir_name);
+                if p.exists() {
+                    let _ = std::fs::remove_dir_all(&p);
                 }
             }
+            for file_name in [
+                "MERGE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "SQUASH_MSG",
+                "MERGE_MSG",
+            ] {
+                let p = git_dir.join(file_name);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
 
         // 1b. Restore all pre-operation local branch tips (e.g., if plan switched to main and merged)
         for (ref_name, sha) in &snapshot.branch_refs {
             let _ = Command::new("git")
                 .args(["update-ref", ref_name, sha])
-                .current_dir(repo_path)
+                .current_dir(repo_root)
                 .output();
         }
 
@@ -221,22 +252,22 @@ impl SafetyVault {
             if let Some(ref sym_ref) = snapshot.head_symbolic_ref {
                 let _ = Command::new("git")
                     .args(["update-ref", sym_ref, &snapshot.head_sha])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output();
                 let _ = Command::new("git")
                     .args(["symbolic-ref", "HEAD", sym_ref])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output();
             } else {
                 let _ = Command::new("git")
                     .args(["checkout", "--detach", &snapshot.head_sha])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output();
             }
 
             let output = Command::new("git")
                 .args(["reset", "--hard", &snapshot.head_sha])
-                .current_dir(repo_path)
+                .current_dir(repo_root)
                 .output()
                 .map_err(|e| TsugiError::ExecutionFailed {
                     cmd: "git reset --hard".to_string(),
@@ -255,11 +286,11 @@ impl SafetyVault {
         // 2. Re-apply stash commit object if one was created
         if let Some(ref stash_sha) = snapshot.stash_sha {
             // Restore untracked files from stash parent 3 if present
-            if let Ok(u_parent) = rev_parse(repo_path, &format!("{stash_sha}^3")) {
+            if let Ok(u_parent) = rev_parse(repo_root, &format!("{stash_sha}^3")) {
                 debug!("SafetyVault: restoring untracked files from stash parent 3: {u_parent}");
                 let u_out = Command::new("git")
                     .args(["checkout", &u_parent, "--", "."])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output();
                 if let Ok(out) = u_out
                     && !out.status.success() {
@@ -269,12 +300,12 @@ impl SafetyVault {
             }
 
             // Check if this is a standard stash (has at least 2 parents)
-            let is_standard_stash = rev_parse(repo_path, &format!("{stash_sha}^2")).is_ok();
+            let is_standard_stash = rev_parse(repo_root, &format!("{stash_sha}^2")).is_ok();
 
             if is_standard_stash {
                 let output = Command::new("git")
                     .args(["stash", "apply", stash_sha])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output()
                     .map_err(|e| TsugiError::ExecutionFailed {
                         cmd: "git stash apply".to_string(),
@@ -290,7 +321,7 @@ impl SafetyVault {
                 debug!("SafetyVault: restoring working tree directly from conflict commit: {stash_sha}");
                 let output = Command::new("git")
                     .args(["checkout", stash_sha, "--", "."])
-                    .current_dir(repo_path)
+                    .current_dir(repo_root)
                     .output()
                     .map_err(|e| TsugiError::ExecutionFailed {
                         cmd: format!("git checkout {stash_sha} -- ."),
@@ -301,6 +332,39 @@ impl SafetyVault {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     warn!("SafetyVault: checkout tree warning: {stderr}");
                 }
+            }
+        }
+
+        // 2b. Restore extended conflict/untracked/ongoing-op state if captured
+        if let Some(meta) = self.ledger.get_conflict_metadata(&snapshot.id)? {
+            let had_conflict_stash = snapshot
+                .stash_sha
+                .as_ref()
+                .map(|sha| rev_parse(repo_root, &format!("{sha}^2")).is_err())
+                .unwrap_or(false);
+
+            // Restore unmerged :1:/:2:/:3: entries (and unstage pre-existing untracked files
+            // that `create_conflict_snapshot_object` captured via `git add -A`).
+            if !meta.unmerged_entries.is_empty()
+                || (had_conflict_stash && !meta.pre_existing_untracked.is_empty())
+            {
+                restore_unmerged_index_entries(
+                    repo_root,
+                    &meta.unmerged_entries,
+                    if had_conflict_stash {
+                        &meta.pre_existing_untracked
+                    } else {
+                        &[]
+                    },
+                )?;
+            }
+
+            // Delete any untracked files created after the snapshot
+            delete_post_snapshot_untracked(repo_root, &meta.pre_existing_untracked)?;
+
+            // Recreate .git/ ongoing-op state files (MERGE_HEAD, rebase-merge/*, etc.)
+            if snapshot.had_ongoing_op && !meta.ongoing_op_files.is_empty() {
+                restore_ongoing_op_files(&git_dir, &meta.ongoing_op_files)?;
             }
         }
 
@@ -724,6 +788,304 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
     Ok(Some(commit_sha))
 }
 
+/// Capture all unmerged `:1:` / `:2:` / `:3:` index entries via libgit2.
+fn capture_unmerged_index_entries(repo: &Repository) -> Result<Vec<UnmergedIndexEntry>, TsugiError> {
+    let index = repo.index().map_err(|e| {
+        TsugiError::SnapshotFailed(format!("Failed to open git index for conflict capture: {e}"))
+    })?;
+    if !index.has_conflicts() {
+        return Ok(Vec::new());
+    }
+
+    let conflicts = index.conflicts().map_err(|e| {
+        TsugiError::SnapshotFailed(format!("Failed to iterate index conflicts: {e}"))
+    })?;
+
+    let mut entries = Vec::new();
+    for conflict_res in conflicts {
+        let conflict = conflict_res.map_err(|e| {
+            TsugiError::SnapshotFailed(format!("Failed reading index conflict entry: {e}"))
+        })?;
+        for (stage, maybe_entry) in [
+            (1u8, conflict.ancestor),
+            (2u8, conflict.our),
+            (3u8, conflict.their),
+        ] {
+            if let Some(entry) = maybe_entry {
+                entries.push(UnmergedIndexEntry {
+                    mode: entry.mode,
+                    oid: entry.id.to_string(),
+                    stage,
+                    path: String::from_utf8_lossy(&entry.path).replace('\\', "/"),
+                });
+            }
+        }
+    }
+
+    Ok(entries)
+}
+
+/// List untracked non-ignored files relative to `repo_path` with `/` separators.
+fn list_untracked_files(repo_path: &Path) -> Result<Vec<String>, TsugiError> {
+    let output = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|e| {
+            TsugiError::SnapshotFailed(format!("Failed to run git ls-files --others: {e}"))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(TsugiError::SnapshotFailed(format!(
+            "git ls-files --others failed: {stderr}"
+        )));
+    }
+
+    let mut files = Vec::new();
+    for chunk in output.stdout.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(chunk).replace('\\', "/");
+        if !rel.is_empty() {
+            files.push(rel);
+        }
+    }
+    Ok(files)
+}
+
+/// Capture ongoing-operation files in `.git/` (`MERGE_HEAD`, `rebase-merge/*`, etc.).
+fn capture_ongoing_op_files(git_dir: &Path) -> Result<Vec<OngoingOpFileEntry>, TsugiError> {
+    let mut captured = Vec::new();
+
+    for name in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "MERGE_MODE",
+        "SQUASH_MSG",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        let p = git_dir.join(name);
+        if p.is_file() {
+            let content = std::fs::read(&p).map_err(|e| {
+                TsugiError::SnapshotFailed(format!("Failed to read {}: {e}", p.display()))
+            })?;
+            captured.push(OngoingOpFileEntry {
+                rel_git_path: name.to_string(),
+                content,
+            });
+        }
+    }
+
+    for dir_name in ["rebase-merge", "rebase-apply"] {
+        let dir_path = git_dir.join(dir_name);
+        if dir_path.is_dir() {
+            collect_dir_files_recursive(git_dir, &dir_path, &mut captured)?;
+        }
+    }
+
+    Ok(captured)
+}
+
+fn collect_dir_files_recursive(
+    git_dir: &Path,
+    current_dir: &Path,
+    out: &mut Vec<OngoingOpFileEntry>,
+) -> Result<(), TsugiError> {
+    let entries = std::fs::read_dir(current_dir).map_err(|e| {
+        TsugiError::SnapshotFailed(format!(
+            "Failed to read directory {}: {e}",
+            current_dir.display()
+        ))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            TsugiError::SnapshotFailed(format!("Failed reading dir entry: {e}"))
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dir_files_recursive(git_dir, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(git_dir)
+                .map_err(|e| {
+                    TsugiError::SnapshotFailed(format!(
+                        "Failed computing relative git path for {}: {e}",
+                        path.display()
+                    ))
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let content = std::fs::read(&path).map_err(|e| {
+                TsugiError::SnapshotFailed(format!("Failed to read {}: {e}", path.display()))
+            })?;
+            out.push(OngoingOpFileEntry {
+                rel_git_path: rel,
+                content,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Clear stage-0 entries for affected paths and restore unmerged `:1:/:2:/:3:` entries.
+fn restore_unmerged_index_entries(
+    repo_path: &Path,
+    entries: &[UnmergedIndexEntry],
+    unstage_paths: &[String],
+) -> Result<(), TsugiError> {
+    use std::io::Write;
+
+    let mut clear_paths = BTreeSet::new();
+    for p in unstage_paths {
+        clear_paths.insert(p.replace('\\', "/"));
+    }
+    for e in entries {
+        clear_paths.insert(e.path.replace('\\', "/"));
+    }
+
+    if clear_paths.is_empty() && entries.is_empty() {
+        return Ok(());
+    }
+
+    let mut payload = String::new();
+    for path in &clear_paths {
+        payload.push_str(&format!(
+            "0 0000000000000000000000000000000000000000\t{path}\n"
+        ));
+    }
+    for entry in entries {
+        let norm_path = entry.path.replace('\\', "/");
+        payload.push_str(&format!(
+            "{:o} {} {}\t{}\n",
+            entry.mode, entry.oid, entry.stage, norm_path
+        ));
+    }
+
+    let mut child = Command::new("git")
+        .args(["update-index", "--index-info"])
+        .current_dir(repo_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| TsugiError::ExecutionFailed {
+            cmd: "git update-index --index-info".to_string(),
+            reason: format!("Failed to spawn git update-index: {e}"),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| TsugiError::ExecutionFailed {
+                cmd: "git update-index --index-info".to_string(),
+                reason: format!("Failed writing index info to stdin: {e}"),
+            })?;
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| TsugiError::ExecutionFailed {
+            cmd: "git update-index --index-info".to_string(),
+            reason: format!("Failed waiting on git update-index: {e}"),
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(TsugiError::ExecutionFailed {
+            cmd: "git update-index --index-info".to_string(),
+            reason: stderr,
+        });
+    }
+
+    Ok(())
+}
+
+/// Remove untracked files created after snapshot time (preserving `pre_existing_untracked`).
+fn delete_post_snapshot_untracked(
+    repo_path: &Path,
+    pre_existing_untracked: &[String],
+) -> Result<(), TsugiError> {
+    let pre_set: BTreeSet<String> = pre_existing_untracked
+        .iter()
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    let current = list_untracked_files(repo_path)?;
+
+    for rel in current {
+        let norm = rel.replace('\\', "/");
+        if pre_set.contains(&norm) {
+            continue;
+        }
+        let mut full = repo_path.to_path_buf();
+        let mut safe = true;
+        for comp in norm.split('/') {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                safe = false;
+                break;
+            }
+            full.push(comp);
+        }
+        if !safe {
+            continue;
+        }
+        if full.is_file() || std::fs::symlink_metadata(&full).is_ok() {
+            let _ = std::fs::remove_file(&full);
+            let mut parent = full.parent();
+            while let Some(dir) = parent {
+                if dir == repo_path {
+                    break;
+                }
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Recreate `.git/` ongoing-op state files captured at checkpoint time.
+fn restore_ongoing_op_files(
+    git_dir: &Path,
+    files: &[OngoingOpFileEntry],
+) -> Result<(), TsugiError> {
+    for file in files {
+        let rel = Path::new(&file.rel_git_path);
+        let is_safe = !rel.is_absolute()
+            && rel
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+        if !is_safe {
+            return Err(TsugiError::SnapshotFailed(format!(
+                "Unsafe ongoing-op relative path '{}'",
+                file.rel_git_path
+            )));
+        }
+
+        let target = git_dir.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                TsugiError::SnapshotFailed(format!(
+                    "Failed to create directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(&target, &file.content).map_err(|e| {
+            TsugiError::SnapshotFailed(format!(
+                "Failed to restore {}: {e}",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1132,5 +1494,362 @@ mod tests {
         assert_eq!(head.shorthand().unwrap(), "develop");
         assert_eq!(head.target().unwrap(), develop_commit);
         assert_eq!(repo.find_reference(&main_ref).unwrap().target().unwrap(), main_commit);
+    }
+
+    #[test]
+    fn test_safety_vault_restores_merge_head_unmerged_stages_modes_both_added_and_deletes_untracked() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        // 1. Initial commit with `script.sh` (executable 100755)
+        let script_path = tmp.path().join("script.sh");
+        std::fs::write(&script_path, "#!/bin/sh\necho base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("script.sh")).unwrap();
+        index.write().unwrap();
+        // Force 100755 mode via git update-index --chmod=+x so it works identically on Windows & Unix
+        assert!(
+            Command::new("git")
+                .args(["update-index", "--chmod=+x", "script.sh"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let base_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "Base commit", &tree, &[])
+            .unwrap();
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+
+        // Branch `feature` from base
+        let base_commit = repo.find_commit(base_oid).unwrap();
+        repo.branch("feature", &base_commit, false).unwrap();
+
+        // On default branch: modify `script.sh` AND add `both_added.txt`
+        std::fs::write(&script_path, "#!/bin/sh\necho ours\n").unwrap();
+        let both_added_path = tmp.path().join("both_added.txt");
+        std::fs::write(&both_added_path, "ours added\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "script.sh", "both_added.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // On `feature`: modify `script.sh` AND add `both_added.txt`
+        assert!(
+            Command::new("git")
+                .args(["checkout", "feature"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(&script_path, "#!/bin/sh\necho theirs\n").unwrap();
+        std::fs::write(&both_added_path, "theirs added\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "script.sh", "both_added.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // Switch back and run `git merge feature` to produce real MERGE_HEAD + BothModified + BothAdded
+        assert!(
+            Command::new("git")
+                .args(["checkout", &default_branch])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let merge_out = Command::new("git")
+            .args(["merge", "feature"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success(), "Merge should stop with conflicts");
+        assert_eq!(repo.state(), git2::RepositoryState::Merge);
+        assert!(repo.path().join("MERGE_HEAD").exists());
+
+        // Pre-existing untracked file before checkpoint must survive rollback
+        let pre_untracked = tmp.path().join("keep_me.txt");
+        std::fs::write(&pre_untracked, "keep\n").unwrap();
+
+        let original_script = std::fs::read_to_string(&script_path).unwrap();
+        let original_both_added = std::fs::read_to_string(&both_added_path).unwrap();
+        assert!(original_script.contains("<<<<<<<"));
+        assert!(original_both_added.contains("<<<<<<<"));
+
+        // Checkpoint
+        let db_tmp = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db_tmp.path().join("vault.sqlite")).unwrap();
+        let snapshot = vault.checkpoint(tmp.path(), &test_plan()).unwrap();
+        assert!(snapshot.had_ongoing_op);
+
+        // Simulate batch merge + repair: overwrite conflicts, stage them, and create repair-only untracked file
+        std::fs::write(&script_path, "#!/bin/sh\necho resolved\n").unwrap();
+        std::fs::write(&both_added_path, "resolved both\n").unwrap();
+        let repair_new = tmp.path().join("src").join("repair_created.rs");
+        std::fs::create_dir_all(repair_new.parent().unwrap()).unwrap();
+        std::fs::write(&repair_new, "pub fn temp() {}\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "script.sh", "both_added.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(!repo.index().unwrap().has_conflicts());
+
+        // Roll back snapshot
+        vault.rollback_snapshot(tmp.path(), &snapshot).unwrap();
+
+        // 1. Repository state & .git/MERGE_HEAD restored
+        let repo_after = Repository::open(tmp.path()).unwrap();
+        assert_eq!(repo_after.state(), git2::RepositoryState::Merge);
+        assert!(repo_after.path().join("MERGE_HEAD").exists());
+
+        // 2. Working tree conflict markers restored
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), original_script);
+        assert_eq!(std::fs::read_to_string(&both_added_path).unwrap(), original_both_added);
+
+        // 3. Pre-existing untracked file preserved; repair-created untracked file & empty parent dir deleted
+        assert!(pre_untracked.exists());
+        assert!(!repair_new.exists());
+        assert!(!tmp.path().join("src").exists());
+
+        // 4. Unmerged index stages (:1:/:2:/:3:) and 100755 mode restored; BothAdded has no stage 0
+        let idx_after = repo_after.index().unwrap();
+        assert!(idx_after.has_conflicts());
+        let mut script_stages = Vec::new();
+        let mut both_added_stages = Vec::new();
+        for c in idx_after.conflicts().unwrap().flatten() {
+            if let Some(e) = c.ancestor {
+                let p = String::from_utf8_lossy(&e.path).to_string();
+                if p == "script.sh" {
+                    script_stages.push((1, e.mode));
+                } else if p == "both_added.txt" {
+                    both_added_stages.push((1, e.mode));
+                }
+            }
+            if let Some(e) = c.our {
+                let p = String::from_utf8_lossy(&e.path).to_string();
+                if p == "script.sh" {
+                    script_stages.push((2, e.mode));
+                } else if p == "both_added.txt" {
+                    both_added_stages.push((2, e.mode));
+                }
+            }
+            if let Some(e) = c.their {
+                let p = String::from_utf8_lossy(&e.path).to_string();
+                if p == "script.sh" {
+                    script_stages.push((3, e.mode));
+                } else if p == "both_added.txt" {
+                    both_added_stages.push((3, e.mode));
+                }
+            }
+        }
+        assert_eq!(
+            script_stages,
+            vec![(1, 0o100755), (2, 0o100755), (3, 0o100755)]
+        );
+        assert_eq!(
+            both_added_stages,
+            vec![(2, 0o100644), (3, 0o100644)]
+        );
+        // Ensure stage 0 does NOT exist for both_added.txt
+        assert!(idx_after.get_path(Path::new("both_added.txt"), 0).is_none());
+    }
+
+    #[test]
+    fn test_safety_vault_checkpoint_and_rollback_from_subdirectory() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        let conflict_file = tmp.path().join("conflict.txt");
+        let sub_dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&conflict_file, "base\n").unwrap();
+        std::fs::write(sub_dir.join("tracked.txt"), "sub base\n").unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "base"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        {
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+
+        std::fs::write(&conflict_file, "ours\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "conflict.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["checkout", "feature"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(&conflict_file, "theirs\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "conflict.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(
+            Command::new("git")
+                .args(["checkout", &default_branch])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let merge_out = Command::new("git")
+            .args(["merge", "feature"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success());
+
+        // Pre-existing untracked file inside `sub/`
+        let keep_me = sub_dir.join("keep_me.txt");
+        std::fs::write(&keep_me, "important untracked in sub\n").unwrap();
+        let original_conflict = std::fs::read_to_string(&conflict_file).unwrap();
+        assert!(original_conflict.contains("<<<<<<<"));
+
+        let db_tmp = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db_tmp.path().join("vault.sqlite")).unwrap();
+
+        // Invoke checkpoint from `sub/` subdirectory
+        let snapshot = vault.checkpoint(&sub_dir, &test_plan()).unwrap();
+        assert!(snapshot.had_ongoing_op);
+
+        // Mutate root conflict, stage it, and create post-snapshot untracked file at root
+        std::fs::write(&conflict_file, "resolved\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "conflict.txt"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let post_created = tmp.path().join("root_new_dir").join("created.txt");
+        std::fs::create_dir_all(post_created.parent().unwrap()).unwrap();
+        std::fs::write(&post_created, "should be deleted\n").unwrap();
+
+        // Invoke rollback_snapshot directly from `sub/` subdirectory
+        vault.rollback_snapshot(&sub_dir, &snapshot).unwrap();
+
+        // 1. Pre-existing `sub/keep_me.txt` survived
+        assert_eq!(
+            std::fs::read_to_string(&keep_me)
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "important untracked in sub\n"
+        );
+        // 2. Root conflict markers, MERGE_HEAD, and unmerged index stages restored
+        assert_eq!(
+            std::fs::read_to_string(&conflict_file)
+                .unwrap()
+                .replace("\r\n", "\n"),
+            original_conflict.replace("\r\n", "\n")
+        );
+        let repo_after = Repository::open(tmp.path()).unwrap();
+        assert_eq!(repo_after.state(), git2::RepositoryState::Merge);
+        assert!(repo_after.path().join("MERGE_HEAD").exists());
+        assert!(repo_after.index().unwrap().has_conflicts());
+        // 3. Post-snapshot `root_new_dir/created.txt` and empty parent dir deleted
+        assert!(!post_created.exists());
+        assert!(!tmp.path().join("root_new_dir").exists());
+        let _ = sig;
     }
 }

@@ -1,0 +1,2256 @@
+//! # Multi-Protocol Inference Client & Hybrid Model Router
+//!
+//! Routes tasks between the local 1.5B model and configured escalated backends
+//! (`OpenAiCompatible`, `Anthropic`, `Gemini`), with native tool-calling schemas
+//! and plain-completion dispatch.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tracing::debug;
+
+use crate::config::resolve_api_key;
+use crate::engine::parse_agent_step_output;
+use crate::formatter::build_user_prompt_with_limits;
+use crate::types::{
+    AgentDecision, AgentObservation, BackendProtocol, ClarificationContext, EscalatedEndpoint,
+    EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource, RepoState, ResolutionPlan,
+    RiskTier, SessionTurn, TsugiConfig, TsugiError,
+};
+
+const ESCALATED_AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional PREVIOUS_TURNS, optional OBSERVATIONS from previous read-only Git inspections, optional CLARIFICATION_QA, and USER_INTENT.
+Select exactly one tool call to take the next action:
+- `git_inspect`: run 1-3 strictly read-only git commands (e.g. `git log --oneline -n 10`, `git rev-list --left-right --count main...develop`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more repository context before deciding.
+- `resolve_conflict`: delegate active semantic code conflicts that require 3-way synthesis rather than blind `--ours`/`--theirs`.
+- `ask_clarification` (when available): ask the developer a concise question ONLY when intent is genuinely ambiguous before rewriting shared history or discarding changes.
+- `reply`: answer a read-only question or report when no Git changes are needed (for example, a branch is already up to date).
+- `propose_plan`: emit the complete concrete Git resolution plan once ready to act.
+
+Safety rules:
+- Never claim uncommitted, staged, or untracked changes exist when `STAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0`.
+- Never use `git push --force` — always use `git push --force-with-lease`.
+- Never use `git reset --hard` without a prior backup branch or stash.
+- Stash uncommitted changes before destructive operations.
+- Put a single git command per execution step (never use `;`, `|`, or newlines in `cmd`)."#;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Public Tool & Response Types (used by M2 & M3)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A single native tool invocation returned by an escalated model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallInvocation {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// One turn in a multi-turn native tool-calling conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolTurnMessage {
+    User(String),
+    Assistant {
+        text: Option<String>,
+        tool_calls: Vec<ToolCallInvocation>,
+    },
+    ToolResult {
+        tool_call_id: String,
+        tool_name: String,
+        content: String,
+        is_error: bool,
+    },
+}
+
+/// Response from a multi-protocol tool-calling turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolTurnResponse {
+    pub text: Option<String>,
+    pub tool_calls: Vec<ToolCallInvocation>,
+}
+
+/// Typed repair/inspection tool action parsed from the Conflict Synthesis & Repair Tool Set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairToolAction {
+    ReadRepoFile {
+        path: String,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    },
+    GitInspect {
+        cmd: String,
+    },
+    WriteRepoFile {
+        path: String,
+        content: String,
+        rationale: String,
+    },
+    PatchRepoFile {
+        path: String,
+        search: String,
+        replace: String,
+        rationale: String,
+    },
+    FinishRepair {
+        summary: String,
+    },
+}
+
+/// Structured output returned by single-turn escalated merge synthesis.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StructuredMergeResult {
+    pub rationale: String,
+    pub resolved_code: String,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    parameters: Value,
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Protocol Inference & Hybrid Model Router
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Infer the wire protocol from `base_url` when no explicit protocol override is configured.
+pub fn infer_protocol(base_url: &str, explicit: Option<BackendProtocol>) -> BackendProtocol {
+    if let Some(proto) = explicit {
+        return proto;
+    }
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.contains("anthropic.com") {
+        BackendProtocol::Anthropic
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        BackendProtocol::Gemini
+    } else {
+        BackendProtocol::OpenAiCompatible
+    }
+}
+
+fn default_model_for_protocol(protocol: BackendProtocol) -> &'static str {
+    match protocol {
+        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b",
+        BackendProtocol::Anthropic => "claude-sonnet-4-20250514",
+        BackendProtocol::Gemini => "gemini-2.5-pro",
+    }
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn build_merge_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
+    let base_url = non_empty_trimmed(config.merge_api_base.as_deref())?;
+    let protocol = infer_protocol(&base_url, config.merge_protocol);
+    let model = non_empty_trimmed(config.merge_model.as_deref())
+        .unwrap_or_else(|| default_model_for_protocol(protocol).to_string());
+
+    Some(EscalatedEndpoint {
+        base_url,
+        model,
+        protocol,
+        api_key_env: config.merge_api_key_env.clone(),
+        inline_api_key: config.merge_api_key.clone(),
+        context_tokens: config.escalated_context_tokens,
+        generation_tokens: config.escalated_generation_tokens,
+        max_agent_steps: config.escalated_max_agent_steps,
+        source_is_merge_config: true,
+    })
+}
+
+fn build_openai_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
+    let base_url = non_empty_trimmed(config.openai_api_base.as_deref())?;
+    let protocol = infer_protocol(&base_url, config.openai_protocol);
+    let model = non_empty_trimmed(config.openai_model.as_deref())
+        .unwrap_or_else(|| default_model_for_protocol(protocol).to_string());
+
+    Some(EscalatedEndpoint {
+        base_url,
+        model,
+        protocol,
+        api_key_env: config.openai_api_key_env.clone(),
+        inline_api_key: None,
+        context_tokens: config.escalated_context_tokens,
+        generation_tokens: config.escalated_generation_tokens,
+        max_agent_steps: config.escalated_max_agent_steps,
+        source_is_merge_config: false,
+    })
+}
+
+fn select_escalation_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
+    build_merge_endpoint(config).or_else(|| build_openai_endpoint(config))
+}
+
+/// Deterministic hybrid router selecting between `Local1_5B` and an `Escalated` endpoint.
+pub fn select_inference_route(
+    task: EscalationTaskKind,
+    state: &RepoState,
+    config: &TsugiConfig,
+) -> InferenceRoute {
+    let has_explicit_llama_server = non_empty_trimmed(config.llama_server_url.as_deref()).is_some();
+
+    match task {
+        EscalationTaskKind::SimpleGitOrDiagnose => InferenceRoute::Local1_5B,
+        EscalationTaskKind::SplitOrExplain => {
+            if !has_explicit_llama_server
+                && let Some(ep) = build_openai_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            InferenceRoute::Local1_5B
+        }
+        EscalationTaskKind::AgentPlanning => {
+            if state.conflicts.len() > 1 {
+                if config.escalate_multi_file_merges
+                    && let Some(ep) = select_escalation_endpoint(config)
+                {
+                    return InferenceRoute::Escalated(ep);
+                }
+            } else if !state.conflicts.is_empty()
+                && config.escalate_semantic_conflicts
+                && let Some(ep) = select_escalation_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+
+            if !has_explicit_llama_server
+                && let Some(ep) = build_openai_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            InferenceRoute::Local1_5B
+        }
+        EscalationTaskKind::SemanticConflict => {
+            if config.escalate_semantic_conflicts
+                && let Some(ep) = select_escalation_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            if !has_explicit_llama_server
+                && let Some(ep) = build_openai_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            InferenceRoute::Local1_5B
+        }
+        EscalationTaskKind::MultiFileMerge => {
+            if config.escalate_multi_file_merges
+                && let Some(ep) = select_escalation_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            if state.conflicts.len() == 1
+                && config.escalate_semantic_conflicts
+                && let Some(ep) = select_escalation_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            if !has_explicit_llama_server
+                && let Some(ep) = build_openai_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            InferenceRoute::Local1_5B
+        }
+        EscalationTaskKind::FailedVerificationRepair => {
+            if config.escalate_failed_repairs
+                && let Some(ep) = select_escalation_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            if !has_explicit_llama_server
+                && let Some(ep) = build_openai_endpoint(config)
+            {
+                return InferenceRoute::Escalated(ep);
+            }
+            InferenceRoute::Local1_5B
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HTTP Client & Multi-Protocol Wire Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn escalated_http_client() -> Result<&'static reqwest::blocking::Client, TsugiError> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(180))
+            .build()
+            .map_err(|e| format!("Failed to initialize escalated HTTP client: {e}"))
+    });
+    match res {
+        Ok(client) => Ok(client),
+        Err(msg) => Err(TsugiError::InferenceError(msg.clone())),
+    }
+}
+
+fn build_endpoint_url(endpoint: &EscalatedEndpoint) -> String {
+    let base = endpoint.base_url.trim().trim_end_matches('/');
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => {
+            if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            }
+        }
+        BackendProtocol::Anthropic => {
+            if base.ends_with("/v1/messages") {
+                base.to_string()
+            } else if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            }
+        }
+        BackendProtocol::Gemini => {
+            if base.contains(":generateContent") {
+                base.to_string()
+            } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models/{}:generateContent", endpoint.model)
+            } else {
+                format!("{base}/v1beta/models/{}:generateContent", endpoint.model)
+            }
+        }
+    }
+}
+
+fn send_protocol_json(
+    endpoint: &EscalatedEndpoint,
+    payload: &Value,
+    config: &TsugiConfig,
+) -> Result<Value, TsugiError> {
+    let client = escalated_http_client()?;
+    let url = build_endpoint_url(endpoint);
+    let api_key = resolve_api_key(config, endpoint);
+
+    let mut req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(payload.to_string());
+
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => {
+            if let Some(ref key) = api_key {
+                req = req.header("Authorization", format!("Bearer {key}"));
+            }
+        }
+        BackendProtocol::Anthropic => {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(ref key) = api_key {
+                req = req.header("x-api-key", key);
+            }
+        }
+        BackendProtocol::Gemini => {
+            if let Some(ref key) = api_key {
+                req = req.header("x-goog-api-key", key);
+            }
+        }
+    }
+
+    debug!("Sending {:?} request to {}", endpoint.protocol, url);
+
+    let resp = req.send().map_err(|e| {
+        TsugiError::InferenceError(format!("HTTP request to {url} failed: {e}"))
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        return Err(TsugiError::InferenceError(format!(
+            "Endpoint {url} returned HTTP {status}: {body}"
+        )));
+    }
+
+    let text = resp.text().map_err(|e| {
+        TsugiError::InferenceError(format!("Failed reading response body from {url}: {e}"))
+    })?;
+
+    serde_json::from_str::<Value>(&text).map_err(|e| {
+        TsugiError::InferenceError(format!("Invalid JSON from endpoint {url}: {e}"))
+    })
+}
+
+fn strip_additional_properties(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "additionalProperties" {
+                    continue;
+                }
+                out.insert(k.clone(), strip_additional_properties(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_additional_properties).collect()),
+        other => other.clone(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ToolChoiceMode {
+    Auto,
+    Required,
+}
+
+fn build_tool_request_payload(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    conversation: &[ToolTurnMessage],
+    tools: &[ToolSpec],
+    tool_choice: ToolChoiceMode,
+    max_tokens: usize,
+) -> Value {
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => {
+            let mut messages = vec![json!({
+                "role": "system",
+                "content": system_prompt,
+            })];
+            for msg in conversation {
+                match msg {
+                    ToolTurnMessage::User(text) => {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": text,
+                        }));
+                    }
+                    ToolTurnMessage::Assistant { text, tool_calls } => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("role".to_string(), json!("assistant"));
+                        match text {
+                            Some(t) => {
+                                obj.insert("content".to_string(), json!(t));
+                            }
+                            None => {
+                                obj.insert("content".to_string(), Value::Null);
+                            }
+                        }
+                        if !tool_calls.is_empty() {
+                            let tc_json: Vec<Value> = tool_calls
+                                .iter()
+                                .map(|tc| {
+                                    json!({
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments.to_string(),
+                                        }
+                                    })
+                                })
+                                .collect();
+                            obj.insert("tool_calls".to_string(), Value::Array(tc_json));
+                        }
+                        messages.push(Value::Object(obj));
+                    }
+                    ToolTurnMessage::ToolResult {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_call_id,
+                            "content": content,
+                        }));
+                    }
+                }
+            }
+
+            let tools_json: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.parameters,
+                        }
+                    })
+                })
+                .collect();
+
+            let choice_str = match tool_choice {
+                ToolChoiceMode::Auto => "auto",
+                ToolChoiceMode::Required => "required",
+            };
+
+            json!({
+                "model": endpoint.model,
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+                "messages": messages,
+                "tools": tools_json,
+                "tool_choice": choice_str,
+            })
+        }
+        BackendProtocol::Anthropic => {
+            let mut messages: Vec<Value> = Vec::new();
+            let mut pending_tool_results: Vec<Value> = Vec::new();
+
+            let flush_tool_results = |pending: &mut Vec<Value>, out: &mut Vec<Value>| {
+                if !pending.is_empty() {
+                    out.push(json!({
+                        "role": "user",
+                        "content": std::mem::take(pending),
+                    }));
+                }
+            };
+
+            for msg in conversation {
+                match msg {
+                    ToolTurnMessage::User(text) => {
+                        flush_tool_results(&mut pending_tool_results, &mut messages);
+                        messages.push(json!({
+                            "role": "user",
+                            "content": text,
+                        }));
+                    }
+                    ToolTurnMessage::Assistant { text, tool_calls } => {
+                        flush_tool_results(&mut pending_tool_results, &mut messages);
+                        let mut blocks: Vec<Value> = Vec::new();
+                        if let Some(t) = text
+                            && !t.is_empty()
+                        {
+                            blocks.push(json!({
+                                "type": "text",
+                                "text": t,
+                            }));
+                        }
+                        for tc in tool_calls {
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": tc.id,
+                                "name": tc.name,
+                                "input": tc.arguments,
+                            }));
+                        }
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": blocks,
+                        }));
+                    }
+                    ToolTurnMessage::ToolResult {
+                        tool_call_id,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        pending_tool_results.push(json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_call_id,
+                            "content": content,
+                            "is_error": is_error,
+                        }));
+                    }
+                }
+            }
+            flush_tool_results(&mut pending_tool_results, &mut messages);
+
+            let tools_json: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.parameters,
+                    })
+                })
+                .collect();
+
+            let tool_choice_json = match tool_choice {
+                ToolChoiceMode::Auto => json!({ "type": "auto" }),
+                ToolChoiceMode::Required => json!({ "type": "any" }),
+            };
+
+            json!({
+                "model": endpoint.model,
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+                "system": system_prompt,
+                "messages": messages,
+                "tools": tools_json,
+                "tool_choice": tool_choice_json,
+            })
+        }
+        BackendProtocol::Gemini => {
+            let mut contents: Vec<Value> = Vec::new();
+            let mut pending_fn_responses: Vec<Value> = Vec::new();
+
+            let flush_fn_responses = |pending: &mut Vec<Value>, out: &mut Vec<Value>| {
+                if !pending.is_empty() {
+                    out.push(json!({
+                        "role": "user",
+                        "parts": std::mem::take(pending),
+                    }));
+                }
+            };
+
+            for msg in conversation {
+                match msg {
+                    ToolTurnMessage::User(text) => {
+                        flush_fn_responses(&mut pending_fn_responses, &mut contents);
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [{ "text": text }],
+                        }));
+                    }
+                    ToolTurnMessage::Assistant { text, tool_calls } => {
+                        flush_fn_responses(&mut pending_fn_responses, &mut contents);
+                        let mut parts: Vec<Value> = Vec::new();
+                        if let Some(t) = text
+                            && !t.is_empty()
+                        {
+                            parts.push(json!({ "text": t }));
+                        }
+                        for tc in tool_calls {
+                            parts.push(json!({
+                                "functionCall": {
+                                    "name": tc.name,
+                                    "args": tc.arguments,
+                                }
+                            }));
+                        }
+                        contents.push(json!({
+                            "role": "model",
+                            "parts": parts,
+                        }));
+                    }
+                    ToolTurnMessage::ToolResult {
+                        tool_name,
+                        content,
+                        is_error,
+                        ..
+                    } => {
+                        pending_fn_responses.push(json!({
+                            "functionResponse": {
+                                "name": tool_name,
+                                "response": {
+                                    "result": content,
+                                    "is_error": is_error,
+                                }
+                            }
+                        }));
+                    }
+                }
+            }
+            flush_fn_responses(&mut pending_fn_responses, &mut contents);
+
+            let declarations: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": strip_additional_properties(&t.parameters),
+                    })
+                })
+                .collect();
+
+            let mode = match tool_choice {
+                ToolChoiceMode::Auto => "AUTO",
+                ToolChoiceMode::Required => "ANY",
+            };
+
+            json!({
+                "systemInstruction": {
+                    "parts": [{ "text": system_prompt }]
+                },
+                "contents": contents,
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": max_tokens,
+                },
+                "tools": [{
+                    "functionDeclarations": declarations,
+                }],
+                "toolConfig": {
+                    "functionCallingConfig": {
+                        "mode": mode,
+                    }
+                }
+            })
+        }
+    }
+}
+
+fn parse_tool_turn_response(
+    protocol: BackendProtocol,
+    val: &Value,
+) -> Result<ToolTurnResponse, TsugiError> {
+    match protocol {
+        BackendProtocol::OpenAiCompatible => {
+            let msg = val
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("message"))
+                .ok_or_else(|| {
+                    TsugiError::InferenceError(
+                        "OpenAI response missing choices[0].message".to_string(),
+                    )
+                })?;
+
+            let text = msg
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let mut tool_calls = Vec::new();
+            if let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                for (idx, tc) in arr.iter().enumerate() {
+                    let id = tc
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    let func = tc.get("function").ok_or_else(|| {
+                        TsugiError::InferenceError("OpenAI tool_call missing `function`".into())
+                    })?;
+                    let name = func
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            TsugiError::InferenceError("OpenAI tool_call missing `name`".into())
+                        })?
+                        .to_string();
+                    let raw_args = func.get("arguments").unwrap_or(&Value::Null);
+                    let arguments = match raw_args {
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                json!({})
+                            } else {
+                                match serde_json::from_str::<Value>(trimmed).map_err(|e| {
+                                    TsugiError::InferenceError(format!(
+                                        "Invalid JSON in tool_call arguments for `{name}`: {e}"
+                                    ))
+                                })? {
+                                    Value::Null => json!({}),
+                                    other => other,
+                                }
+                            }
+                        }
+                        other if other.is_object() => other.clone(),
+                        Value::Null => json!({}),
+                        other => other.clone(),
+                    };
+                    tool_calls.push(ToolCallInvocation {
+                        id,
+                        name,
+                        arguments,
+                    });
+                }
+            }
+
+            Ok(ToolTurnResponse { text, tool_calls })
+        }
+        BackendProtocol::Anthropic => {
+            let content = val
+                .get("content")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    TsugiError::InferenceError("Anthropic response missing `content` array".into())
+                })?;
+
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+
+            for (idx, block) in content.iter().enumerate() {
+                match block.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(|v| v.as_str())
+                            && !t.trim().is_empty()
+                        {
+                            text_parts.push(t.trim().to_string());
+                        }
+                    }
+                    Some("tool_use") => {
+                        let id = block
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
+                        let name = block
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                TsugiError::InferenceError(
+                                    "Anthropic tool_use block missing `name`".into(),
+                                )
+                            })?
+                            .to_string();
+                        let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                        tool_calls.push(ToolCallInvocation {
+                            id,
+                            name,
+                            arguments,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+
+            let text = if text_parts.is_empty() {
+                None
+            } else {
+                Some(text_parts.join("\n"))
+            };
+            Ok(ToolTurnResponse { text, tool_calls })
+        }
+        BackendProtocol::Gemini => {
+            let parts = val
+                .get("candidates")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
+                .ok_or_else(|| {
+                    TsugiError::InferenceError(
+                        "Gemini response missing candidates[0].content.parts".into(),
+                    )
+                })?;
+
+            let mut text_parts = Vec::new();
+            let mut tool_calls = Vec::new();
+
+            for (idx, part) in parts.iter().enumerate() {
+                if let Some(t) = part.get("text").and_then(|v| v.as_str())
+                    && !t.trim().is_empty()
+                {
+                    text_parts.push(t.trim().to_string());
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    let name = fc
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| {
+                            TsugiError::InferenceError(
+                                "Gemini functionCall missing `name`".into(),
+                            )
+                        })?
+                        .to_string();
+                    let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                    tool_calls.push(ToolCallInvocation {
+                        id: format!("gemini_call_{idx}"),
+                        name,
+                        arguments,
+                    });
+                }
+            }
+
+            let text = if text_parts.is_empty() {
+                None
+            } else {
+                Some(text_parts.join("\n"))
+            };
+            Ok(ToolTurnResponse { text, tool_calls })
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Plain Completion Entry Point (All 3 Protocols)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Execute a non-tool text/JSON completion across `OpenAiCompatible`, `Anthropic`, or `Gemini`.
+pub fn query_plain_completion(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<String, TsugiError> {
+    let payload = match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => json!({
+            "model": endpoint.model,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "messages": [
+                { "role": "system", "content": system_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        }),
+        BackendProtocol::Anthropic => json!({
+            "model": endpoint.model,
+            "max_tokens": max_tokens,
+            "temperature": 0.1,
+            "system": system_prompt,
+            "messages": [
+                { "role": "user", "content": user_prompt }
+            ]
+        }),
+        BackendProtocol::Gemini => json!({
+            "systemInstruction": {
+                "parts": [{ "text": system_prompt }]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": user_prompt }]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": max_tokens
+            }
+        }),
+    };
+
+    let val = send_protocol_json(endpoint, &payload, config)?;
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => val["choices"][0]["message"]["content"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TsugiError::InferenceError("Missing choices[0].message.content".into())
+            }),
+        BackendProtocol::Anthropic => {
+            let content = val
+                .get("content")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    TsugiError::InferenceError("Missing Anthropic content array".into())
+                })?;
+            let text: Vec<&str> = content
+                .iter()
+                .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect();
+            let joined = text.join("\n").trim().to_string();
+            if joined.is_empty() {
+                Err(TsugiError::InferenceError(
+                    "Anthropic response contained no text blocks".into(),
+                ))
+            } else {
+                Ok(joined)
+            }
+        }
+        BackendProtocol::Gemini => {
+            let parts = val
+                .get("candidates")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
+                .ok_or_else(|| {
+                    TsugiError::InferenceError("Missing Gemini candidates[0].content.parts".into())
+                })?;
+            let text: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect();
+            let joined = text.join("\n").trim().to_string();
+            if joined.is_empty() {
+                Err(TsugiError::InferenceError(
+                    "Gemini response contained no text parts".into(),
+                ))
+            } else {
+                Ok(joined)
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Agentic Planning Tool Set (Native Tool-Calling + JSON Content Fallback)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn agent_planning_tools(allow_clarification: bool) -> Vec<ToolSpec> {
+    let mut tools = vec![
+        ToolSpec {
+            name: "git_inspect",
+            description: "Run 1-3 strictly read-only git inspection commands to gather additional repository context.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "thought": { "type": "string", "description": "Why inspection is needed" },
+                    "cmds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 3
+                    }
+                },
+                "required": ["cmds"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "resolve_conflict",
+            description: "Delegate active semantic code conflicts to 3-way merge synthesis.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "thought": { "type": "string" },
+                    "files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1
+                    }
+                },
+                "required": ["thought", "files"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "reply",
+            description: "Reply directly with a factual answer or no-op report when no Git mutations are needed.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "thought": { "type": "string" },
+                    "reply": { "type": "string" }
+                },
+                "required": ["thought", "reply"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "propose_plan",
+            description: "Emit a concrete, guardrail-compliant Git resolution plan.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "root_cause": { "type": "string" },
+                    "risk_tier": {
+                        "type": "string",
+                        "enum": ["READ_ONLY", "MUTATING_SAFE", "MUTATING_DANGEROUS", "HISTORY_REWRITE"]
+                    },
+                    "execution_steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "cmd": { "type": "string" },
+                                "explanation": { "type": "string" },
+                                "requires_confirmation": { "type": "boolean" }
+                            },
+                            "required": ["cmd", "explanation"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "rollback_cmd": { "type": "string" },
+                    "confidence": { "type": "number" }
+                },
+                "required": ["root_cause", "risk_tier", "execution_steps", "rollback_cmd"],
+                "additionalProperties": false
+            }),
+        },
+    ];
+
+    if allow_clarification {
+        tools.insert(
+            2,
+            ToolSpec {
+                name: "ask_clarification",
+                description: "Ask the developer a clarifying question before making an ambiguous destructive or history-rewriting change.",
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "thought": { "type": "string" },
+                        "question": { "type": "string" }
+                    },
+                    "required": ["thought", "question"],
+                    "additionalProperties": false
+                }),
+            },
+        );
+    }
+
+    tools
+}
+
+/// Execute one agentic planning step against an escalated backend using native tool-calling,
+/// with expanded context (`to_fact_sheet_expanded(endpoint.context_tokens.clamp(4_096, 128_000))`,
+/// `history_limit=10`, `observation_limit=16`) and clean JSON content fallback when an
+/// OpenAI-compatible server omits `tool_calls`.
+#[allow(clippy::too_many_arguments)]
+pub fn query_agent_step_native(
+    endpoint: &EscalatedEndpoint,
+    state: &RepoState,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    allow_clarification: bool,
+    config: &TsugiConfig,
+) -> Result<AgentDecision, TsugiError> {
+    let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
+    let fact_sheet = state.to_fact_sheet_expanded(fact_sheet_budget);
+    let user_prompt = build_user_prompt_with_limits(
+        &fact_sheet,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        10,
+        16,
+    );
+    let tools = agent_planning_tools(allow_clarification);
+    let conversation = [ToolTurnMessage::User(user_prompt)];
+    let payload = build_tool_request_payload(
+        endpoint,
+        ESCALATED_AGENT_SYSTEM_PROMPT,
+        &conversation,
+        &tools,
+        ToolChoiceMode::Required,
+        endpoint.generation_tokens,
+    );
+
+    let val = send_protocol_json(endpoint, &payload, config)?;
+    let parsed = parse_tool_turn_response(endpoint.protocol, &val)?;
+
+    if let Some(call) = parsed.tool_calls.first() {
+        return tool_call_to_agent_decision(call);
+    }
+
+    if let Some(ref text) = parsed.text {
+        return parse_agent_step_output(text);
+    }
+
+    Err(TsugiError::InferenceError(
+        "Escalated agent step returned neither tool_calls nor text content".into(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposePlanArgs {
+    root_cause: String,
+    risk_tier: String,
+    execution_steps: Vec<ProposeStepArgs>,
+    rollback_cmd: String,
+    #[serde(default)]
+    confidence: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposeStepArgs {
+    cmd: String,
+    explanation: String,
+    #[serde(default)]
+    requires_confirmation: Option<bool>,
+}
+
+fn tool_call_to_agent_decision(call: &ToolCallInvocation) -> Result<AgentDecision, TsugiError> {
+    let args = &call.arguments;
+    match call.name.as_str() {
+        "git_inspect" => {
+            let thought = args
+                .get("thought")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Inspect repository state")
+                .to_string();
+            let cmds: Vec<String> = args
+                .get("cmds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cmds.is_empty() {
+                return Err(TsugiError::InferenceError(
+                    "Tool `git_inspect` returned empty `cmds`".into(),
+                ));
+            }
+            Ok(AgentDecision::Inspect { thought, cmds })
+        }
+        "resolve_conflict" => {
+            let thought = args
+                .get("thought")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Resolve semantic conflicts")
+                .to_string();
+            let files: Vec<String> = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(AgentDecision::ResolveConflict { thought, files })
+        }
+        "ask_clarification" => {
+            let thought = args
+                .get("thought")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Need clarification")
+                .to_string();
+            let question = args
+                .get("question")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Please clarify how you want to proceed.")
+                .to_string();
+            Ok(AgentDecision::AskClarification { thought, question })
+        }
+        "reply" => {
+            let thought = args
+                .get("thought")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Direct response")
+                .to_string();
+            let reply = args
+                .get("reply")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| thought.clone());
+            Ok(AgentDecision::Reply { thought, reply })
+        }
+        "propose_plan" => {
+            let parsed: ProposePlanArgs = serde_json::from_value(args.clone()).map_err(|e| {
+                TsugiError::InferenceError(format!("Invalid `propose_plan` arguments: {e}"))
+            })?;
+            let risk_tier = match parsed.risk_tier.to_uppercase().as_str() {
+                "READ_ONLY" => RiskTier::ReadOnly,
+                "MUTATING_SAFE" => RiskTier::MutatingSafe,
+                "MUTATING_DANGEROUS" => RiskTier::MutatingDangerous,
+                "HISTORY_REWRITE" => RiskTier::HistoryRewrite,
+                _ => RiskTier::MutatingDangerous,
+            };
+            let execution_steps = parsed
+                .execution_steps
+                .into_iter()
+                .map(|s| {
+                    let requires_confirmation = s.requires_confirmation.unwrap_or({
+                        matches!(risk_tier, RiskTier::MutatingDangerous | RiskTier::HistoryRewrite)
+                    });
+                    ExecutionStep {
+                        cmd: s.cmd,
+                        explanation: s.explanation,
+                        requires_confirmation,
+                    }
+                })
+                .collect();
+            Ok(AgentDecision::Plan(ResolutionPlan {
+                root_cause: parsed.root_cause,
+                risk_tier,
+                execution_steps,
+                rollback_cmd: parsed.rollback_cmd,
+                source: PlanSource::LlmPrimary,
+                confidence: parsed.confidence.unwrap_or(0.9),
+            }))
+        }
+        other => Err(TsugiError::InferenceError(format!(
+            "Unknown planning tool call `{other}`"
+        ))),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Conflict Synthesis & Repair Tool Set (Multi-Turn Tool Loop + Single-Turn Synthesis)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn repair_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "read_repo_file",
+            description: "Read lines from a repository-relative file (bounded up to 400 lines per call).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository-relative file path" },
+                    "start_line": { "type": "integer", "description": "Optional 1-based start line" },
+                    "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "git_inspect",
+            description: "Execute a strictly read-only git inspection command.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cmd": { "type": "string", "description": "Read-only git command (e.g. git status, git diff)" }
+                },
+                "required": ["cmd"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "write_repo_file",
+            description: "Write complete conflict-marker-free content to a repository-relative file.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "rationale": { "type": "string" }
+                },
+                "required": ["path", "content", "rationale"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "patch_repo_file",
+            description: "Replace an exact unique substring within a repository-relative file.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "search": { "type": "string" },
+                    "replace": { "type": "string" },
+                    "rationale": { "type": "string" }
+                },
+                "required": ["path", "search", "replace", "rationale"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "finish_repair",
+            description: "Signal that edits for this repair iteration are complete and verification should re-run.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "summary": { "type": "string" }
+                },
+                "required": ["summary"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+fn single_turn_merge_tools() -> Vec<ToolSpec> {
+    vec![ToolSpec {
+        name: "submit_merge_resolution",
+        description: "Submit the resolved conflict-free code/file content and rationale.",
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "rationale": { "type": "string" },
+                "resolved_code": { "type": "string" },
+                "confidence": { "type": "number" }
+            },
+            "required": ["rationale", "resolved_code"],
+            "additionalProperties": false
+        }),
+    }]
+}
+
+/// Execute one turn of the Conflict Synthesis & Repair Tool Set (`read_repo_file`, `git_inspect`,
+/// `write_repo_file`, `patch_repo_file`, `finish_repair`) across any `BackendProtocol`.
+pub fn query_merge_or_repair_tools(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    conversation: &[ToolTurnMessage],
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<ToolTurnResponse, TsugiError> {
+    let tools = repair_tool_specs();
+    let payload = build_tool_request_payload(
+        endpoint,
+        system_prompt,
+        conversation,
+        &tools,
+        ToolChoiceMode::Auto,
+        max_tokens,
+    );
+
+    let val = send_protocol_json(endpoint, &payload, config)?;
+    let mut resp = parse_tool_turn_response(endpoint.protocol, &val)?;
+
+    // Fallback for OpenAI-compatible servers that return a JSON tool call in message.content
+    if resp.tool_calls.is_empty()
+        && let Some(ref text) = resp.text
+        && let Some(fallback_call) = try_parse_text_tool_call(text)
+    {
+        resp.tool_calls.push(fallback_call);
+    }
+
+    Ok(resp)
+}
+
+fn try_parse_text_tool_call(raw: &str) -> Option<ToolCallInvocation> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(&raw[start..=end]).ok()?;
+    let name = val
+        .get("name")
+        .or_else(|| val.get("tool"))
+        .and_then(|v| v.as_str())?;
+    let arguments = val
+        .get("arguments")
+        .or_else(|| val.get("input"))
+        .or_else(|| val.get("args"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    Some(ToolCallInvocation {
+        id: "text_fallback_0".to_string(),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+/// Convert a generic [`ToolCallInvocation`] into a typed [`RepairToolAction`].
+pub fn parse_repair_tool_call(call: &ToolCallInvocation) -> Result<RepairToolAction, TsugiError> {
+    let args = &call.arguments;
+    match call.name.as_str() {
+        "read_repo_file" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`read_repo_file` missing `path`".into()))?
+                .to_string();
+            let start_line = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let end_line = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            Ok(RepairToolAction::ReadRepoFile {
+                path,
+                start_line,
+                end_line,
+            })
+        }
+        "git_inspect" => {
+            let cmd = args
+                .get("cmd")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`git_inspect` missing `cmd`".into()))?
+                .to_string();
+            Ok(RepairToolAction::GitInspect { cmd })
+        }
+        "write_repo_file" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`write_repo_file` missing `path`".into()))?
+                .to_string();
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`write_repo_file` missing `content`".into()))?
+                .to_string();
+            let rationale = args
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Repair edit")
+                .to_string();
+            Ok(RepairToolAction::WriteRepoFile {
+                path,
+                content,
+                rationale,
+            })
+        }
+        "patch_repo_file" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`patch_repo_file` missing `path`".into()))?
+                .to_string();
+            let search = args
+                .get("search")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`patch_repo_file` missing `search`".into()))?
+                .to_string();
+            let replace = args
+                .get("replace")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`patch_repo_file` missing `replace`".into()))?
+                .to_string();
+            let rationale = args
+                .get("rationale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Repair patch")
+                .to_string();
+            Ok(RepairToolAction::PatchRepoFile {
+                path,
+                search,
+                replace,
+                rationale,
+            })
+        }
+        "finish_repair" => {
+            let summary = args
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Completed repair edits")
+                .to_string();
+            Ok(RepairToolAction::FinishRepair { summary })
+        }
+        other => Err(TsugiError::InferenceError(format!(
+            "Unknown repair tool `{other}`"
+        ))),
+    }
+}
+
+/// Dispatch a single-turn escalated merge synthesis request using native structured tool calling,
+/// falling back cleanly to JSON or fenced-code extraction if the backend emits plain text.
+pub fn query_structured_merge_synthesis(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<StructuredMergeResult, TsugiError> {
+    let tools = single_turn_merge_tools();
+    let conversation = [ToolTurnMessage::User(user_prompt.to_string())];
+    let payload = build_tool_request_payload(
+        endpoint,
+        system_prompt,
+        &conversation,
+        &tools,
+        ToolChoiceMode::Required,
+        max_tokens,
+    );
+
+    let val = send_protocol_json(endpoint, &payload, config)?;
+    let resp = parse_tool_turn_response(endpoint.protocol, &val)?;
+
+    if let Some(call) = resp
+        .tool_calls
+        .iter()
+        .find(|c| c.name == "submit_merge_resolution")
+        .or_else(|| resp.tool_calls.first())
+    {
+        return serde_json::from_value::<StructuredMergeResult>(call.arguments.clone()).map_err(
+            |e| {
+                TsugiError::InferenceError(format!(
+                    "Invalid `submit_merge_resolution` arguments: {e}"
+                ))
+            },
+        );
+    }
+
+    if let Some(ref text) = resp.text {
+        return parse_structured_merge_text(text);
+    }
+
+    Err(TsugiError::InferenceError(
+        "Escalated merge synthesis returned neither tool_calls nor text".into(),
+    ))
+}
+
+fn parse_structured_merge_text(raw: &str) -> Result<StructuredMergeResult, TsugiError> {
+    let trimmed = raw.trim();
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && end >= start
+        && let Ok(parsed) = serde_json::from_str::<StructuredMergeResult>(&trimmed[start..=end])
+    {
+        return Ok(parsed);
+    }
+
+    if let Some(code_start) = trimmed.find("```") {
+        let after_ticks = &trimmed[code_start + 3..];
+        let after_lang = after_ticks
+            .find('\n')
+            .map(|i| &after_ticks[i + 1..])
+            .unwrap_or(after_ticks);
+        if let Some(code_end) = after_lang.rfind("```") {
+            let code = after_lang[..code_end].trim_end_matches('\n').to_string();
+            return Ok(StructuredMergeResult {
+                rationale: "Synthesized code from fenced output block".to_string(),
+                resolved_code: code,
+                confidence: Some(0.85),
+            });
+        }
+    }
+
+    Err(TsugiError::InferenceError(format!(
+        "Could not parse escalated merge synthesis response: {raw}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ConflictEntry, ConflictType, HeadState, WorkingTreeSummary,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+
+    fn sample_state(conflict_count: usize) -> RepoState {
+        let conflicts = (0..conflict_count)
+            .map(|i| ConflictEntry {
+                path: format!("src/f{i}.rs"),
+                conflict_type: ConflictType::BothModified,
+                primary_hunk: None,
+                hunks: vec![],
+            })
+            .collect();
+
+        RepoState {
+            repo_root: PathBuf::from("."),
+            head: HeadState::Attached {
+                branch: "main".to_string(),
+                commit_sha: "abc1234567".to_string(),
+            },
+            ongoing_operation: None,
+            conflicts,
+            working_tree: WorkingTreeSummary::default(),
+            recent_commits: vec![],
+            recent_reflog: vec![],
+            tracking: None,
+            stash_count: 0,
+            has_submodules: false,
+            safe_rollback_ref: None,
+            worktrees: vec![],
+            remotes: vec![],
+            submodules: vec![],
+            is_shallow: false,
+            large_files: vec![],
+            installed_hooks: vec![],
+            graph_metrics: None,
+            incoming_commits: vec![],
+            branches: vec![],
+        }
+    }
+
+    struct CapturedRequest {
+        path: String,
+        headers_lower: String,
+        body: Value,
+    }
+
+    fn spawn_mock_http_server(
+        responses: Vec<Value>,
+    ) -> (String, std::thread::JoinHandle<Vec<CapturedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock listener");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for resp_json in responses {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+
+                let mut headers_lower = String::new();
+                let mut content_length: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse::<usize>().unwrap_or(0);
+                    }
+                    headers_lower.push_str(&lower);
+                }
+
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body: Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                captured.push(CapturedRequest {
+                    path,
+                    headers_lower,
+                    body,
+                });
+
+                let resp_body = resp_json.to_string();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        (url, handle)
+    }
+
+    #[test]
+    fn test_infer_protocol_auto_and_explicit() {
+        assert_eq!(
+            infer_protocol("https://api.anthropic.com", None),
+            BackendProtocol::Anthropic
+        );
+        assert_eq!(
+            infer_protocol("https://generativelanguage.googleapis.com", None),
+            BackendProtocol::Gemini
+        );
+        assert_eq!(
+            infer_protocol("http://127.0.0.1:11434/v1", None),
+            BackendProtocol::OpenAiCompatible
+        );
+        assert_eq!(
+            infer_protocol("https://my-proxy.internal", Some(BackendProtocol::Anthropic)),
+            BackendProtocol::Anthropic
+        );
+    }
+
+    #[test]
+    fn test_select_inference_route_matrix() {
+        let clean = sample_state(0);
+        let one_conflict = sample_state(1);
+        let multi_conflict = sample_state(2);
+
+        // 1. Both unset -> always Local1_5B
+        let cfg_local = TsugiConfig::default();
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::SimpleGitOrDiagnose, &clean, &cfg_local),
+            InferenceRoute::Local1_5B
+        );
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::SemanticConflict, &one_conflict, &cfg_local),
+            InferenceRoute::Local1_5B
+        );
+
+        // 2. merge_api_base set + openai_api_base unset
+        let mut cfg_hybrid = TsugiConfig {
+            merge_api_base: Some("https://api.anthropic.com".to_string()),
+            merge_model: Some("claude-sonnet-4-20250514".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::SimpleGitOrDiagnose, &clean, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::SplitOrExplain, &clean, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::AgentPlanning, &clean, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+
+        // Conflicts / repair escalate to merge_api_base
+        match select_inference_route(EscalationTaskKind::AgentPlanning, &multi_conflict, &cfg_hybrid) {
+            InferenceRoute::Escalated(ep) => {
+                assert_eq!(ep.protocol, BackendProtocol::Anthropic);
+                assert_eq!(ep.model, "claude-sonnet-4-20250514");
+                assert!(ep.source_is_merge_config);
+            }
+            other => panic!("Expected Escalated route, got {other:?}"),
+        }
+        assert!(matches!(
+            select_inference_route(EscalationTaskKind::SemanticConflict, &one_conflict, &cfg_hybrid),
+            InferenceRoute::Escalated(_)
+        ));
+        assert!(matches!(
+            select_inference_route(EscalationTaskKind::MultiFileMerge, &multi_conflict, &cfg_hybrid),
+            InferenceRoute::Escalated(_)
+        ));
+        assert!(matches!(
+            select_inference_route(EscalationTaskKind::FailedVerificationRepair, &clean, &cfg_hybrid),
+            InferenceRoute::Escalated(_)
+        ));
+
+        // 3. Disabling individual gates keeps those tasks on Local1_5B
+        cfg_hybrid.escalate_semantic_conflicts = false;
+        cfg_hybrid.escalate_multi_file_merges = false;
+        cfg_hybrid.escalate_failed_repairs = false;
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::SemanticConflict, &one_conflict, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::MultiFileMerge, &multi_conflict, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::FailedVerificationRepair, &clean, &cfg_hybrid),
+            InferenceRoute::Local1_5B
+        );
+
+        // 4. openai_api_base set (without llama_server_url) routes AgentPlanning & SplitOrExplain
+        let mut cfg_openai = TsugiConfig {
+            openai_api_base: Some("http://127.0.0.1:11434/v1".to_string()),
+            openai_model: Some("qwen2.5-coder:14b".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            select_inference_route(EscalationTaskKind::AgentPlanning, &clean, &cfg_openai),
+            InferenceRoute::Escalated(_)
+        ));
+        assert!(matches!(
+            select_inference_route(EscalationTaskKind::SplitOrExplain, &clean, &cfg_openai),
+            InferenceRoute::Escalated(_)
+        ));
+        // If llama_server_url is also set, non-conflict AgentPlanning stays local
+        cfg_openai.llama_server_url = Some("http://127.0.0.1:8089".to_string());
+        assert_eq!(
+            select_inference_route(EscalationTaskKind::AgentPlanning, &clean, &cfg_openai),
+            InferenceRoute::Local1_5B
+        );
+    }
+
+    #[test]
+    fn test_openai_native_tools_and_json_fallback() {
+        let resp_tool = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {
+                            "name": "git_inspect",
+                            "arguments": "{\"thought\":\"need diff\",\"cmds\":[\"git diff\"]}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let resp_fallback = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"action\":\"REPLY\",\"thought\":\"clean\",\"reply\":\"Already up to date.\"}"
+                }
+            }]
+        });
+
+        let (url, handle) = spawn_mock_http_server(vec![resp_tool, resp_fallback]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some("sk-openai-test".to_string()),
+            ..Default::default()
+        };
+        let ep = EscalatedEndpoint {
+            base_url: format!("{url}/v1"),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: cfg.merge_api_key.clone(),
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let state = sample_state(1);
+
+        let d1 = query_agent_step_native(&ep, &state, "check merge", &[], &[], None, true, &cfg)
+            .expect("tool call decision");
+        match d1 {
+            AgentDecision::Inspect { thought, cmds } => {
+                assert_eq!(thought, "need diff");
+                assert_eq!(cmds, vec!["git diff"]);
+            }
+            other => panic!("Expected Inspect, got {other:?}"),
+        }
+
+        let d2 = query_agent_step_native(&ep, &state, "status?", &[], &[], None, false, &cfg)
+            .expect("json content fallback decision");
+        match d2 {
+            AgentDecision::Reply { reply, .. } => {
+                assert_eq!(reply, "Already up to date.");
+            }
+            other => panic!("Expected Reply, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].path, "/v1/chat/completions");
+        assert!(reqs[0].headers_lower.contains("authorization: bearer sk-openai-test"));
+        assert!(reqs[0].body["tools"].is_array());
+        assert_eq!(reqs[0].body["tool_choice"], "required");
+        // allow_clarification == false omits ask_clarification
+        let tool_names: Vec<&str> = reqs[1].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(!tool_names.contains(&"ask_clarification"));
+    }
+
+    #[test]
+    fn test_anthropic_x_api_key_and_tool_use_repair_loop() {
+        let resp_patch = json!({
+            "id": "msg_1",
+            "content": [
+                { "type": "text", "text": "Fixing caller" },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_123",
+                    "name": "patch_repo_file",
+                    "input": {
+                        "path": "src/caller.rs",
+                        "search": "foo(1)",
+                        "replace": "foo(1, 2)",
+                        "rationale": "Match updated arity"
+                    }
+                }
+            ]
+        });
+        let resp_finish = json!({
+            "id": "msg_2",
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_456",
+                "name": "finish_repair",
+                "input": { "summary": "Updated caller.rs" }
+            }]
+        });
+
+        let (url, handle) = spawn_mock_http_server(vec![resp_patch, resp_finish]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some("sk-ant-test".to_string()),
+            ..Default::default()
+        };
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "claude-sonnet-4-20250514".to_string(),
+            protocol: BackendProtocol::Anthropic,
+            api_key_env: None,
+            inline_api_key: cfg.merge_api_key.clone(),
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        let mut convo = vec![ToolTurnMessage::User("Fix compile error".to_string())];
+        let turn1 = query_merge_or_repair_tools(&ep, "Repair system", &convo, 4096, &cfg).unwrap();
+        assert_eq!(turn1.tool_calls.len(), 1);
+        let action1 = parse_repair_tool_call(&turn1.tool_calls[0]).unwrap();
+        assert_eq!(
+            action1,
+            RepairToolAction::PatchRepoFile {
+                path: "src/caller.rs".to_string(),
+                search: "foo(1)".to_string(),
+                replace: "foo(1, 2)".to_string(),
+                rationale: "Match updated arity".to_string(),
+            }
+        );
+
+        convo.push(ToolTurnMessage::Assistant {
+            text: turn1.text,
+            tool_calls: turn1.tool_calls.clone(),
+        });
+        convo.push(ToolTurnMessage::ToolResult {
+            tool_call_id: turn1.tool_calls[0].id.clone(),
+            tool_name: "patch_repo_file".to_string(),
+            content: "Patched src/caller.rs".to_string(),
+            is_error: false,
+        });
+
+        let turn2 = query_merge_or_repair_tools(&ep, "Repair system", &convo, 4096, &cfg).unwrap();
+        let action2 = parse_repair_tool_call(&turn2.tool_calls[0]).unwrap();
+        assert_eq!(
+            action2,
+            RepairToolAction::FinishRepair {
+                summary: "Updated caller.rs".to_string()
+            }
+        );
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs[0].path, "/v1/messages");
+        assert!(reqs[0].headers_lower.contains("x-api-key: sk-ant-test"));
+        assert!(reqs[0].headers_lower.contains("anthropic-version: 2023-06-01"));
+        assert_eq!(reqs[0].body["system"], "Repair system");
+        assert!(reqs[0].body["tools"][0]["input_schema"].is_object());
+        // Turn 2 sends tool_result inside user message
+        assert_eq!(reqs[1].body["messages"][2]["role"], "user");
+        assert_eq!(reqs[1].body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            reqs[1].body["messages"][2]["content"][0]["tool_use_id"],
+            "toolu_123"
+        );
+    }
+
+    #[test]
+    fn test_gemini_function_declarations_and_function_call() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "propose_plan",
+                            "args": {
+                                "root_cause": "Diverged branch",
+                                "risk_tier": "MUTATING_SAFE",
+                                "execution_steps": [{
+                                    "cmd": "git rebase origin/main",
+                                    "explanation": "Rebase onto origin/main"
+                                }],
+                                "rollback_cmd": "git rebase --abort",
+                                "confidence": 0.95
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let (url, handle) = spawn_mock_http_server(vec![resp]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some("gem-key-123".to_string()),
+            ..Default::default()
+        };
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "gemini-2.5-pro".to_string(),
+            protocol: BackendProtocol::Gemini,
+            api_key_env: None,
+            inline_api_key: cfg.merge_api_key.clone(),
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let state = sample_state(0);
+
+        let decision =
+            query_agent_step_native(&ep, &state, "rebase on main", &[], &[], None, true, &cfg)
+                .unwrap();
+        match decision {
+            AgentDecision::Plan(plan) => {
+                assert_eq!(plan.root_cause, "Diverged branch");
+                assert_eq!(plan.risk_tier, RiskTier::MutatingSafe);
+                assert_eq!(plan.execution_steps[0].cmd, "git rebase origin/main");
+                assert_eq!(plan.confidence, 0.95);
+            }
+            other => panic!("Expected Plan, got {other:?}"),
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs[0].path, "/v1beta/models/gemini-2.5-pro:generateContent");
+        assert!(reqs[0].headers_lower.contains("x-goog-api-key: gem-key-123"));
+        assert!(reqs[0].body["tools"][0]["functionDeclarations"].is_array());
+        // Verify additionalProperties was stripped for Gemini compatibility
+        let body_str = reqs[0].body.to_string();
+        assert!(!body_str.contains("additionalProperties"));
+    }
+
+    #[test]
+    fn test_query_plain_completion_across_all_three_protocols() {
+        let openai_resp = json!({
+            "choices": [{ "message": { "content": "OpenAI plain reply" } }]
+        });
+        let anthropic_resp = json!({
+            "content": [{ "type": "text", "text": "Anthropic plain reply" }]
+        });
+        let gemini_resp = json!({
+            "candidates": [{
+                "content": { "parts": [{ "text": "Gemini plain reply" }] }
+            }]
+        });
+
+        let (url, handle) =
+            spawn_mock_http_server(vec![openai_resp, anthropic_resp, gemini_resp]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some("plain-key".to_string()),
+            ..Default::default()
+        };
+
+        for (proto, model, expected) in [
+            (BackendProtocol::OpenAiCompatible, "gpt-4o", "OpenAI plain reply"),
+            (BackendProtocol::Anthropic, "claude-sonnet-4-20250514", "Anthropic plain reply"),
+            (BackendProtocol::Gemini, "gemini-2.5-pro", "Gemini plain reply"),
+        ] {
+            let ep = EscalatedEndpoint {
+                base_url: url.clone(),
+                model: model.to_string(),
+                protocol: proto,
+                api_key_env: None,
+                inline_api_key: cfg.merge_api_key.clone(),
+                context_tokens: 32768,
+                generation_tokens: 2048,
+                max_agent_steps: 12,
+                source_is_merge_config: true,
+            };
+            let out = query_plain_completion(&ep, "sys", "usr", 512, &cfg).unwrap();
+            assert_eq!(out, expected);
+        }
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].path, "/chat/completions");
+        assert_eq!(reqs[1].path, "/v1/messages");
+        assert_eq!(reqs[2].path, "/v1beta/models/gemini-2.5-pro:generateContent");
+    }
+
+    #[test]
+    fn test_structured_merge_synthesis_tool_and_text_fallback() {
+        let tool_resp = json!({
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_m1",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_merge_resolution",
+                            "arguments": "{\"rationale\":\"Combined both imports\",\"resolved_code\":\"use a;\\nuse b;\",\"confidence\":0.94}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let text_resp = json!({
+            "choices": [{
+                "message": {
+                    "content": "```rust\nfn merged() {}\n```"
+                }
+            }]
+        });
+
+        let (url, _handle) = spawn_mock_http_server(vec![tool_resp, text_resp]);
+        let cfg = TsugiConfig::default();
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "qwen2.5-coder:14b".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        let r1 = query_structured_merge_synthesis(&ep, "sys", "usr", 4096, &cfg).unwrap();
+        assert_eq!(r1.rationale, "Combined both imports");
+        assert_eq!(r1.resolved_code, "use a;\nuse b;");
+        assert_eq!(r1.confidence, Some(0.94));
+
+        let r2 = query_structured_merge_synthesis(&ep, "sys", "usr", 4096, &cfg).unwrap();
+        assert_eq!(r2.resolved_code, "fn merged() {}");
+    }
+
+    #[test]
+    fn test_openai_empty_tool_arguments_parse_as_empty_object() {
+        for raw_args in ["", "   ", "null"] {
+            let payload = json!({
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_empty",
+                            "type": "function",
+                            "function": {
+                                "name": "finish_repair",
+                                "arguments": raw_args
+                            }
+                        }]
+                    }
+                }]
+            });
+            let parsed =
+                parse_tool_turn_response(BackendProtocol::OpenAiCompatible, &payload)
+                    .expect("empty/null tool_call arguments should parse as {}");
+            assert_eq!(parsed.tool_calls.len(), 1);
+            assert_eq!(parsed.tool_calls[0].name, "finish_repair");
+            assert_eq!(parsed.tool_calls[0].arguments, json!({}));
+        }
+    }
+
+    #[test]
+    fn test_query_agent_step_native_respects_endpoint_context_tokens() {
+        use crate::types::ConflictHunk;
+
+        let mut large_state = sample_state(6);
+        for (i, c) in large_state.conflicts.iter_mut().enumerate() {
+            let raw_lines: Vec<String> = (0..60)
+                .map(|l| format!("conflict_{i}_line_{l}_with_extra_padding_text_for_size"))
+                .collect();
+            c.primary_hunk = Some(ConflictHunk {
+                file_path: c.path.clone(),
+                ours_branch: "HEAD".to_string(),
+                theirs_branch: "feature".to_string(),
+                ours_content: vec![],
+                theirs_content: vec![],
+                raw_lines,
+                total_lines: 60,
+            });
+        }
+        large_state.branches = (0..50).map(|i| format!("feature/very-long-branch-name-{i}")).collect();
+        // Confirm the uncapped expanded fact sheet exceeds 4096 chars
+        assert!(large_state.to_fact_sheet_expanded(64_000).len() > 8_000);
+
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "reply",
+                            "arguments": "{\"thought\":\"ok\",\"reply\":\"done\"}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let (url, handle) = spawn_mock_http_server(vec![resp]);
+        let cfg = TsugiConfig::default();
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 4096,
+            generation_tokens: 1024,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        let _ = query_agent_step_native(
+            &ep,
+            &large_state,
+            "inspect",
+            &[],
+            &[],
+            None,
+            true,
+            &cfg,
+        )
+        .unwrap();
+
+        let reqs = handle.join().unwrap();
+        let sent_user_prompt = reqs[0].body["messages"][1]["content"].as_str().unwrap();
+        // Fact sheet is bounded to 4096 chars plus the short USER_INTENT suffix
+        assert!(
+            sent_user_prompt.len() <= 4_200,
+            "expected prompt bounded by endpoint.context_tokens=4096, got {} chars",
+            sent_user_prompt.len()
+        );
+    }
+}

@@ -356,6 +356,8 @@ fn read_blob_str(repo: &Repository, entry: Option<&git2::IndexEntry>) -> Option<
 
 /// Parse all conflict blocks (supporting both 2-way and diff3 `|||||||` markers) from a file.
 pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec<ConflictHunk> {
+    const MAX_HUNK_CAPTURE_LINES: usize = 80;
+
     let Some(base) = workdir else {
         return Vec::new();
     };
@@ -394,7 +396,7 @@ pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec
 
         if section == Section::Ours && line.starts_with("|||||||") {
             section = Section::Base;
-            if raw_lines.len() < 20 {
+            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
                 raw_lines.push(line.to_string());
             }
             continue;
@@ -402,7 +404,7 @@ pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec
 
         if (section == Section::Ours || section == Section::Base) && line.starts_with("=======") {
             section = Section::Theirs;
-            if raw_lines.len() < 20 {
+            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
                 raw_lines.push(line.to_string());
             }
             continue;
@@ -410,7 +412,7 @@ pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec
 
         if section == Section::Theirs && line.starts_with(">>>>>>> ") {
             let theirs_branch = line.trim_start_matches(">>>>>>> ").trim().to_string();
-            if raw_lines.len() < 20 {
+            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
                 raw_lines.push(line.to_string());
             }
             hunks.push(ConflictHunk {
@@ -426,19 +428,19 @@ pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec
             continue;
         }
 
-        if section != Section::None && raw_lines.len() < 20 {
+        if section != Section::None && raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
             raw_lines.push(line.to_string());
         }
 
         match section {
             Section::Ours => {
-                if ours_content.len() < 20 {
+                if ours_content.len() < MAX_HUNK_CAPTURE_LINES {
                     ours_content.push(line.to_string());
                 }
                 total_lines += 1;
             }
             Section::Theirs => {
-                if theirs_content.len() < 20 {
+                if theirs_content.len() < MAX_HUNK_CAPTURE_LINES {
                     theirs_content.push(line.to_string());
                 }
                 total_lines += 1;
@@ -1307,6 +1309,28 @@ mod tests {
         let fact_sheet = state.to_fact_sheet();
         assert!(fact_sheet.contains("BRANCHES:"));
         assert!(fact_sheet.contains("feature/visibility"));
+    }
+
+    #[test]
+    fn test_extract_all_conflict_hunks_captures_up_to_80_lines() {
+        let tmp = TempDir::new().unwrap();
+        let mut content = String::from("<<<<<<< HEAD\n");
+        for i in 0..35 {
+            content.push_str(&format!("ours_line_{i}\n"));
+        }
+        content.push_str("=======\n");
+        for i in 0..35 {
+            content.push_str(&format!("theirs_line_{i}\n"));
+        }
+        content.push_str(">>>>>>> feature\n");
+
+        std::fs::write(tmp.path().join("big.rs"), &content).unwrap();
+        let hunks = extract_all_conflict_hunks(Some(tmp.path()), "big.rs");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].ours_content.len(), 35);
+        assert_eq!(hunks[0].theirs_content.len(), 35);
+        assert_eq!(hunks[0].raw_lines.len(), 73);
+        assert_eq!(hunks[0].total_lines, 70);
     }
 }
 

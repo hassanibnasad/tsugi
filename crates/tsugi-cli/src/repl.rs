@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use colored::Colorize;
 use tsugi_core::{
+    backend_client::infer_protocol,
     explain::explain_command,
     formatter,
     types::{HeadState, SessionTurn},
@@ -18,7 +19,7 @@ use tsugi_core::{
     TsugiEngine,
 };
 
-const MAX_SESSION_TURNS: usize = 5;
+const MAX_SESSION_TURNS: usize = 10;
 
 pub struct ReplSession {
     repo_path: PathBuf,
@@ -28,6 +29,26 @@ pub struct ReplSession {
 
 impl ReplSession {
     pub fn new(repo_path: PathBuf, engine: TsugiEngine) -> Self {
+        if let Some(ref merge_base) = engine.config().merge_api_base
+            && !merge_base.trim().is_empty()
+        {
+            let proto = infer_protocol(merge_base, engine.config().merge_protocol);
+            let model = engine
+                .config()
+                .merge_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            println!(
+                "  {} Hybrid merge/repair escalation: {} ({:?}) at {}",
+                "🔀".cyan(),
+                model.cyan(),
+                proto,
+                merge_base.dimmed()
+            );
+        }
+
         if tsugi_core::engine::should_prefer_openai_over_local_daemon(engine.config()) {
             if let Some(ref base) = engine.config().openai_api_base {
                 let model = engine
@@ -328,11 +349,18 @@ impl ReplSession {
                     target_opt,
                     false,
                 )?;
+                if resolved > 0 {
+                    println!(
+                        "\n  {} Resolved {} conflicted file(s). You can now ask me to continue or commit the operation.",
+                        "✔".green().bold(),
+                        resolved
+                    );
+                }
                 self.record_turn(
                     query,
                     &format!("Resolved {resolved} conflicted file(s)"),
                     resolved > 0,
-                    vec!["3-way AI conflict synthesis".to_string()],
+                    vec!["batch 3-way AI conflict synthesis".to_string()],
                     outcome_note_prefix,
                 );
             }

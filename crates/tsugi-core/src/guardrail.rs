@@ -9,6 +9,8 @@
 //! This layer is purely deterministic — it uses regex/string matching, not AI inference.
 //! It is the last line of defense between the model's output and the user's repository.
 
+use std::path::{Path, PathBuf};
+
 use tracing::{info, warn};
 
 use crate::types::{ResolutionPlan, RiskTier, TsugiConfig, TsugiError};
@@ -847,6 +849,167 @@ pub fn is_read_only_inspection(cmd: &str) -> bool {
     }
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Validate that `rel_path` is a safe repository-relative file path inside `repo_root`.
+///
+/// Blocks empty paths, leading slashes, Windows drive/UNC prefixes, `..` traversal,
+/// case-insensitive `.git` segments (e.g., `.GIT/`), generated lockfiles, and symlink
+/// escapes outside `repo_root`, while permitting creation of new nested files.
+pub fn validate_repo_relative_path(
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, TsugiError> {
+    if rel_path.trim().is_empty() || rel_path.contains('\0') {
+        return Err(TsugiError::PolicyViolation(
+            "Empty or invalid repository-relative path".to_string(),
+        ));
+    }
+
+    let normalized = rel_path.replace('\\', "/");
+
+    if normalized.starts_with('/') {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Absolute or UNC path '{}' is not permitted inside repository edits",
+            rel_path
+        )));
+    }
+
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Windows drive-prefixed path '{}' is not permitted inside repository edits",
+            rel_path
+        )));
+    }
+
+    let mut clean_rel = PathBuf::new();
+    let mut normal_segments = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Path '{}' contains empty segment or trailing slash",
+                rel_path
+            )));
+        }
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Path traversal ('..') in '{}' is blocked by safety policy",
+                rel_path
+            )));
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Path segment '{}' in '{}' ends with '.' or ' ' (blocked for Windows NTFS safety)",
+                seg, rel_path
+            )));
+        }
+        if seg.contains(':') {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Path segment '{}' in '{}' contains ':' (NTFS ADS / drive syntax blocked)",
+                seg, rel_path
+            )));
+        }
+        if seg.eq_ignore_ascii_case(".git") {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Access to '.git' directory in '{}' is blocked by safety policy",
+                rel_path
+            )));
+        }
+        normal_segments.push(seg);
+        clean_rel.push(seg);
+    }
+
+    if normal_segments.is_empty() {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Path '{}' does not resolve to a repository file",
+            rel_path
+        )));
+    }
+
+    let norm_joined = normal_segments.join("/");
+    if crate::merge_resolver::is_generated_lockfile(&norm_joined) {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Direct editing of generated lockfile '{}' is blocked by safety policy",
+            rel_path
+        )));
+    }
+
+    let canon_root_raw = std::fs::canonicalize(repo_root).map_err(|e| {
+        TsugiError::PolicyViolation(format!(
+            "Failed to canonicalize repository root '{}': {e}",
+            repo_root.display()
+        ))
+    })?;
+    let canon_root = strip_windows_verbatim_prefix(&canon_root_raw);
+
+    let candidate = repo_root.join(&clean_rel);
+
+    // Find nearest existing ancestor (handling symlinks/dangling symlinks safely)
+    let mut probe: &Path = candidate.as_path();
+    let canon_ancestor_raw = loop {
+        match std::fs::symlink_metadata(probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    break std::fs::canonicalize(probe).map_err(|e| {
+                        TsugiError::PolicyViolation(format!(
+                            "Symlink target in '{}' cannot be resolved safely: {e}",
+                            rel_path
+                        ))
+                    })?;
+                }
+                break std::fs::canonicalize(probe).map_err(|e| {
+                    TsugiError::PolicyViolation(format!(
+                        "Failed to canonicalize ancestor of '{}': {e}",
+                        rel_path
+                    ))
+                })?;
+            }
+            Err(_) => {
+                let Some(parent) = probe.parent() else {
+                    return Err(TsugiError::PolicyViolation(format!(
+                        "Path '{}' has no existing ancestor inside repository",
+                        rel_path
+                    )));
+                };
+                probe = parent;
+            }
+        }
+    };
+
+    let canon_ancestor = strip_windows_verbatim_prefix(&canon_ancestor_raw);
+    let rel_canon = canon_ancestor.strip_prefix(&canon_root).map_err(|_| {
+        TsugiError::PolicyViolation(format!(
+            "Path '{}' resolves outside repository root '{}' via symlink or traversal",
+            rel_path,
+            canon_root.display()
+        ))
+    })?;
+
+    if rel_canon.components().any(|c| {
+        matches!(c, std::path::Component::Normal(os) if os.to_string_lossy().eq_ignore_ascii_case(".git"))
+    }) {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Path '{}' resolves inside '.git' directory via symlink or junction",
+            rel_path
+        )));
+    }
+
+    Ok(canon_root.join(&clean_rel))
+}
+
 /// Apply all safety policies to a resolution plan.
 ///
 /// This function:
@@ -1160,6 +1323,120 @@ mod tests {
             assert!(
                 matches!(apply_guardrails(plan, &config), Err(TsugiError::PolicyViolation(_))),
                 "expected `{blocked}` to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_repo_relative_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path();
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        std::fs::write(repo_root.join("src/caller.rs"), "pub fn f() {}\n").unwrap();
+
+        // Valid existing file
+        let ok_existing = validate_repo_relative_path(repo_root, "src/caller.rs").unwrap();
+        assert!(ok_existing.ends_with(Path::new("src").join("caller.rs")));
+
+        // Valid new nested file (parent dirs don't exist yet)
+        let ok_new = validate_repo_relative_path(repo_root, r"src\new_mod\helper.rs").unwrap();
+        assert!(ok_new.ends_with(Path::new("src").join("new_mod").join("helper.rs")));
+
+        // Blocked paths
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "../escape.rs",
+            "src/../../escape.rs",
+            "/etc/passwd",
+            r"\\server\share\file.txt",
+            "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            "C:relative.txt",
+            ".git/config",
+            ".GIT/HEAD",
+            "sub/.Git/hooks/pre-commit",
+            "Cargo.lock",
+            "Cargo.lock.",
+            "Cargo.lock ",
+            "packages/web/package-lock.json",
+            "pnpm-lock.yaml",
+            "src/caller.rs/",
+            ".git./pwned_hook",
+            ".git /pwned_hook",
+            "foo.txt:stream",
+            "src/foo.txt:Zone.Identifier",
+        ] {
+            assert!(
+                matches!(
+                    validate_repo_relative_path(repo_root, bad),
+                    Err(TsugiError::PolicyViolation(_))
+                ),
+                "expected `{bad}` to be blocked"
+            );
+        }
+
+        // Intra-repo symlink / NTFS junction pointing to `.git` must be blocked
+        let git_dir = repo_root.join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        let link_path = repo_root.join("git_alias");
+        let link_created = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_path)
+                .arg(&git_dir)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&git_dir, &link_path).is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if link_created {
+            assert!(
+                matches!(
+                    validate_repo_relative_path(repo_root, "git_alias/hooks/pre-commit"),
+                    Err(TsugiError::PolicyViolation(_))
+                ),
+                "expected intra-repo junction/symlink into .git to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_repo_relative_path_rejects_case_variant_lockfiles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path();
+
+        for lock_variant in [
+            "cargo.lock",
+            "CARGO.LOCK",
+            "sub/Cargo.Lock",
+            "Package-Lock.json",
+            "packages/web/PACKAGE-LOCK.JSON",
+            "PNPM-LOCK.YAML",
+            "Yarn.Lock",
+            "Poetry.Lock",
+            "GO.SUM",
+            "gemfile.lock",
+            "GEMFILE.LOCK",
+            "bun.lock",
+            "BUN.LOCK",
+            "apps/web/bun.lockb",
+            "Bun.Lockb",
+        ] {
+            assert!(
+                matches!(
+                    validate_repo_relative_path(repo_root, lock_variant),
+                    Err(TsugiError::PolicyViolation(_))
+                ),
+                "expected lockfile variant `{lock_variant}` to be blocked"
             );
         }
     }

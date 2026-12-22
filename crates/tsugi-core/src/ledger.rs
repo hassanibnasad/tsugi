@@ -10,10 +10,36 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection};
 use tracing::debug;
 
 use crate::types::{SnapshotRecord, TsugiError};
+
+/// A single unmerged Git index stage entry (`:1:`, `:2:`, or `:3:`) captured at checkpoint time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmergedIndexEntry {
+    pub mode: u32,
+    pub oid: String,
+    pub stage: u8,
+    pub path: String,
+}
+
+/// A `.git/` state file captured during an active merge/rebase/cherry-pick/revert checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OngoingOpFileEntry {
+    pub rel_git_path: String,
+    pub content: Vec<u8>,
+}
+
+/// Extended conflict & working-tree metadata associated with a `SnapshotRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSnapshotMetadata {
+    pub snapshot_id: String,
+    pub unmerged_entries: Vec<UnmergedIndexEntry>,
+    pub pre_existing_untracked: Vec<String>,
+    pub ongoing_op_files: Vec<OngoingOpFileEntry>,
+}
 
 /// The local audit ledger backed by SQLite.
 pub struct Ledger {
@@ -65,6 +91,13 @@ impl Ledger {
                 undo_timestamp TEXT,
                 snapshot_id TEXT,
                 FOREIGN KEY (snapshot_id) REFERENCES snapshots(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS snapshot_conflict_metadata (
+                snapshot_id TEXT PRIMARY KEY,
+                unmerged_entries_json TEXT NOT NULL,
+                pre_existing_untracked_json TEXT NOT NULL,
+                ongoing_op_files_json TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp ON snapshots(timestamp);
@@ -138,6 +171,94 @@ impl Ledger {
             .map_err(|e| TsugiError::LedgerError(format!("Failed to mark operation undo: {e}")))?;
 
         Ok(())
+    }
+
+    /// Persist conflict/index/ongoing-op metadata for a snapshot.
+    pub fn save_conflict_metadata(&self, meta: &ConflictSnapshotMetadata) -> Result<(), TsugiError> {
+        let unmerged_json = serde_json::to_string(&meta.unmerged_entries).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to serialize unmerged entries: {e}"))
+        })?;
+        let untracked_json =
+            serde_json::to_string(&meta.pre_existing_untracked).map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to serialize untracked paths: {e}"))
+            })?;
+        let ongoing_json = serde_json::to_string(&meta.ongoing_op_files).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to serialize ongoing-op files: {e}"))
+        })?;
+
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO snapshot_conflict_metadata
+                 (snapshot_id, unmerged_entries_json, pre_existing_untracked_json, ongoing_op_files_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![meta.snapshot_id, unmerged_json, untracked_json, ongoing_json],
+            )
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to save conflict metadata: {e}"))
+            })?;
+
+        Ok(())
+    }
+
+    /// Load conflict/index/ongoing-op metadata for a snapshot if present.
+    pub fn get_conflict_metadata(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<Option<ConflictSnapshotMetadata>, TsugiError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT snapshot_id, unmerged_entries_json, pre_existing_untracked_json, ongoing_op_files_json
+                 FROM snapshot_conflict_metadata
+                 WHERE snapshot_id = ?1",
+            )
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to prepare conflict metadata query: {e}"))
+            })?;
+
+        let mut rows = stmt
+            .query(params![snapshot_id])
+            .map_err(|e| TsugiError::LedgerError(format!("Failed to query conflict metadata: {e}")))?;
+
+        let Some(row) = rows.next().map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to read conflict metadata row: {e}"))
+        })?
+        else {
+            return Ok(None);
+        };
+
+        let snapshot_id: String = row.get(0).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to decode snapshot_id: {e}"))
+        })?;
+        let unmerged_json: String = row.get(1).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to decode unmerged_entries_json: {e}"))
+        })?;
+        let untracked_json: String = row.get(2).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to decode pre_existing_untracked_json: {e}"))
+        })?;
+        let ongoing_json: String = row.get(3).map_err(|e| {
+            TsugiError::LedgerError(format!("Failed to decode ongoing_op_files_json: {e}"))
+        })?;
+
+        let unmerged_entries: Vec<UnmergedIndexEntry> = serde_json::from_str(&unmerged_json)
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to parse unmerged_entries_json: {e}"))
+            })?;
+        let pre_existing_untracked: Vec<String> = serde_json::from_str(&untracked_json)
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to parse pre_existing_untracked_json: {e}"))
+            })?;
+        let ongoing_op_files: Vec<OngoingOpFileEntry> = serde_json::from_str(&ongoing_json)
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to parse ongoing_op_files_json: {e}"))
+            })?;
+
+        Ok(Some(ConflictSnapshotMetadata {
+            snapshot_id,
+            unmerged_entries,
+            pre_existing_untracked,
+            ongoing_op_files,
+        }))
     }
 
     /// Get the most recent un-reverted snapshot, optionally filtered by repository path (for `tsugi undo`).

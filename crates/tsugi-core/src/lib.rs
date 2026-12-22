@@ -23,6 +23,7 @@ pub mod types;
 pub mod probe;
 pub mod tier0;
 pub mod engine;
+pub mod backend_client;
 pub mod guardrail;
 pub mod ledger;
 pub mod safety_vault;
@@ -39,7 +40,13 @@ pub mod merge_resolver;
 
 // Re-export primary deep types and seams
 pub use coordinator::{AgentPlanOutcome, PlanOutcome, RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine};
-pub use types::ClarificationContext;
+pub use types::{
+    BackendProtocol, ClarificationContext, EscalatedEndpoint, EscalationTaskKind, InferenceRoute,
+};
+pub use backend_client::{
+    RepairToolAction, StructuredMergeResult, ToolCallInvocation, ToolTurnMessage, ToolTurnResponse,
+    select_inference_route,
+};
 pub use safety_vault::SafetyVault;
 pub use executor::{ConfirmationResult, ExecutionObserver, TerminalObserver, CapturingObserver};
 pub use engine::{InferenceBackend, LlamaCliBackend, MockInferenceBackend};

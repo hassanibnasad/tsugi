@@ -6,8 +6,23 @@
 
 use colored::Colorize;
 
-use crate::types::{RepoState, ResolutionPlan, RiskTier, HeadState, PlanSource};
+use crate::types::{
+    AgentObservation, ClarificationContext, HeadState, PlanSource, RepoState, ResolutionPlan,
+    RiskTier, SessionTurn,
+};
 use crate::ledger::OperationRecord;
+
+const PLAN_SYSTEM_PROMPT: &str = r#"You are tsugi, an expert Git diagnostic and resolution engine. You receive a structured Git repository state and a user's description of their issue. You must output a JSON resolution plan.
+
+Rules:
+1. Diagnose the root cause from the repository state.
+2. Classify the risk tier: READ_ONLY, MUTATING_SAFE, MUTATING_DANGEROUS, or HISTORY_REWRITE.
+3. Output the minimum sequence of Git commands to resolve the issue.
+4. Include a rollback command that fully reverses the operation.
+5. Never use `git push --force` — always use `git push --force-with-lease`.
+6. Never use `git reset --hard` without a prior backup step.
+7. Prefer `git switch` over `git checkout` for branch operations.
+8. Always preserve uncommitted work — stash before destructive operations."#;
 
 /// Print the tsugi banner.
 pub fn print_banner() {
@@ -292,4 +307,167 @@ pub fn print_setup_needed() {
         "  Only complex, ambiguous cases require the AI model.",
     );
     println!("{}", "────────────────────────────────────────────".dimmed());
+}
+
+/// Format the user prompt portion (`fact_sheet`, `PREVIOUS_TURNS`, `OBSERVATIONS`,
+/// `CLARIFICATION_QA`, `USER_INTENT`) with explicit history and observation caps.
+pub fn build_user_prompt_with_limits(
+    fact_sheet: &str,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    history_limit: usize,
+    observation_limit: usize,
+) -> String {
+    let mut history_str = String::new();
+    if !session_history.is_empty() && history_limit > 0 {
+        history_str.push_str("\nPREVIOUS_TURNS:\n");
+        for turn in session_history.iter().rev().take(history_limit).rev() {
+            let cmd_info = if turn.commands_executed.is_empty() {
+                String::new()
+            } else {
+                let label = if turn.executed { "completed" } else { "cmds" };
+                format!(" [{label}: {}]", turn.commands_executed.join(" && "))
+            };
+            let outcome_info = turn
+                .outcome_note
+                .as_deref()
+                .map(|n| format!(" [outcome: {n}]"))
+                .unwrap_or_default();
+            history_str.push_str(&format!(
+                "- USER: {}\n  ASSISTANT: {}{}{}\n",
+                turn.user_prompt, turn.assistant_response, cmd_info, outcome_info
+            ));
+        }
+    }
+
+    let mut obs_str = String::new();
+    if !observations.is_empty() && observation_limit > 0 {
+        obs_str.push_str("\nOBSERVATIONS:\n");
+        for obs in observations.iter().rev().take(observation_limit).rev() {
+            obs_str.push_str(&format!("$ {}\n{}\n", obs.cmd, obs.output.trim()));
+        }
+    }
+
+    let mut clar_str = String::new();
+    if let Some(c) = clarification {
+        clar_str.push_str(&format!(
+            "\nCLARIFICATION_QA:\n- ASSISTANT_QUESTION: {}\n  USER_ANSWER: {}\n",
+            c.question.trim(),
+            c.answer.trim()
+        ));
+    }
+
+    format!("{fact_sheet}\n{history_str}{obs_str}{clar_str}USER_INTENT: {user_intent}")
+}
+
+/// Build `(system_prompt, user_prompt)` with configurable `history_limit` and `observation_limit`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_prompt_parts_with_limits(
+    fact_sheet: &str,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    use_few_shot: bool,
+    history_limit: usize,
+    observation_limit: usize,
+) -> (String, String) {
+    let system_prompt = if use_few_shot {
+        format!(
+            "{PLAN_SYSTEM_PROMPT}\n\nExamples:\n\
+[REPO_STATE]\nHEAD: ATTACHED to feature/auth (a1b2c3d)\nONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~0 -0 | UNTRACKED: 0\nTRACKING: origin/feature/auth (ahead 1, behind 2)\nUSER_INTENT: pull and push\n\
+{{\"root_cause\":\"Local branch diverged from upstream\",\"risk_tier\":\"HISTORY_REWRITE\",\"execution_steps\":[{{\"cmd\":\"git pull --rebase origin feature/auth\",\"explanation\":\"Rebase local commit onto upstream\",\"requires_confirmation\":false}},{{\"cmd\":\"git push --force-with-lease origin feature/auth\",\"explanation\":\"Push rebased branch safely\",\"requires_confirmation\":true}}],\"rollback_cmd\":\"git reset --hard ORIG_HEAD\"}}\n\n\
+[REPO_STATE]\nHEAD: DETACHED at d4e5f6a\nONGOING_OP: REBASE in progress (step 1/2) onto origin/main\nCONFLICTS: [\"src/index.ts\" (both_modified)]\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~1 -0 | UNTRACKED: 0\nUSER_INTENT: inspect rebase conflict\n\
+{{\"root_cause\":\"Active rebase conflict in src/index.ts\",\"risk_tier\":\"MUTATING_SAFE\",\"execution_steps\":[{{\"cmd\":\"git diff src/index.ts\",\"explanation\":\"Inspect conflict markers in src/index.ts before staging and continuing\",\"requires_confirmation\":false}}],\"rollback_cmd\":\"git rebase --abort\"}}"
+        )
+    } else {
+        PLAN_SYSTEM_PROMPT.to_string()
+    };
+
+    let user_prompt = build_user_prompt_with_limits(
+        fact_sheet,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        history_limit,
+        observation_limit,
+    );
+
+    (system_prompt, user_prompt)
+}
+
+/// Build `(system_prompt, user_prompt)` with default 1.5B limits (`3` history turns, `5` observations).
+pub fn build_prompt_parts_with_clarification(
+    fact_sheet: &str,
+    user_intent: &str,
+    observations: &[AgentObservation],
+    session_history: &[SessionTurn],
+    clarification: Option<&ClarificationContext>,
+    use_few_shot: bool,
+) -> (String, String) {
+    build_prompt_parts_with_limits(
+        fact_sheet,
+        user_intent,
+        observations,
+        session_history,
+        clarification,
+        use_few_shot,
+        3,
+        5,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_prompt_parts_with_limits_variable_caps() {
+        let history: Vec<SessionTurn> = (0..12)
+            .map(|i| SessionTurn {
+                user_prompt: format!("prompt_{i}"),
+                assistant_response: format!("resp_{i}"),
+                executed: true,
+                commands_executed: vec![],
+                outcome_note: None,
+            })
+            .collect();
+        let obs: Vec<AgentObservation> = (0..20)
+            .map(|i| AgentObservation {
+                cmd: format!("git log -{i}"),
+                output: format!("out_{i}"),
+            })
+            .collect();
+
+        let (_, default_user) = build_prompt_parts_with_clarification(
+            "[REPO_STATE]",
+            "do thing",
+            &obs,
+            &history,
+            None,
+            false,
+        );
+        assert!(default_user.contains("prompt_11"));
+        assert!(!default_user.contains("prompt_8"));
+        assert!(default_user.contains("out_19"));
+        assert!(!default_user.contains("out_14"));
+
+        let (_, expanded_user) = build_prompt_parts_with_limits(
+            "[REPO_STATE]",
+            "do thing",
+            &obs,
+            &history,
+            None,
+            false,
+            10,
+            16,
+        );
+        assert!(expanded_user.contains("prompt_2"));
+        assert!(!expanded_user.contains("prompt_1\n"));
+        assert!(expanded_user.contains("out_4"));
+        assert!(!expanded_user.contains("out_3\n"));
+    }
 }

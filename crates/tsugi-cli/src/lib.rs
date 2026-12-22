@@ -41,11 +41,12 @@ mod spinner;
 mod split_ui;
 
 use tsugi_core::{
+    backend_client::infer_protocol,
     config::{check_setup, load_config, SetupStatus},
     formatter,
     probe,
     tier0,
-    types::RiskTier,
+    types::{BackendProtocol, RiskTier, TsugiConfig},
     AgentPlanOutcome, ClarificationContext, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
 };
 
@@ -436,6 +437,37 @@ fn cmd_fix(
             return Ok(());
         }
         resolved_conflicts_first = resolved_count > 0;
+    } else if auto_confirm
+        && !json_output
+        && !state.conflicts.is_empty()
+        && user_intent.trim().is_empty()
+    {
+        let resolved = conflict_ui::resolve_all_conflicts_with_ai(
+            &engine,
+            repo_path,
+            &state,
+            None,
+            true,
+        )?;
+        state = engine.probe(repo_path)?;
+        if !state.conflicts.is_empty() {
+            println!(
+                "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
+                "ℹ".cyan(),
+                resolved,
+                state.conflicts.len()
+            );
+            return Ok(());
+        }
+        if state.ongoing_operation.is_none() {
+            println!(
+                "  {} Resolved and staged {} conflicted file(s).",
+                "✔".green().bold(),
+                resolved
+            );
+            return Ok(());
+        }
+        resolved_conflicts_first = resolved > 0;
     }
 
     let effective_intent = if resolved_conflicts_first && user_intent.trim().is_empty() {
@@ -470,11 +502,15 @@ fn cmd_fix(
                 target_opt,
                 auto_confirm,
             )?;
-            println!(
-                "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
-                "✔".green().bold(),
-                resolved
-            );
+            if resolved > 0 {
+                println!(
+                    "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
+                    "✔".green().bold(),
+                    resolved
+                );
+            } else {
+                println!("  {} No conflicts resolved (skipped or cancelled).", "·".dimmed());
+            }
             return Ok(());
         }
         AgentPlanOutcome::Reply {
@@ -533,11 +569,15 @@ fn cmd_fix(
                         target_opt,
                         auto_confirm,
                     )?;
-                    println!(
-                        "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
-                        "✔".green().bold(),
-                        resolved
-                    );
+                    if resolved > 0 {
+                        println!(
+                            "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
+                            "✔".green().bold(),
+                            resolved
+                        );
+                    } else {
+                        println!("  {} No conflicts resolved (skipped or cancelled).", "·".dimmed());
+                    }
                     return Ok(());
                 }
                 _ => {
@@ -734,6 +774,110 @@ fn cmd_history(repo_path: &Path, limit: usize) -> Result<()> {
     Ok(())
 }
 
+fn default_model_label(protocol: BackendProtocol) -> &'static str {
+    match protocol {
+        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b (default)",
+        BackendProtocol::Anthropic => "claude-sonnet-4-20250514 (default)",
+        BackendProtocol::Gemini => "gemini-2.5-pro (default)",
+    }
+}
+
+/// Format hybrid escalation and verification configuration status without ever exposing raw secrets.
+pub fn format_hybrid_escalation_status(cfg: &TsugiConfig) -> String {
+    let mut lines = Vec::new();
+    let merge_base = cfg
+        .merge_api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(base) = merge_base {
+        let protocol = infer_protocol(base, cfg.merge_protocol);
+        let proto_source = if cfg.merge_protocol.is_some() {
+            "configured"
+        } else {
+            "inferred"
+        };
+        let model = cfg
+            .merge_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_model_label(protocol));
+
+        lines.push(format!("merge_api_base: {base}"));
+        lines.push(format!("merge_model: {model}"));
+        lines.push(format!("merge_protocol: {:?} ({proto_source})", protocol));
+    } else {
+        lines.push("merge_api_base: not configured (local 1.5B offline mode)".to_string());
+        let model_display = cfg
+            .merge_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("not set");
+        lines.push(format!("merge_model: {model_display}"));
+        let proto_display = cfg
+            .merge_protocol
+            .map(|p| format!("{p:?} (configured)"))
+            .unwrap_or_else(|| "auto (inferred from URL)".to_string());
+        lines.push(format!("merge_protocol: {proto_display}"));
+    }
+
+    let key_status = if cfg
+        .merge_api_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "[set]"
+    } else {
+        "not set"
+    };
+    let key_env_note = cfg
+        .merge_api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|env_name| format!(" (env var: {env_name})"))
+        .unwrap_or_default();
+    lines.push(format!("merge_api_key: {key_status}{key_env_note}"));
+
+    lines.push(format!(
+        "max_repair_iterations: {} (effective: {})",
+        cfg.max_repair_iterations,
+        cfg.effective_repair_iterations()
+    ));
+
+    let verify_override = cfg
+        .conflict_verify_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|c| format!(" | explicit conflict_verify_cmd: {c}"))
+        .unwrap_or_default();
+    lines.push(format!(
+        "auto_detect_verify_cmd: {}{}",
+        cfg.auto_detect_verify_cmd, verify_override
+    ));
+    lines.push(format!(
+        "escalation_triggers: semantic_conflicts={}, multi_file_merges={}, failed_repairs={}, fallback_to_local={}",
+        cfg.escalate_semantic_conflicts,
+        cfg.escalate_multi_file_merges,
+        cfg.escalate_failed_repairs,
+        cfg.escalation_fallback_to_local
+    ));
+
+    lines.join("\n")
+}
+
+fn print_hybrid_escalation_status(cfg: &TsugiConfig) {
+    println!("\n  {}", "Hybrid Escalation & Verification".white().bold());
+    println!("  {}", "────────────────────────────────".dimmed());
+    for line in format_hybrid_escalation_status(cfg).lines() {
+        println!("  {} {}", "·".dimmed(), line);
+    }
+}
+
 fn cmd_status() -> Result<()> {
     formatter::print_banner();
     let cfg = load_config().unwrap_or_default();
@@ -806,6 +950,8 @@ fn cmd_status() -> Result<()> {
             );
         }
     }
+
+    print_hybrid_escalation_status(&cfg);
 
     Ok(())
 }
@@ -948,6 +1094,50 @@ mod tests {
         assert!(validate_auto_confirm_policy(RiskTier::HistoryRewrite, true, true, false).is_err());
         assert!(validate_auto_confirm_policy(RiskTier::MutatingDangerous, true, true, true).is_ok());
         assert!(validate_auto_confirm_policy(RiskTier::HistoryRewrite, true, true, true).is_ok());
+    }
+
+    #[test]
+    fn test_status_redacts_merge_api_key_and_shows_escalation_fields() {
+        let cfg = TsugiConfig {
+            merge_api_base: Some("https://api.anthropic.com".to_string()),
+            merge_model: Some("claude-sonnet-4-20250514".to_string()),
+            merge_api_key: Some("sk-ant-super-secret-token-998877".to_string()),
+            merge_api_key_env: Some("CUSTOM_MERGE_KEY_ENV".to_string()),
+            max_repair_iterations: 4,
+            auto_detect_verify_cmd: true,
+            conflict_verify_cmd: Some("cargo test --workspace".to_string()),
+            ..Default::default()
+        };
+
+        let formatted = format_hybrid_escalation_status(&cfg);
+
+        // Secret key MUST NEVER appear in status output
+        assert!(
+            !formatted.contains("sk-ant-super-secret-token-998877"),
+            "Raw merge_api_key leaked into status output:\n{formatted}"
+        );
+        assert!(formatted.contains("merge_api_key: [set] (env var: CUSTOM_MERGE_KEY_ENV)"));
+        assert!(formatted.contains("merge_api_base: https://api.anthropic.com"));
+        assert!(formatted.contains("merge_model: claude-sonnet-4-20250514"));
+        assert!(formatted.contains("merge_protocol: Anthropic (inferred)"));
+        assert!(formatted.contains("max_repair_iterations: 4 (effective: 4)"));
+        assert!(formatted.contains("auto_detect_verify_cmd: true"));
+        assert!(formatted.contains("explicit conflict_verify_cmd: cargo test --workspace"));
+    }
+
+    #[test]
+    fn test_status_shows_unconfigured_escalation_and_unset_key() {
+        let cfg = TsugiConfig {
+            merge_api_base: None,
+            merge_api_key: Some("   ".to_string()),
+            max_repair_iterations: 1, // clamped to 2 effective
+            ..Default::default()
+        };
+
+        let formatted = format_hybrid_escalation_status(&cfg);
+        assert!(formatted.contains("merge_api_base: not configured"));
+        assert!(formatted.contains("merge_api_key: not set"));
+        assert!(formatted.contains("max_repair_iterations: 1 (effective: 2)"));
     }
 }
 

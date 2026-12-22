@@ -526,8 +526,68 @@ pub enum ModelTier {
     Fallback,
 }
 
+/// Wire protocol spoken by an escalated inference endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendProtocol {
+    OpenAiCompatible,
+    Anthropic,
+    Gemini,
+}
+
+/// Task classification used to decide between local 1.5B inference and an escalated backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscalationTaskKind {
+    SimpleGitOrDiagnose,
+    AgentPlanning,
+    SemanticConflict,
+    MultiFileMerge,
+    FailedVerificationRepair,
+    SplitOrExplain,
+}
+
+/// Concrete inference destination selected by the hybrid router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InferenceRoute {
+    Local1_5B,
+    Escalated(EscalatedEndpoint),
+}
+
+/// Resolved endpoint metadata and expanded budgets for an escalated inference call.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EscalatedEndpoint {
+    pub base_url: String,
+    pub model: String,
+    pub protocol: BackendProtocol,
+    pub api_key_env: Option<String>,
+    pub inline_api_key: Option<String>,
+    pub context_tokens: usize,
+    pub generation_tokens: usize,
+    pub max_agent_steps: usize,
+    pub source_is_merge_config: bool,
+}
+
+impl fmt::Debug for EscalatedEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EscalatedEndpoint")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("protocol", &self.protocol)
+            .field("api_key_env", &self.api_key_env)
+            .field(
+                "inline_api_key",
+                &self.inline_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("context_tokens", &self.context_tokens)
+            .field("generation_tokens", &self.generation_tokens)
+            .field("max_agent_steps", &self.max_agent_steps)
+            .field("source_is_merge_config", &self.source_is_merge_config)
+            .finish()
+    }
+}
+
 /// Runtime configuration for the tsugi engine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TsugiConfig {
     /// Path to the primary GGUF model file.
     pub primary_model_path: Option<PathBuf>,
@@ -620,6 +680,144 @@ pub struct TsugiConfig {
     /// Quantize llama-server KV cache (q8_0) to conserve RAM on 8 GB CPU-only laptops.
     #[serde(default = "default_true")]
     pub enable_kv_cache_quant: bool,
+
+    /// Dedicated endpoint base URL for escalated merges, semantic conflicts, and verification repairs.
+    #[serde(default)]
+    pub merge_api_base: Option<String>,
+
+    /// Model ID for `merge_api_base` (e.g., `qwen2.5-coder:14b`, `claude-sonnet-4-20250514`, `gpt-4o`, `gemini-2.5-pro`).
+    #[serde(default)]
+    pub merge_model: Option<String>,
+
+    /// Optional inline API key for `merge_api_base` (redacted in `Debug` output).
+    #[serde(default)]
+    pub merge_api_key: Option<String>,
+
+    /// Environment variable name holding the API key for `merge_api_base`.
+    #[serde(default)]
+    pub merge_api_key_env: Option<String>,
+
+    /// Explicit protocol override for `merge_api_base` (`None` infers from URL).
+    #[serde(default)]
+    pub merge_protocol: Option<BackendProtocol>,
+
+    /// Optional protocol override for `openai_api_base` (`None` infers from URL).
+    #[serde(default)]
+    pub openai_protocol: Option<BackendProtocol>,
+
+    /// Route active conflict synthesis to escalated backend when configured.
+    #[serde(default = "default_true")]
+    pub escalate_semantic_conflicts: bool,
+
+    /// Route multi-file merge planning/resolution (`conflicts.len() > 1`) to escalated backend when configured.
+    #[serde(default = "default_true")]
+    pub escalate_multi_file_merges: bool,
+
+    /// Route failed verification repair & mid-plan recovery to escalated backend when configured.
+    #[serde(default = "default_true")]
+    pub escalate_failed_repairs: bool,
+
+    /// Whether unreachable/failing escalation falls back to local 1.5B for non-repair tasks.
+    #[serde(default = "default_true")]
+    pub escalation_fallback_to_local: bool,
+
+    /// Context window budget for escalated backends.
+    #[serde(default = "default_escalated_context_tokens")]
+    pub escalated_context_tokens: usize,
+
+    /// Max output tokens for escalated backends.
+    #[serde(default = "default_escalated_generation_tokens")]
+    pub escalated_generation_tokens: usize,
+
+    /// Max agent loop iterations for escalated backends.
+    #[serde(default = "default_escalated_max_agent_steps")]
+    pub escalated_max_agent_steps: usize,
+
+    /// Bounded compile/test repair iterations (runtime clamped to `2..=4`, default `3`).
+    #[serde(default = "default_max_repair_iterations")]
+    pub max_repair_iterations: usize,
+
+    /// Enable repo-wide verification command auto-detection when `conflict_verify_cmd` is unset.
+    #[serde(default = "default_true")]
+    pub auto_detect_verify_cmd: bool,
+}
+
+impl fmt::Debug for TsugiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TsugiConfig")
+            .field("primary_model_path", &self.primary_model_path)
+            .field("fallback_model_path", &self.fallback_model_path)
+            .field("max_context_tokens", &self.max_context_tokens)
+            .field("max_generation_tokens", &self.max_generation_tokens)
+            .field("fallback_memory_threshold_bytes", &self.fallback_memory_threshold_bytes)
+            .field("require_confirmation_for_dangerous", &self.require_confirmation_for_dangerous)
+            .field("auto_snapshot", &self.auto_snapshot)
+            .field("grammar_path", &self.grammar_path)
+            .field("n_threads", &self.n_threads)
+            .field("prompt_lookup_decoding", &self.prompt_lookup_decoding)
+            .field("llama_server_url", &self.llama_server_url)
+            .field("llama_cli_path", &self.llama_cli_path)
+            .field("llama_server_path", &self.llama_server_path)
+            .field("use_few_shot_examples", &self.use_few_shot_examples)
+            .field("openai_api_base", &self.openai_api_base)
+            .field("openai_model", &self.openai_model)
+            .field("openai_api_key_env", &self.openai_api_key_env)
+            .field("conflict_verify_cmd", &self.conflict_verify_cmd)
+            .field("agentic_step_mode", &self.agentic_step_mode)
+            .field("max_agent_steps", &self.max_agent_steps)
+            .field("allow_protected_branch_rewrite", &self.allow_protected_branch_rewrite)
+            .field("protected_branches", &self.protected_branches)
+            .field("daemon_idle_timeout_secs", &self.daemon_idle_timeout_secs)
+            .field("daemon_port", &self.daemon_port)
+            .field("enable_kv_cache_quant", &self.enable_kv_cache_quant)
+            .field("merge_api_base", &self.merge_api_base)
+            .field("merge_model", &self.merge_model)
+            .field(
+                "merge_api_key",
+                &self.merge_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("merge_api_key_env", &self.merge_api_key_env)
+            .field("merge_protocol", &self.merge_protocol)
+            .field("openai_protocol", &self.openai_protocol)
+            .field("escalate_semantic_conflicts", &self.escalate_semantic_conflicts)
+            .field("escalate_multi_file_merges", &self.escalate_multi_file_merges)
+            .field("escalate_failed_repairs", &self.escalate_failed_repairs)
+            .field("escalation_fallback_to_local", &self.escalation_fallback_to_local)
+            .field("escalated_context_tokens", &self.escalated_context_tokens)
+            .field("escalated_generation_tokens", &self.escalated_generation_tokens)
+            .field("escalated_max_agent_steps", &self.escalated_max_agent_steps)
+            .field("max_repair_iterations", &self.max_repair_iterations)
+            .field("auto_detect_verify_cmd", &self.auto_detect_verify_cmd)
+            .finish()
+    }
+}
+
+impl TsugiConfig {
+    /// Return `max_repair_iterations` clamped to the safe runtime range `2..=4`.
+    pub fn effective_repair_iterations(&self) -> usize {
+        clamp_repair_iterations(self.max_repair_iterations)
+    }
+}
+
+/// Clamp configured repair iterations to the safe bounded range `2..=4`.
+pub fn clamp_repair_iterations(iterations: usize) -> usize {
+    iterations.clamp(2, 4)
+}
+
+fn default_escalated_context_tokens() -> usize {
+    32768
+}
+
+fn default_escalated_generation_tokens() -> usize {
+    4096
+}
+
+fn default_escalated_max_agent_steps() -> usize {
+    12
+}
+
+fn default_max_repair_iterations() -> usize {
+    3
 }
 
 fn default_max_agent_steps() -> usize {
@@ -967,6 +1165,248 @@ impl RepoState {
         }
         pass2.chars().take(max_chars).collect()
     }
+
+    /// Render an expanded fact sheet for escalated backends (up to 80 lines per hunk
+    /// across all active conflicts, up to 50 branches/files, up to 20 incoming/recent commits),
+    /// bounded cleanly to `max_chars`.
+    pub fn to_fact_sheet_expanded(&self, max_chars: usize) -> String {
+        let full = self.render_expanded(50, 80, 50, 20, 20);
+        if full.len() <= max_chars {
+            return full;
+        }
+        let pass1 = self.render_expanded(25, 40, 25, 10, 10);
+        if pass1.len() <= max_chars {
+            return pass1;
+        }
+        let pass2 = self.render_expanded(12, 20, 12, 5, 5);
+        if pass2.len() <= max_chars {
+            return pass2;
+        }
+        pass2.chars().take(max_chars).collect()
+    }
+
+    fn render_expanded(
+        &self,
+        branch_cap: usize,
+        hunk_line_cap: usize,
+        file_cap: usize,
+        incoming_cap: usize,
+        recent_cap: usize,
+    ) -> String {
+        let mut lines = Vec::with_capacity(32);
+
+        lines.push("[REPO_STATE]".to_string());
+        lines.push(format!("HEAD: {}", self.head));
+
+        if !self.branches.is_empty() {
+            let branch_list: Vec<String> = self
+                .branches
+                .iter()
+                .take(branch_cap)
+                .map(|b| format!("\"{}\"", b))
+                .collect();
+            lines.push(format!("BRANCHES: [{}]", branch_list.join(", ")));
+        }
+
+        if let Some(ref op) = self.ongoing_operation {
+            lines.push(format!("ONGOING_OP: {op}"));
+        } else {
+            lines.push("ONGOING_OP: NONE".to_string());
+        }
+
+        if self.conflicts.is_empty() {
+            lines.push("CONFLICTS: NONE".to_string());
+        } else {
+            let conflict_list: Vec<String> = self
+                .conflicts
+                .iter()
+                .map(|c| format!("\"{}\" ({})", c.path, c.conflict_type))
+                .collect();
+            lines.push(format!("CONFLICTS: [{}]", conflict_list.join(", ")));
+
+            lines.push("CONFLICT_HUNKS:".to_string());
+            for c in &self.conflicts {
+                let hunks_to_render: Vec<&ConflictHunk> = if !c.hunks.is_empty() {
+                    c.hunks.iter().collect()
+                } else if let Some(ref primary) = c.primary_hunk {
+                    vec![primary]
+                } else {
+                    Vec::new()
+                };
+
+                for (idx, hunk) in hunks_to_render.iter().enumerate() {
+                    lines.push(format!(
+                        "CONFLICT_PREVIEW for \"{}\" hunk {} (ours<{}> vs theirs<{}>):",
+                        hunk.file_path,
+                        idx + 1,
+                        hunk.ours_branch,
+                        hunk.theirs_branch
+                    ));
+                    if !hunk.raw_lines.is_empty() {
+                        for line in hunk.raw_lines.iter().take(hunk_line_cap) {
+                            lines.push(line.clone());
+                        }
+                    } else {
+                        lines.push(format!("<<<<<<< {}", hunk.ours_branch));
+                        for line in hunk.ours_content.iter().take(hunk_line_cap) {
+                            lines.push(format!("  {}", line));
+                        }
+                        if hunk.ours_content.len() > hunk_line_cap {
+                            lines.push("  ...".to_string());
+                        }
+                        lines.push("=======".to_string());
+                        for line in hunk.theirs_content.iter().take(hunk_line_cap) {
+                            lines.push(format!("  {}", line));
+                        }
+                        if hunk.theirs_content.len() > hunk_line_cap {
+                            lines.push("  ...".to_string());
+                        }
+                        lines.push(format!(">>>>>>> {}", hunk.theirs_branch));
+                    }
+                }
+            }
+        }
+
+        let wt = &self.working_tree;
+        lines.push(format!(
+            "STAGED: +{} ~{} -{} R{} | UNSTAGED: ~{} -{} | UNTRACKED: {}",
+            wt.staged_new,
+            wt.staged_modified,
+            wt.staged_deleted,
+            wt.staged_renamed,
+            wt.unstaged_modified,
+            wt.unstaged_deleted,
+            wt.untracked
+        ));
+
+        if !wt.staged_files.is_empty() {
+            let file_list: Vec<String> = wt
+                .staged_files
+                .iter()
+                .take(file_cap)
+                .map(|f| format!("\"{}\"", f))
+                .collect();
+            lines.push(format!("STAGED_FILES: [{}]", file_list.join(", ")));
+        }
+
+        if !wt.unstaged_files.is_empty() {
+            let file_list: Vec<String> = wt
+                .unstaged_files
+                .iter()
+                .take(file_cap)
+                .map(|f| format!("\"{}\"", f))
+                .collect();
+            lines.push(format!("UNSTAGED_FILES: [{}]", file_list.join(", ")));
+        }
+
+        if !wt.untracked_files.is_empty() {
+            let file_list: Vec<String> = wt
+                .untracked_files
+                .iter()
+                .take(file_cap)
+                .map(|f| format!("\"{}\"", f))
+                .collect();
+            lines.push(format!("UNTRACKED_FILES: [{}]", file_list.join(", ")));
+        }
+
+        if let Some(ref tracking) = self.tracking {
+            lines.push(format!(
+                "TRACKING: {} (ahead {}, behind {})",
+                tracking.upstream, tracking.ahead, tracking.behind
+            ));
+        }
+
+        if self.stash_count > 0 {
+            lines.push(format!("STASHES: {}", self.stash_count));
+        }
+
+        if let Some(ref rollback) = self.safe_rollback_ref {
+            lines.push(format!("SAFE_ROLLBACK_TARGET: {rollback}"));
+        }
+
+        if self.is_shallow {
+            lines.push("SHALLOW_CLONE: true (history is truncated)".to_string());
+        }
+
+        if !self.remotes.is_empty() {
+            let remote_strs: Vec<String> = self
+                .remotes
+                .iter()
+                .map(|r| format!("{}:{}", r.name, r.fetch_url.as_deref().unwrap_or("none")))
+                .collect();
+            lines.push(format!("REMOTES: [{}]", remote_strs.join(", ")));
+        }
+
+        if !self.submodules.is_empty() {
+            let uninit = self
+                .submodules
+                .iter()
+                .filter(|s| !s.is_initialized)
+                .count();
+            let dirty = self.submodules.iter().filter(|s| s.is_dirty).count();
+            lines.push(format!(
+                "SUBMODULES: {} total ({} uninitialized, {} dirty)",
+                self.submodules.len(),
+                uninit,
+                dirty
+            ));
+        }
+
+        if self.worktrees.len() > 1 {
+            lines.push(format!(
+                "WORKTREES: {} active linked worktrees",
+                self.worktrees.len()
+            ));
+        }
+
+        if !self.large_files.is_empty() {
+            let file_names: Vec<String> = self
+                .large_files
+                .iter()
+                .map(|f| format!("{} ({}MB)", f.path, f.size_bytes / 1_000_000))
+                .collect();
+            lines.push(format!("LARGE_FILES_STAGED: [{}]", file_names.join(", ")));
+        }
+
+        if let Some(ref gm) = self.graph_metrics
+            && gm.has_wip_commits
+        {
+            lines.push("GRAPH_SIGNAL: WIP/fixup commits detected in recent history".to_string());
+        }
+
+        if !self.incoming_commits.is_empty() {
+            lines.push("INCOMING_COMMITS:".to_string());
+            for c in self.incoming_commits.iter().take(incoming_cap) {
+                let decorations = if c.decorations.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", c.decorations.join(", "))
+                };
+                lines.push(format!("  {} {}{}", c.sha_short, c.message_oneline, decorations));
+            }
+        }
+
+        if !self.recent_commits.is_empty() {
+            lines.push("RECENT_COMMITS:".to_string());
+            for c in self.recent_commits.iter().take(recent_cap) {
+                let decorations = if c.decorations.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", c.decorations.join(", "))
+                };
+                lines.push(format!("  {} {}{}", c.sha_short, c.message_oneline, decorations));
+            }
+        }
+
+        if self.ongoing_operation.is_some() && !self.recent_reflog.is_empty() {
+            lines.push("REFLOG:".to_string());
+            for r in self.recent_reflog.iter().take(10) {
+                lines.push(format!("  {}: {} {}", r.index, r.sha_short, r.message));
+            }
+        }
+
+        lines.join("\n")
+    }
 }
 
 impl Default for TsugiConfig {
@@ -998,6 +1438,21 @@ impl Default for TsugiConfig {
             daemon_idle_timeout_secs: default_daemon_idle_timeout_secs(),
             daemon_port: default_daemon_port(),
             enable_kv_cache_quant: true,
+            merge_api_base: None,
+            merge_model: None,
+            merge_api_key: None,
+            merge_api_key_env: None,
+            merge_protocol: None,
+            openai_protocol: None,
+            escalate_semantic_conflicts: true,
+            escalate_multi_file_merges: true,
+            escalate_failed_repairs: true,
+            escalation_fallback_to_local: true,
+            escalated_context_tokens: default_escalated_context_tokens(),
+            escalated_generation_tokens: default_escalated_generation_tokens(),
+            escalated_max_agent_steps: default_escalated_max_agent_steps(),
+            max_repair_iterations: default_max_repair_iterations(),
+            auto_detect_verify_cmd: true,
         }
     }
 }
@@ -1009,4 +1464,147 @@ pub fn optimal_cpu_threads() -> usize {
         .filter(|&c| c > 0)
         .or_else(|| std::thread::available_parallelism().ok().map(|p| p.get()))
         .unwrap_or(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_config_serde_backwards_compatibility() {
+        let legacy_json = r#"{
+            "primary_model_path": null,
+            "fallback_model_path": null,
+            "max_context_tokens": 2048,
+            "max_generation_tokens": 512,
+            "fallback_memory_threshold_bytes": 1200000000,
+            "require_confirmation_for_dangerous": true,
+            "auto_snapshot": true,
+            "grammar_path": null,
+            "n_threads": 4,
+            "prompt_lookup_decoding": true
+        }"#;
+
+        let cfg: TsugiConfig =
+            serde_json::from_str(legacy_json).expect("legacy config should deserialize cleanly");
+        assert_eq!(cfg.max_context_tokens, 2048);
+        assert_eq!(cfg.max_repair_iterations, 3);
+        assert!(cfg.auto_detect_verify_cmd);
+        assert!(cfg.escalation_fallback_to_local);
+        assert!(cfg.escalate_semantic_conflicts);
+        assert!(cfg.escalate_multi_file_merges);
+        assert!(cfg.escalate_failed_repairs);
+        assert_eq!(cfg.escalated_context_tokens, 32768);
+        assert_eq!(cfg.escalated_generation_tokens, 4096);
+        assert_eq!(cfg.escalated_max_agent_steps, 12);
+        assert!(cfg.merge_api_base.is_none());
+        assert!(cfg.merge_api_key.is_none());
+        assert!(cfg.merge_protocol.is_none());
+    }
+
+    #[test]
+    fn test_tsugi_config_debug_redacts_merge_api_key() {
+        let mut cfg = TsugiConfig {
+            merge_api_key: Some("sk-super-secret-value-12345".to_string()),
+            ..Default::default()
+        };
+        let debug_str = format!("{cfg:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("sk-super-secret-value-12345"));
+
+        cfg.merge_api_key = None;
+        let debug_none = format!("{cfg:?}");
+        assert!(debug_none.contains("merge_api_key: None"));
+    }
+
+    #[test]
+    fn test_escalated_endpoint_debug_redacts_inline_api_key() {
+        let mut ep = EscalatedEndpoint {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: Some("sk-endpoint-secret-98765".to_string()),
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let debug_str = format!("{ep:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("sk-endpoint-secret-98765"));
+
+        ep.inline_api_key = None;
+        let debug_none = format!("{ep:?}");
+        assert!(debug_none.contains("inline_api_key: None"));
+    }
+
+    #[test]
+    fn test_clamp_repair_iterations_range() {
+        assert_eq!(clamp_repair_iterations(0), 2);
+        assert_eq!(clamp_repair_iterations(1), 2);
+        assert_eq!(clamp_repair_iterations(2), 2);
+        assert_eq!(clamp_repair_iterations(3), 3);
+        assert_eq!(clamp_repair_iterations(4), 4);
+        assert_eq!(clamp_repair_iterations(99), 4);
+    }
+
+    #[test]
+    fn test_to_fact_sheet_expanded_includes_all_conflicts_and_more_lines() {
+        let mut conflicts = Vec::new();
+        for i in 0..7 {
+            let raw_lines: Vec<String> = (0..50).map(|l| format!("line_{i}_{l}")).collect();
+            conflicts.push(ConflictEntry {
+                path: format!("src/file_{i}.rs"),
+                conflict_type: ConflictType::BothModified,
+                primary_hunk: Some(ConflictHunk {
+                    file_path: format!("src/file_{i}.rs"),
+                    ours_branch: "HEAD".to_string(),
+                    theirs_branch: "feat".to_string(),
+                    ours_content: vec![],
+                    theirs_content: vec![],
+                    raw_lines,
+                    total_lines: 50,
+                }),
+                hunks: vec![],
+            });
+        }
+
+        let branches: Vec<String> = (0..35).map(|i| format!("branch_{i}")).collect();
+        let state = RepoState {
+            repo_root: PathBuf::from("."),
+            head: HeadState::Attached {
+                branch: "main".to_string(),
+                commit_sha: "abcdef1234567".to_string(),
+            },
+            ongoing_operation: None,
+            conflicts,
+            working_tree: WorkingTreeSummary::default(),
+            recent_commits: vec![],
+            recent_reflog: vec![],
+            tracking: None,
+            stash_count: 0,
+            has_submodules: false,
+            safe_rollback_ref: None,
+            worktrees: vec![],
+            remotes: vec![],
+            submodules: vec![],
+            is_shallow: false,
+            large_files: vec![],
+            installed_hooks: vec![],
+            graph_metrics: None,
+            incoming_commits: vec![],
+            branches,
+        };
+
+        let compact = state.to_fact_sheet();
+        assert!(!compact.contains("src/file_6.rs\" hunk") && !compact.contains("CONFLICT_PREVIEW for \"src/file_6.rs\""));
+        assert!(!compact.contains("line_0_30"));
+        assert!(!compact.contains("branch_30"));
+
+        let expanded = state.to_fact_sheet_expanded(32_000);
+        assert!(expanded.contains("src/file_6.rs"));
+        assert!(expanded.contains("line_0_49"));
+        assert!(expanded.contains("branch_34"));
+    }
 }

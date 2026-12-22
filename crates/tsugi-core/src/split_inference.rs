@@ -6,12 +6,18 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config;
-use crate::engine::{ensure_grammar_content, format_chatml_prompt, query_llm_with_messages};
+use crate::engine::{
+    empty_probe_state, ensure_grammar_content, format_chatml_prompt, is_local_1_5b_ready,
+    query_local_1_5b_with_messages,
+};
 use crate::tier0_split::is_scratch_or_temp_file;
-use crate::types::{ChangedFile, ProposedCommit, SplitCommitPlan, TsugiConfig, TsugiError};
+use crate::types::{
+    ChangedFile, EscalatedEndpoint, EscalationTaskKind, InferenceRoute, ProposedCommit,
+    SplitCommitPlan, TsugiConfig, TsugiError,
+};
 
 const TSUGI_SPLIT_GBNF: &str = include_str!("../../../grammars/tsugi_split.gbnf");
 const SPLIT_SYSTEM_PROMPT: &str = "You are tsugi (次), an expert Git assistant. Your task is to inspect uncommitted changes and cluster them into atomic, cohesive Conventional Commits (feat, fix, docs, test, refactor, chore, style, perf, ci).\nOutput strictly conforms to the JSON schema with summary and commits array.";
@@ -27,9 +33,91 @@ pub fn ensure_split_grammar_file(path: &Path) -> Result<(), TsugiError> {
     ensure_grammar_content(path, TSUGI_SPLIT_GBNF)
 }
 
-/// Cluster changed files using the local SLM (warm llama-server, OpenAI endpoint, or llama-cli)
-/// with GBNF grammar constraints.
+/// Cluster changed files using either the configured escalated backend (expanded context,
+/// no ChatML/GBNF) or the local 1.5B SLM (compact prompt + GBNF grammar constraints).
 pub fn split_with_llm(
+    files: &[ChangedFile],
+    config: &TsugiConfig,
+) -> Result<SplitCommitPlan, TsugiError> {
+    let probe_state = empty_probe_state();
+    match crate::backend_client::select_inference_route(
+        EscalationTaskKind::SplitOrExplain,
+        &probe_state,
+        config,
+    ) {
+        InferenceRoute::Escalated(endpoint) => {
+            match split_with_escalated_endpoint(files, &endpoint, config) {
+                Ok(plan) => return Ok(plan),
+                Err(e) => {
+                    if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
+                        warn!("Escalated split inference failed ({e}); falling back to local 1.5B");
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        InferenceRoute::Local1_5B => {}
+    }
+
+    split_with_local_1_5b(files, config)
+}
+
+fn split_with_escalated_endpoint(
+    files: &[ChangedFile],
+    endpoint: &EscalatedEndpoint,
+    config: &TsugiConfig,
+) -> Result<SplitCommitPlan, TsugiError> {
+    let prompt_budget = (endpoint.context_tokens.saturating_mul(7) / 8).clamp(4_096, 128_000);
+    let user_prompt = build_split_user_prompt_with_budget(files, 100, prompt_budget, 25);
+    debug!("Escalated split prompt ({} chars)", user_prompt.len());
+
+    let raw_output = crate::backend_client::query_plain_completion(
+        endpoint,
+        SPLIT_SYSTEM_PROMPT,
+        &user_prompt,
+        endpoint.generation_tokens,
+        config,
+    )?;
+
+    debug!("Raw escalated split output: {}", raw_output);
+    let mut plan = parse_split_json(&raw_output)?;
+    normalize_split_plan(&mut plan, files);
+
+    let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
+    if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
+        let retry_user_prompt =
+            build_split_user_prompt_with_budget(&missing_after_pass1, 100, prompt_budget, 25);
+        debug!(
+            "Retrying escalated split inference for {} omitted non-scratch file(s)",
+            missing_after_pass1.len()
+        );
+        if let Ok(retry_raw) = crate::backend_client::query_plain_completion(
+            endpoint,
+            SPLIT_SYSTEM_PROMPT,
+            &retry_user_prompt,
+            endpoint.generation_tokens,
+            config,
+        ) && let Ok(mut retry_plan) = parse_split_json(&retry_raw)
+        {
+            normalize_split_plan(&mut retry_plan, &missing_after_pass1);
+            plan.commits.extend(retry_plan.commits);
+            normalize_split_plan(&mut plan, files);
+        }
+    }
+
+    reconcile_unassigned_non_scratch(&mut plan, files);
+
+    info!(
+        "Escalated split inference complete: {} commits produced, {} unassigned files",
+        plan.commits.len(),
+        plan.unassigned_files.len()
+    );
+
+    Ok(plan)
+}
+
+fn split_with_local_1_5b(
     files: &[ChangedFile],
     config: &TsugiConfig,
 ) -> Result<SplitCommitPlan, TsugiError> {
@@ -37,9 +125,7 @@ pub fn split_with_llm(
     let chatml_prompt = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &user_prompt);
     debug!("Split prompt:\n{}", chatml_prompt);
 
-    let (raw_output, _tier) = query_llm_with_messages(
-        SPLIT_SYSTEM_PROMPT,
-        &user_prompt,
+    let (raw_output, _tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
         config.max_generation_tokens.max(768),
@@ -61,9 +147,7 @@ pub fn split_with_llm(
             "Retrying split inference for {} omitted non-scratch file(s)",
             missing_after_pass1.len()
         );
-        if let Ok((retry_raw, _)) = query_llm_with_messages(
-            SPLIT_SYSTEM_PROMPT,
-            &retry_user_prompt,
+        if let Ok((retry_raw, _)) = query_local_1_5b_with_messages(
             &retry_chatml,
             Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
             config.max_generation_tokens.max(768),
@@ -88,13 +172,20 @@ pub fn split_with_llm(
 }
 
 fn build_split_user_prompt(files: &[ChangedFile]) -> String {
-    const MAX_FILES: usize = 30;
-    const MAX_PROMPT_CHARS: usize = 3600;
+    build_split_user_prompt_with_budget(files, 30, 3600, 2)
+}
+
+fn build_split_user_prompt_with_budget(
+    files: &[ChangedFile],
+    max_files: usize,
+    max_prompt_chars: usize,
+    preview_line_cap: usize,
+) -> String {
     const EXAMPLE: &str = "\nExample format (illustrating compact multi-file grouping only):\n\
         {\"summary\":\"Split auth refactor and docs updates\",\"commits\":[{\"commit_type\":\"feat\",\"scope\":\"auth\",\"message\":\"feat(auth): add token validation and session guards\",\"explanation\":\"Group related authentication code changes together\",\"files\":[\"src/auth.rs\",\"src/session.rs\"]},{\"commit_type\":\"docs\",\"scope\":null,\"message\":\"docs: update authentication setup guide\",\"explanation\":\"Document new auth configuration\",\"files\":[\"README.md\"]}]}\n";
     let non_scratch_count = files
         .iter()
-        .take(MAX_FILES)
+        .take(max_files)
         .filter(|f| !is_scratch_or_temp_file(&f.path))
         .count();
     let rules = format!(
@@ -107,11 +198,11 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
     );
 
     let mut prompt = String::from("Cluster these changed files into logical, atomic commits:\n\n");
-    let capped_files: Vec<&ChangedFile> = files.iter().take(MAX_FILES).collect();
+    let capped_files: Vec<&ChangedFile> = files.iter().take(max_files).collect();
 
     // Reserve enough budget so all file paths appear even when diffs are large
     let header_estimate: usize = capped_files.iter().map(|f| f.path.len() + 36).sum();
-    let mut preview_budget = MAX_PROMPT_CHARS
+    let mut preview_budget = max_prompt_chars
         .saturating_sub(prompt.len() + header_estimate + EXAMPLE.len() + rules.len());
 
     let mut included = 0usize;
@@ -120,17 +211,17 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
             "- file: \"{}\" ({}, +{}, -{})\n",
             f.path, f.status, f.additions, f.deletions
         );
-        if capped_files.len() <= 20 && preview_budget > 80 {
+        if (capped_files.len() <= 20 || max_prompt_chars > 4000) && preview_budget > 80 {
             let preview_lines: Vec<&str> = f
                 .diff_preview
                 .lines()
                 .filter(|l| !matches!(l.trim(), "+" | "-" | ""))
-                .take(2)
+                .take(preview_line_cap)
                 .collect();
             if !preview_lines.is_empty() {
                 let mut preview_block = String::from("  diff preview:\n");
                 for line in preview_lines {
-                    let clipped: String = line.chars().take(90).collect();
+                    let clipped: String = line.chars().take(120).collect();
                     preview_block.push_str(&format!("    {clipped}\n"));
                 }
                 if preview_block.len() <= preview_budget {
@@ -139,7 +230,7 @@ fn build_split_user_prompt(files: &[ChangedFile]) -> String {
                 }
             }
         }
-        if prompt.len() + entry.len() + EXAMPLE.len() + rules.len() > MAX_PROMPT_CHARS
+        if prompt.len() + entry.len() + EXAMPLE.len() + rules.len() > max_prompt_chars
             && included > 0
         {
             break;
@@ -552,5 +643,112 @@ mod tests {
                 .starts_with("Deterministically partitioned into")
         );
         assert_eq!(stale_plan.unassigned_files, vec!["excalidraw.log"]);
+    }
+
+    #[test]
+    fn test_split_with_llm_escalated_respects_context_tokens_budget() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let files: Vec<ChangedFile> = (0..25)
+            .map(|i| ChangedFile {
+                path: format!("src/feature_{i}.rs"),
+                status: FileDeltaStatus::Modified,
+                additions: 20,
+                deletions: 5,
+                diff_preview: (0..20)
+                    .map(|l| format!("+let line_{i}_{l} = \"{}\";", "A".repeat(80)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+            .collect();
+
+        let all_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let split_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "summary": "All feature modules",
+                        "commits": [{
+                            "commit_type": "feat",
+                            "scope": "core",
+                            "message": "feat(core): update feature modules",
+                            "explanation": "Group feature changes",
+                            "files": all_paths
+                        }]
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp_clone = split_resp.clone();
+        let handle = std::thread::spawn(move || {
+            let mut prompts = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                prompts.push(
+                    val["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_clone.len(),
+                    resp_clone
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            prompts
+        });
+
+        let cfg_small = TsugiConfig {
+            openai_api_base: Some(format!("http://{addr}/v1")),
+            escalated_context_tokens: 8192,
+            ..Default::default()
+        };
+        split_with_llm(&files, &cfg_small).expect("8192 split should succeed");
+
+        let cfg_large = TsugiConfig {
+            openai_api_base: Some(format!("http://{addr}/v1")),
+            escalated_context_tokens: 32768,
+            ..Default::default()
+        };
+        split_with_llm(&files, &cfg_large).expect("32768 split should succeed");
+
+        let prompts = handle.join().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[0].len() <= 8192 * 7 / 8,
+            "Expected prompt <= {}, got {}",
+            8192 * 7 / 8,
+            prompts[0].len()
+        );
+        assert!(
+            prompts[1].len() > 8192 * 7 / 8 && prompts[1].len() <= 32768 * 7 / 8,
+            "Expected prompt in ({}, {}], got {}",
+            8192 * 7 / 8,
+            32768 * 7 / 8,
+            prompts[1].len()
+        );
     }
 }

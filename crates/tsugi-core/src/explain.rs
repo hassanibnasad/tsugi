@@ -4,7 +4,7 @@
 //! Uses a fast Tier-0 static catalog for common commands (<0.1ms, zero RAM)
 //! and falls back to the local SLM for complex contextual commands.
 
-use crate::types::{RepoState, TsugiConfig, TsugiError};
+use crate::types::{EscalationTaskKind, InferenceRoute, RepoState, TsugiConfig, TsugiError};
 
 /// Query a static explanation for a known Git command.
 pub fn explain_command_static(cmd: &str) -> Option<&'static str> {
@@ -155,28 +155,92 @@ pub fn explain_command(
     }
 
     let backend = crate::engine::LlamaCliBackend;
-    if crate::engine::InferenceBackend::is_ready(&backend, config) {
-        let user_prompt = if let Some(s) = state {
-            format!(
-                "{}\n\nExplain what this command does and its risk in this repository: `{}`",
-                s.to_fact_sheet_bounded(2000),
-                cmd
-            )
-        } else {
-            format!("Explain what this command does and what is the risk: `{cmd}`")
-        };
-        let chatml = crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
-        if let Ok((answer, _)) = crate::engine::query_llm_with_messages(
-            EXPLAIN_SYSTEM_PROMPT,
-            &user_prompt,
-            &chatml,
-            None,
-            256,
+    if crate::engine::InferenceBackend::is_ready_for_task(
+        &backend,
+        EscalationTaskKind::SplitOrExplain,
+        config,
+    ) {
+        let probe_state = state
+            .cloned()
+            .unwrap_or_else(crate::engine::empty_probe_state);
+        match crate::backend_client::select_inference_route(
+            EscalationTaskKind::SplitOrExplain,
+            &probe_state,
             config,
-        )
-            && !answer.trim().is_empty() {
-                return Ok(answer.trim().to_string());
+        ) {
+            InferenceRoute::Escalated(endpoint) => {
+                let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
+                let user_prompt = if let Some(s) = state {
+                    format!(
+                        "{}\n\nExplain what this command does and its risk in this repository: `{}`",
+                        s.to_fact_sheet_expanded(fact_sheet_budget),
+                        cmd
+                    )
+                } else {
+                    format!("Explain what this command does and what is the risk: `{cmd}`")
+                };
+                match crate::backend_client::query_plain_completion(
+                    &endpoint,
+                    EXPLAIN_SYSTEM_PROMPT,
+                    &user_prompt,
+                    endpoint.generation_tokens,
+                    config,
+                ) {
+                    Ok(answer) if !answer.trim().is_empty() => {
+                        return Ok(answer.trim().to_string());
+                    }
+                    Ok(_) | Err(_) => {
+                        if config.escalation_fallback_to_local
+                            && crate::engine::is_local_1_5b_ready(config)
+                        {
+                            let compact_prompt = if let Some(s) = state {
+                                format!(
+                                    "{}\n\nExplain what this command does and its risk in this repository: `{}`",
+                                    s.to_fact_sheet_bounded(2000),
+                                    cmd
+                                )
+                            } else {
+                                format!(
+                                    "Explain what this command does and what is the risk: `{cmd}`"
+                                )
+                            };
+                            let chatml = crate::engine::format_chatml_prompt(
+                                EXPLAIN_SYSTEM_PROMPT,
+                                &compact_prompt,
+                            );
+                            if let Ok((answer, _)) = crate::engine::query_local_1_5b_with_messages(
+                                &chatml,
+                                None,
+                                256,
+                                config,
+                            ) && !answer.trim().is_empty()
+                            {
+                                return Ok(answer.trim().to_string());
+                            }
+                        }
+                    }
+                }
             }
+            InferenceRoute::Local1_5B => {
+                let user_prompt = if let Some(s) = state {
+                    format!(
+                        "{}\n\nExplain what this command does and its risk in this repository: `{}`",
+                        s.to_fact_sheet_bounded(2000),
+                        cmd
+                    )
+                } else {
+                    format!("Explain what this command does and what is the risk: `{cmd}`")
+                };
+                let chatml =
+                    crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
+                if let Ok((answer, _)) =
+                    crate::engine::query_local_1_5b_with_messages(&chatml, None, 256, config)
+                    && !answer.trim().is_empty()
+                {
+                    return Ok(answer.trim().to_string());
+                }
+            }
+        }
     }
 
     // Deterministic offline fallback if no LLM is configured or inference failed

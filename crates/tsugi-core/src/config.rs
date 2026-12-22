@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tracing::info;
 
-use crate::types::{TsugiConfig, TsugiError};
+use crate::types::{BackendProtocol, EscalatedEndpoint, TsugiConfig, TsugiError};
 
 /// Default configuration directory.
 pub fn config_dir() -> PathBuf {
@@ -161,6 +161,69 @@ pub fn save_config(config: &TsugiConfig) -> Result<(), TsugiError> {
     Ok(())
 }
 
+/// Default environment variable name holding an API key for the given protocol.
+pub fn default_api_key_env(protocol: BackendProtocol) -> &'static str {
+    match protocol {
+        BackendProtocol::Anthropic => "ANTHROPIC_API_KEY",
+        BackendProtocol::Gemini => "GEMINI_API_KEY",
+        BackendProtocol::OpenAiCompatible => "OPENAI_API_KEY",
+    }
+}
+
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn read_non_empty_env(var_name: Option<&str>) -> Option<String> {
+    let name = var_name.map(str::trim).filter(|s| !s.is_empty())?;
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Resolve the API key for an escalated endpoint following `SPEC.md` §2.1 precedence:
+///
+/// 1. For merge-escalated target (`merge_api_base` set / `source_is_merge_config == true`):
+///    `config.merge_api_key` -> `env::var(config.merge_api_key_env)` ->
+///    `env::var(config.openai_api_key_env)` -> protocol default env var
+///    (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
+/// 2. For `openai_api_base` target (`source_is_merge_config == false`):
+///    `env::var(config.openai_api_key_env)` -> protocol default env var ->
+///    `config.merge_api_key` (only if `merge_api_base` is unset).
+pub fn resolve_api_key(config: &TsugiConfig, endpoint: &EscalatedEndpoint) -> Option<String> {
+    let proto_default_env = default_api_key_env(endpoint.protocol);
+
+    if endpoint.source_is_merge_config {
+        non_empty_trimmed(endpoint.inline_api_key.as_deref())
+            .or_else(|| non_empty_trimmed(config.merge_api_key.as_deref()))
+            .or_else(|| read_non_empty_env(endpoint.api_key_env.as_deref()))
+            .or_else(|| read_non_empty_env(config.merge_api_key_env.as_deref()))
+            .or_else(|| read_non_empty_env(config.openai_api_key_env.as_deref()))
+            .or_else(|| read_non_empty_env(Some(proto_default_env)))
+    } else {
+        let merge_base_unset = config
+            .merge_api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+
+        read_non_empty_env(endpoint.api_key_env.as_deref())
+            .or_else(|| read_non_empty_env(config.openai_api_key_env.as_deref()))
+            .or_else(|| read_non_empty_env(Some(proto_default_env)))
+            .or_else(|| {
+                if merge_base_unset {
+                    non_empty_trimmed(config.merge_api_key.as_deref())
+                } else {
+                    None
+                }
+            })
+    }
+}
+
 /// Check if a local llama-server instance is actively listening.
 /// Returns false immediately if no URL is explicitly configured.
 pub fn is_llama_server_running(url: Option<&str>) -> bool {
@@ -273,5 +336,134 @@ mod tests {
         assert_eq!(sha.len(), 64);
         assert!(sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_eq!(DEFAULT_STOCK_MODEL_SHA256.len(), 64);
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_resolve_api_key_merge_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let merge_env = "TSUGI_TEST_MERGE_ENV_KEY_1";
+        let openai_env = "TSUGI_TEST_OPENAI_ENV_KEY_1";
+        unsafe {
+            std::env::set_var(merge_env, "from-merge-env");
+            std::env::set_var(openai_env, "from-openai-env");
+            std::env::set_var("ANTHROPIC_API_KEY", "from-anthropic-default");
+        }
+
+        let mut cfg = TsugiConfig {
+            merge_api_base: Some("https://api.anthropic.com".to_string()),
+            merge_api_key: Some("from-inline-merge-key".to_string()),
+            merge_api_key_env: Some(merge_env.to_string()),
+            openai_api_key_env: Some(openai_env.to_string()),
+            ..Default::default()
+        };
+
+        let mut endpoint = EscalatedEndpoint {
+            base_url: "https://api.anthropic.com".to_string(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            protocol: BackendProtocol::Anthropic,
+            api_key_env: cfg.merge_api_key_env.clone(),
+            inline_api_key: cfg.merge_api_key.clone(),
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        // 1. Inline merge_api_key wins
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-inline-merge-key")
+        );
+
+        // 2. Next: merge_api_key_env
+        cfg.merge_api_key = None;
+        endpoint.inline_api_key = None;
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-merge-env")
+        );
+
+        // 3. Next: openai_api_key_env
+        cfg.merge_api_key_env = None;
+        endpoint.api_key_env = None;
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-openai-env")
+        );
+
+        // 4. Next: protocol default env var (ANTHROPIC_API_KEY)
+        cfg.openai_api_key_env = None;
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-anthropic-default")
+        );
+
+        unsafe {
+            std::env::remove_var(merge_env);
+            std::env::remove_var(openai_env);
+            std::env::remove_var("ANTHROPIC_API_KEY");
+        }
+    }
+
+    #[test]
+    fn test_resolve_api_key_openai_target_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let openai_env = "TSUGI_TEST_OPENAI_ENV_KEY_2";
+        unsafe {
+            std::env::set_var(openai_env, "from-openai-env");
+            std::env::set_var("OPENAI_API_KEY", "from-openai-default");
+        }
+
+        let mut cfg = TsugiConfig {
+            openai_api_base: Some("https://api.openai.com/v1".to_string()),
+            openai_api_key_env: Some(openai_env.to_string()),
+            merge_api_key: Some("from-inline-merge-key".to_string()),
+            ..Default::default()
+        };
+
+        let mut endpoint = EscalatedEndpoint {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: cfg.openai_api_key_env.clone(),
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: false,
+        };
+
+        // 1. openai_api_key_env
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-openai-env")
+        );
+
+        // 2. protocol default OPENAI_API_KEY
+        cfg.openai_api_key_env = None;
+        endpoint.api_key_env = None;
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-openai-default")
+        );
+
+        // 3. merge_api_key fallback ONLY when merge_api_base is unset
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+        assert_eq!(
+            resolve_api_key(&cfg, &endpoint).as_deref(),
+            Some("from-inline-merge-key")
+        );
+
+        // When merge_api_base IS set, openai target must NOT borrow merge_api_key
+        cfg.merge_api_base = Some("https://api.anthropic.com".to_string());
+        assert_eq!(resolve_api_key(&cfg, &endpoint), None);
+
+        unsafe {
+            std::env::remove_var(openai_env);
+        }
     }
 }
