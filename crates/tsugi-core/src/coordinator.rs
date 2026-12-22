@@ -37,9 +37,9 @@ use crate::safety_vault::SafetyVault;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
-    AgentDecision, AgentObservation, ClarificationContext, EscalationTaskKind, InferenceRoute,
-    RepoState, ResolutionPlan, RiskTier, SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig,
-    TsugiError,
+    AgentDecision, AgentObservation, ClarificationContext, EscalationTaskKind, RepoState,
+    ResolutionPlan, RiskTier, SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig,
+    TsugiError, resolve_inference_budgets,
 };
 
 /// Outcome of the diagnostic planning phase.
@@ -306,13 +306,10 @@ impl TsugiEngine {
             };
         }
 
-        let (max_steps, inspect_char_limit) =
-            match select_inference_route(task_kind, &state, &self.config) {
-                InferenceRoute::Escalated(endpoint) => {
-                    (endpoint.max_agent_steps.clamp(1, 20), 12_000usize)
-                }
-                InferenceRoute::Local1_5B => (self.config.max_agent_steps.clamp(1, 6), 1200usize),
-            };
+        let route = select_inference_route(task_kind, &state, &self.config);
+        let budgets = resolve_inference_budgets(&route, &self.config);
+        let max_steps = budgets.max_agent_steps;
+        let inspect_char_limit = budgets.inspect_char_limit;
         let mut observations: Vec<AgentObservation> = Vec::new();
         let mut guardrail_retried = false;
 
@@ -370,6 +367,26 @@ impl TsugiEngine {
                             cmd,
                             output: obs_out,
                         });
+                    }
+                    state = self.probe(repo_path)?;
+                }
+                AgentDecision::ReadOnlyTools { calls, .. } => {
+                    info!(
+                        "Agent step {}: running {} read-only codebase tool(s)",
+                        step_idx + 1,
+                        calls.len()
+                    );
+                    if calls.is_empty() {
+                        break;
+                    }
+                    for call in calls.into_iter().take(5) {
+                        let cmd = call.display_label();
+                        let (output, _is_error) = crate::read_tools::execute_read_only_tool(
+                            repo_path,
+                            &call,
+                            inspect_char_limit,
+                        );
+                        observations.push(AgentObservation { cmd, output });
                     }
                     state = self.probe(repo_path)?;
                 }
@@ -528,17 +545,14 @@ impl TsugiEngine {
                 ) && !reason.contains("Timed out")
                     && let Ok(mut new_state) = self.probe(repo_path) {
                         observer.on_step_output("Step failed — checking AI recovery options...");
-                        let (max_recovery_attempts, inspect_char_limit) =
-                            match select_inference_route(
-                                EscalationTaskKind::FailedVerificationRepair,
-                                &new_state,
-                                &self.config,
-                            ) {
-                                InferenceRoute::Escalated(endpoint) => {
-                                    (endpoint.max_agent_steps.clamp(1, 8), 12_000usize)
-                                }
-                                InferenceRoute::Local1_5B => (3usize, 1200usize),
-                            };
+                        let route = select_inference_route(
+                            EscalationTaskKind::FailedVerificationRepair,
+                            &new_state,
+                            &self.config,
+                        );
+                        let budgets = resolve_inference_budgets(&route, &self.config);
+                        let max_recovery_attempts = budgets.max_recovery_steps;
+                        let inspect_char_limit = budgets.inspect_char_limit;
                         let bounded_reason: String =
                             reason.chars().take(inspect_char_limit).collect();
                         let mut err_obs = vec![AgentObservation {
@@ -595,6 +609,24 @@ impl TsugiEngine {
                                             cmd,
                                             output: obs_out,
                                         });
+                                    }
+                                    if let Ok(reprobed) = self.probe(repo_path) {
+                                        new_state = reprobed;
+                                    }
+                                }
+                                AgentDecision::ReadOnlyTools { calls, .. } => {
+                                    if calls.is_empty() {
+                                        break;
+                                    }
+                                    for call in calls.into_iter().take(5) {
+                                        let cmd = call.display_label();
+                                        let (output, _is_error) =
+                                            crate::read_tools::execute_read_only_tool(
+                                                repo_path,
+                                                &call,
+                                                inspect_char_limit,
+                                            );
+                                        err_obs.push(AgentObservation { cmd, output });
                                     }
                                     if let Ok(reprobed) = self.probe(repo_path) {
                                         new_state = reprobed;
@@ -2052,5 +2084,263 @@ mod tests {
         );
         assert_eq!(reqs[0].0, "/v1/chat/completions");
         assert!(reqs[0].1["tools"].is_array());
+    }
+
+    #[test]
+    fn test_plan_agentic_and_recovery_read_only_tools_and_empty_guard() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub fn compute_answer() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/lib.rs")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Add compute_answer", &tree, &[])
+            .unwrap();
+
+        // 1. plan_agentic executes ReadOnlyTools (read_file, search_code, git_show_commit, list_all_conflicts)
+        let db1 = TempDir::new().unwrap();
+        let vault1 = SafetyVault::open(&db1.path().join("ledger.sqlite")).unwrap();
+        let final_plan = ResolutionPlan {
+            root_cause: "Inspected codebase via read-only tools".to_string(),
+            risk_tier: RiskTier::ReadOnly,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Check status".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.95,
+        };
+        let inference1 = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::ReadOnlyTools {
+                    thought: "Inspect lib.rs, search compute_answer, show HEAD, list conflicts"
+                        .to_string(),
+                    calls: vec![
+                        crate::types::ReadOnlyToolCall::ReadFile {
+                            path: "src/lib.rs".to_string(),
+                            start: Some(1),
+                            end: Some(10),
+                        },
+                        crate::types::ReadOnlyToolCall::SearchCode {
+                            query: "compute_answer".to_string(),
+                            path: Some("src".to_string()),
+                        },
+                        crate::types::ReadOnlyToolCall::GitShowCommit {
+                            sha: "HEAD".to_string(),
+                            path: Some("src/lib.rs".to_string()),
+                        },
+                        crate::types::ReadOnlyToolCall::ListAllConflicts,
+                    ],
+                },
+                AgentDecision::Plan(final_plan.clone()),
+            ]),
+        );
+        let engine1 = TsugiEngine::with_components(TsugiConfig::default(), vault1, inference1);
+        match engine1
+            .plan_agentic(tmp.path(), "inspect lib.rs carefully", &[])
+            .expect("ReadOnlyTools in plan_agentic should succeed")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert_eq!(observations.len(), 4);
+                assert!(observations[0].cmd.contains("read_file(src/lib.rs"));
+                assert!(observations[0].output.contains("compute_answer"));
+                assert!(observations[1].cmd.contains("search_code(\"compute_answer\""));
+                assert!(observations[1].output.contains("src/lib.rs:1:"));
+                assert!(observations[2].cmd.contains("git_show_commit(HEAD"));
+                assert!(observations[2].output.contains("Add compute_answer"));
+                assert_eq!(observations[3].cmd, "list_all_conflicts()");
+                assert!(observations[3].output.contains("TOTAL_CONFLICTS: 0"));
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
+
+        // 2. Empty ReadOnlyTools calls breaks immediately without wasting remaining step budget
+        let db2 = TempDir::new().unwrap();
+        let vault2 = SafetyVault::open(&db2.path().join("ledger.sqlite")).unwrap();
+        let inference2 = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::ReadOnlyTools {
+                    thought: "Empty tool batch".to_string(),
+                    calls: Vec::new(),
+                },
+                AgentDecision::ReadOnlyTools {
+                    thought: "Should not be reached".to_string(),
+                    calls: vec![crate::types::ReadOnlyToolCall::ListAllConflicts],
+                },
+            ]),
+        );
+        let engine2 = TsugiEngine::with_components(TsugiConfig::default(), vault2, inference2);
+        match engine2
+            .plan_agentic(tmp.path(), "empty read tools test", &[])
+            .expect("empty calls should break cleanly to final plan")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert!(
+                    observations.is_empty(),
+                    "Empty calls must break before any subsequent loop step executes"
+                );
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
+
+        // 3. execute_with_recovery handles ReadOnlyTools and empty-calls guard
+        let db3 = TempDir::new().unwrap();
+        let vault3 = SafetyVault::open(&db3.path().join("ledger.sqlite")).unwrap();
+        let inference3 = Box::new(
+            MockInferenceBackend::with_default_test_plan().with_agent_sequence(vec![
+                AgentDecision::ReadOnlyTools {
+                    thought: "Read file during recovery".to_string(),
+                    calls: vec![crate::types::ReadOnlyToolCall::ReadFile {
+                        path: "src/lib.rs".to_string(),
+                        start: Some(1),
+                        end: Some(5),
+                    }],
+                },
+                AgentDecision::Plan(final_plan),
+            ]),
+        );
+        let engine3 = TsugiEngine::with_components(TsugiConfig::default(), vault3, inference3);
+        let failing_plan = ResolutionPlan {
+            root_cause: "Failing switch".to_string(),
+            risk_tier: RiskTier::MutatingSafe,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git switch nonexistent-branch-xyz".to_string(),
+                explanation: "Attempt branch switch".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::Tier0,
+            confidence: 1.0,
+        };
+        let observer = CapturingObserver::new(true);
+        match engine3
+            .execute_with_recovery(tmp.path(), &failing_plan, "switch branch", &observer)
+            .expect("recovery after ReadOnlyTools should succeed")
+        {
+            RecoveryExecutionOutcome::Recovered {
+                recovery_commands, ..
+            } => {
+                assert_eq!(recovery_commands, vec!["git status".to_string()]);
+            }
+            other => panic!("Expected Recovered, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_plan_agentic_stronger_local_vs_default_1_5b_budgets() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let big_payload = format!("{}\n", "L".repeat(9000));
+        std::fs::write(tmp.path().join("large.txt"), &big_payload).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("large.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Add large file", &tree, &[])
+            .unwrap();
+
+        // 1. Default 1.5B (2048/4): clamps steps <= 6 and inspect_char_limit == 1200
+        let db1 = TempDir::new().unwrap();
+        let vault1 = SafetyVault::open(&db1.path().join("ledger.sqlite")).unwrap();
+        let steps_default: Vec<AgentDecision> = (0..10)
+            .map(|_| AgentDecision::ReadOnlyTools {
+                thought: "Read large file".to_string(),
+                calls: vec![crate::types::ReadOnlyToolCall::ReadFile {
+                    path: "large.txt".to_string(),
+                    start: Some(1),
+                    end: Some(1),
+                }],
+            })
+            .collect();
+        let cfg_default = TsugiConfig {
+            max_context_tokens: 2048,
+            max_agent_steps: 10,
+            ..Default::default()
+        };
+        let engine_default = TsugiEngine::with_components(
+            cfg_default,
+            vault1,
+            Box::new(
+                MockInferenceBackend::with_default_test_plan().with_agent_sequence(steps_default),
+            ),
+        );
+        match engine_default
+            .plan_agentic(tmp.path(), "inspect large file", &[])
+            .expect("default 1.5B should succeed")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert_eq!(observations.len(), 6, "1.5B default clamps steps to 6");
+                assert_eq!(
+                    observations[0].output.chars().count(),
+                    1200,
+                    "1.5B default caps tool output at 1200 chars"
+                );
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
+
+        // 2. Stronger local (16384 ctx): allows up to 12 steps and scales inspect_char_limit to 8192
+        let db2 = TempDir::new().unwrap();
+        let vault2 = SafetyVault::open(&db2.path().join("ledger.sqlite")).unwrap();
+        let mut steps_strong: Vec<AgentDecision> = (0..9)
+            .map(|_| AgentDecision::ReadOnlyTools {
+                thought: "Read large file".to_string(),
+                calls: vec![crate::types::ReadOnlyToolCall::ReadFile {
+                    path: "large.txt".to_string(),
+                    start: Some(1),
+                    end: Some(1),
+                }],
+            })
+            .collect();
+        steps_strong.push(AgentDecision::Plan(ResolutionPlan {
+            root_cause: "Inspected with stronger local budget".to_string(),
+            risk_tier: RiskTier::ReadOnly,
+            execution_steps: vec![crate::types::ExecutionStep {
+                cmd: "git status".to_string(),
+                explanation: "Check status".to_string(),
+                requires_confirmation: false,
+            }],
+            rollback_cmd: "git status".to_string(),
+            source: crate::types::PlanSource::LlmPrimary,
+            confidence: 0.95,
+        }));
+        let cfg_strong = TsugiConfig {
+            max_context_tokens: 16384,
+            max_agent_steps: 10,
+            ..Default::default()
+        };
+        let engine_strong = TsugiEngine::with_components(
+            cfg_strong,
+            vault2,
+            Box::new(
+                MockInferenceBackend::with_default_test_plan().with_agent_sequence(steps_strong),
+            ),
+        );
+        match engine_strong
+            .plan_agentic(tmp.path(), "inspect large file", &[])
+            .expect("stronger local should succeed")
+        {
+            AgentPlanOutcome::Ready { observations, .. } => {
+                assert_eq!(observations.len(), 9, "Stronger local allows > 6 steps");
+                assert_eq!(
+                    observations[0].output.chars().count(),
+                    8192,
+                    "Stronger local (16384) scales inspect_char_limit to 8192"
+                );
+            }
+            other => panic!("Expected Ready, got {other:?}"),
+        }
     }
 }
