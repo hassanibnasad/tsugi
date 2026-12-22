@@ -13,7 +13,9 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 
 use tsugi_core::backend_client::select_inference_route;
-use tsugi_core::merge_resolver::{self, BatchMergeResult, BatchSynthesisPlan, VerificationSource};
+use tsugi_core::merge_resolver::{
+    self, BatchMergeResult, BatchSynthesisPlan, LockfileOutcome, VerificationSource,
+};
 use tsugi_core::types::{
     ConflictEntry, ConflictType, EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource,
     RepoState, ResolutionPlan, RiskTier,
@@ -304,52 +306,104 @@ fn format_verification_source_label(source: &VerificationSource) -> &'static str
     }
 }
 
+fn format_lockfile_advisory_for_path(path: &str, verify_command: Option<&str>) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path);
+    match name {
+        "Cargo.lock" => {
+            if verify_command.is_some_and(|c| c.contains("cargo")) {
+                format!(
+                    "{path}: conflict markers cleared (--ours) and refreshed against Cargo.toml during cargo verification"
+                )
+            } else {
+                format!(
+                    "{path}: conflict markers cleared (--ours); run `cargo check` if Cargo.toml dependencies changed"
+                )
+            }
+        }
+        "package-lock.json" => format!(
+            "{path}: conflict markers cleared (--ours); run `npm install` if package.json dependencies changed"
+        ),
+        "pnpm-lock.yaml" => format!(
+            "{path}: conflict markers cleared (--ours); run `pnpm install` if package.json dependencies changed"
+        ),
+        "yarn.lock" => format!(
+            "{path}: conflict markers cleared (--ours); run `yarn install` if package.json dependencies changed"
+        ),
+        "bun.lock" | "bun.lockb" => format!(
+            "{path}: conflict markers cleared (--ours); run `bun install` if package.json dependencies changed"
+        ),
+        "poetry.lock" => format!(
+            "{path}: conflict markers cleared (--ours); run `poetry lock` if pyproject.toml dependencies changed"
+        ),
+        "go.sum" => format!(
+            "{path}: conflict markers cleared (--ours); run `go mod tidy` if go.mod dependencies changed"
+        ),
+        "Gemfile.lock" => format!(
+            "{path}: conflict markers cleared (--ours); run `bundle lock` if Gemfile dependencies changed"
+        ),
+        _ => format!(
+            "{path}: generated lockfile markers cleared (--ours); regenerate via your package manager if needed"
+        ),
+    }
+}
+
 /// Build user-facing advisory notes for generated lockfiles handled during batch merge.
 pub fn format_lockfile_advisories(
     lockfiles_handled: &[String],
     verify_command: Option<&str>,
 ) -> Vec<String> {
-    let mut notes = Vec::new();
-    for path in lockfiles_handled {
-        let name = Path::new(path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(path.as_str());
-        match name {
-            "Cargo.lock" => {
-                if verify_command.is_some_and(|c| c.contains("cargo")) {
-                    notes.push(format!(
-                        "{path}: conflict markers cleared (--ours) and refreshed against Cargo.toml during cargo verification"
-                    ));
-                } else {
-                    notes.push(format!(
-                        "{path}: conflict markers cleared (--ours); run `cargo check` if Cargo.toml dependencies changed"
-                    ));
-                }
+    lockfiles_handled
+        .iter()
+        .map(|path| format_lockfile_advisory_for_path(path, verify_command))
+        .collect()
+}
+
+/// Build user-facing advisory notes distinguishing regenerated lockfiles from fallback marker-cleared ones.
+pub fn format_lockfile_advisories_with_outcomes(
+    outcomes: &[LockfileOutcome],
+    lockfiles_handled: &[String],
+    verify_command: Option<&str>,
+) -> Vec<String> {
+    if outcomes.is_empty() {
+        return format_lockfile_advisories(lockfiles_handled, verify_command);
+    }
+
+    let mut notes = Vec::with_capacity(outcomes.len().max(lockfiles_handled.len()));
+    let mut covered = std::collections::HashSet::new();
+
+    for outcome in outcomes {
+        covered.insert(outcome.path.as_str());
+        if outcome.regenerated {
+            if let Some(ref cmd) = outcome.command {
+                notes.push(format!("{}: regenerated via {cmd}", outcome.path));
+            } else {
+                notes.push(format!("{}: {}", outcome.path, outcome.note));
             }
-            "package-lock.json" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `npm install` if package.json dependencies changed"
-            )),
-            "pnpm-lock.yaml" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `pnpm install` if package.json dependencies changed"
-            )),
-            "yarn.lock" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `yarn install` if package.json dependencies changed"
-            )),
-            "poetry.lock" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `poetry lock` if pyproject.toml dependencies changed"
-            )),
-            "go.sum" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `go mod tidy` if go.mod dependencies changed"
-            )),
-            "Gemfile.lock" => notes.push(format!(
-                "{path}: conflict markers cleared (--ours); run `bundle lock` if Gemfile dependencies changed"
-            )),
-            _ => notes.push(format!(
-                "{path}: generated lockfile markers cleared (--ours); regenerate via your package manager if needed"
-            )),
+        } else if let Some(ref cmd) = outcome.command {
+            let detail = outcome
+                .note
+                .strip_prefix("markers cleared (--ours); ")
+                .unwrap_or(&outcome.note);
+            notes.push(format!(
+                "{}: markers cleared (--ours); run {cmd} if dependencies changed ({detail})",
+                outcome.path
+            ));
+        } else if outcome.note.contains("git rm") {
+            notes.push(format!("{}: {}", outcome.path, outcome.note));
+        } else {
+            notes.push(format_lockfile_advisory_for_path(&outcome.path, verify_command));
         }
     }
+
+    for path in lockfiles_handled {
+        if !covered.contains(path.as_str()) {
+            notes.push(format_lockfile_advisory_for_path(path, verify_command));
+        }
+    }
+
     notes
 }
 
@@ -360,6 +414,14 @@ fn print_batch_synthesis_previews(repo_path: &Path, plan: &BatchSynthesisPlan) {
         plan.syntheses.len(),
         plan.lockfiles.len()
     );
+    if !plan.deterministic_files.is_empty() {
+        println!(
+            "  {} Deterministic (whitespace/import-order, no LLM) ({}): {}",
+            "⚡".green(),
+            plan.deterministic_files.len(),
+            plan.deterministic_files.join(", ").white()
+        );
+    }
 
     for synthesis in &plan.syntheses {
         println!(
@@ -403,70 +465,153 @@ fn print_batch_synthesis_previews(repo_path: &Path, plan: &BatchSynthesisPlan) {
     }
 }
 
+enum BatchResultLine {
+    Synthesized(usize, String),
+    Deterministic(usize, String),
+    VerifyPassed(String),
+    VerifyNone,
+    RepairIterations(usize),
+    RepairNonConflicted(String),
+    RepairFiles(String),
+    LockfilesHeader(usize, String),
+    LockfileAdvisory(String),
+}
+
+#[cfg(test)]
+impl BatchResultLine {
+    fn to_plain_text(&self) -> String {
+        match self {
+            Self::Synthesized(n, files) => format!("Synthesized & staged ({n}): {files}"),
+            Self::Deterministic(n, files) => {
+                format!("Deterministic (whitespace/import-order, no LLM) ({n}): {files}")
+            }
+            Self::VerifyPassed(cmd) => format!("Verification passed: {cmd}"),
+            Self::VerifyNone => "Verification: none configured or detected".to_string(),
+            Self::RepairIterations(iters) => format!("Repair iterations used: {iters}"),
+            Self::RepairNonConflicted(files) => {
+                format!("Non-conflicted repair files modified: {files}")
+            }
+            Self::RepairFiles(files) => format!("Repair files modified: {files}"),
+            Self::LockfilesHeader(n, files) => format!("Lockfiles handled ({n}): {files}"),
+            Self::LockfileAdvisory(note) => note.clone(),
+        }
+    }
+}
+
+fn build_batch_merge_display_lines(result: &BatchMergeResult) -> Vec<BatchResultLine> {
+    let mut lines = Vec::new();
+    if !result.resolved_files.is_empty() {
+        lines.push(BatchResultLine::Synthesized(
+            result.resolved_files.len(),
+            result.resolved_files.join(", "),
+        ));
+    }
+    if !result.deterministic_files.is_empty() {
+        lines.push(BatchResultLine::Deterministic(
+            result.deterministic_files.len(),
+            result.deterministic_files.join(", "),
+        ));
+    }
+    if let Some(ref vcmd) = result.verify_command {
+        lines.push(BatchResultLine::VerifyPassed(vcmd.clone()));
+    } else {
+        lines.push(BatchResultLine::VerifyNone);
+    }
+    if result.repair_iterations_used > 0 || !result.repair_files.is_empty() {
+        let non_conflicted_repairs: Vec<&str> = result
+            .repair_files
+            .iter()
+            .filter(|f| !result.resolved_files.contains(f))
+            .map(String::as_str)
+            .collect();
+        lines.push(BatchResultLine::RepairIterations(
+            result.repair_iterations_used,
+        ));
+        if !non_conflicted_repairs.is_empty() {
+            lines.push(BatchResultLine::RepairNonConflicted(
+                non_conflicted_repairs.join(", "),
+            ));
+        } else if !result.repair_files.is_empty() {
+            lines.push(BatchResultLine::RepairFiles(
+                result.repair_files.join(", "),
+            ));
+        }
+    }
+    if !result.lockfiles_handled.is_empty() {
+        lines.push(BatchResultLine::LockfilesHeader(
+            result.lockfiles_handled.len(),
+            result.lockfiles_handled.join(", "),
+        ));
+        for note in format_lockfile_advisories_with_outcomes(
+            &result.lockfile_outcomes,
+            &result.lockfiles_handled,
+            result.verify_command.as_deref(),
+        ) {
+            lines.push(BatchResultLine::LockfileAdvisory(note));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+fn format_batch_merge_summary(result: &BatchMergeResult) -> Vec<String> {
+    build_batch_merge_display_lines(result)
+        .into_iter()
+        .map(|l| l.to_plain_text())
+        .collect()
+}
+
 fn print_batch_merge_result(result: &BatchMergeResult) {
     println!(
         "\n  {} Batch conflict resolution & verification succeeded!",
         "✔".green().bold()
     );
-    if !result.resolved_files.is_empty() {
-        println!(
-            "    {} Synthesized & staged ({}): {}",
-            "·".dimmed(),
-            result.resolved_files.len(),
-            result.resolved_files.join(", ").white()
-        );
-    }
-    if let Some(ref vcmd) = result.verify_command {
-        println!("    {} Verification passed: {}", "·".dimmed(), vcmd.cyan());
-    } else {
-        println!(
-            "    {} Verification: {}",
-            "·".dimmed(),
-            "none configured or detected".dimmed()
-        );
-    }
-    if result.repair_iterations_used > 0 || !result.repair_files.is_empty() {
-        let non_conflicted_repairs: Vec<&String> = result
-            .repair_files
-            .iter()
-            .filter(|f| !result.resolved_files.contains(f))
-            .collect();
-        println!(
-            "    {} Repair iterations used: {}",
-            "·".dimmed(),
-            result.repair_iterations_used.to_string().cyan()
-        );
-        if !non_conflicted_repairs.is_empty() {
-            let joined = non_conflicted_repairs
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!(
+    for line in build_batch_merge_display_lines(result) {
+        match line {
+            BatchResultLine::Synthesized(n, files) => println!(
+                "    {} Synthesized & staged ({}): {}",
+                "·".dimmed(),
+                n,
+                files.white()
+            ),
+            BatchResultLine::Deterministic(n, files) => println!(
+                "    {} Deterministic (whitespace/import-order, no LLM) ({}): {}",
+                "⚡".green(),
+                n,
+                files.white()
+            ),
+            BatchResultLine::VerifyPassed(cmd) => {
+                println!("    {} Verification passed: {}", "·".dimmed(), cmd.cyan())
+            }
+            BatchResultLine::VerifyNone => println!(
+                "    {} Verification: {}",
+                "·".dimmed(),
+                "none configured or detected".dimmed()
+            ),
+            BatchResultLine::RepairIterations(iters) => println!(
+                "    {} Repair iterations used: {}",
+                "·".dimmed(),
+                iters.to_string().cyan()
+            ),
+            BatchResultLine::RepairNonConflicted(files) => println!(
                 "    {} Non-conflicted repair files modified: {}",
                 "·".dimmed(),
-                joined.yellow()
-            );
-        } else if !result.repair_files.is_empty() {
-            println!(
+                files.yellow()
+            ),
+            BatchResultLine::RepairFiles(files) => println!(
                 "    {} Repair files modified: {}",
                 "·".dimmed(),
-                result.repair_files.join(", ").yellow()
-            );
-        }
-    }
-    if !result.lockfiles_handled.is_empty() {
-        println!(
-            "    {} Lockfiles handled ({}): {}",
-            "·".dimmed(),
-            result.lockfiles_handled.len(),
-            result.lockfiles_handled.join(", ").white()
-        );
-        for note in format_lockfile_advisories(
-            &result.lockfiles_handled,
-            result.verify_command.as_deref(),
-        ) {
-            println!("    {} {}", "ℹ".cyan(), note.dimmed());
+                files.yellow()
+            ),
+            BatchResultLine::LockfilesHeader(n, files) => println!(
+                "    {} Lockfiles handled ({}): {}",
+                "·".dimmed(),
+                n,
+                files.white()
+            ),
+            BatchResultLine::LockfileAdvisory(note) => {
+                println!("    {} {}", "ℹ".cyan(), note.dimmed())
+            }
         }
     }
 }
@@ -1269,6 +1414,59 @@ mod tests {
         assert_eq!(
             latest_after_err.id, prior_snapshot.id,
             "Failed synthesis exit must not leave an orphaned active snapshot"
+        );
+    }
+
+    #[test]
+    fn test_format_lockfile_outcomes_and_batch_merge_summary() {
+        let outcomes = vec![
+            LockfileOutcome {
+                path: "Cargo.lock".to_string(),
+                regenerated: true,
+                command: Some("cargo generate-lockfile".to_string()),
+                note: "regenerated via `cargo generate-lockfile`".to_string(),
+            },
+            LockfileOutcome {
+                path: "package-lock.json".to_string(),
+                regenerated: false,
+                command: Some("npm install --package-lock-only --ignore-scripts".to_string()),
+                note: "markers cleared (--ours); `npm install --package-lock-only --ignore-scripts` fallback (tool 'npm' not found)".to_string(),
+            },
+        ];
+
+        let advisories = format_lockfile_advisories_with_outcomes(
+            &outcomes,
+            &["Cargo.lock".to_string(), "package-lock.json".to_string()],
+            Some("cargo check --all-targets"),
+        );
+        assert_eq!(advisories.len(), 2);
+        assert!(advisories[0].contains("Cargo.lock: regenerated via cargo generate-lockfile"));
+        assert!(advisories[1].contains(
+            "package-lock.json: markers cleared (--ours); run npm install --package-lock-only --ignore-scripts"
+        ));
+        assert!(advisories[1].contains("tool 'npm' not found"));
+
+        let result = BatchMergeResult {
+            resolved_files: vec!["src/imports.rs".to_string(), "src/logic.rs".to_string()],
+            repair_files: Vec::new(),
+            lockfiles_handled: vec!["Cargo.lock".to_string(), "package-lock.json".to_string()],
+            lockfile_outcomes: outcomes,
+            deterministic_files: vec!["src/imports.rs".to_string()],
+            verify_command: Some("cargo check --all-targets".to_string()),
+            repair_iterations_used: 0,
+            rolled_back: false,
+        };
+        let summary = format_batch_merge_summary(&result);
+        assert!(
+            summary
+                .iter()
+                .any(|l| l.contains("Deterministic (whitespace/import-order, no LLM) (1): src/imports.rs"))
+        );
+        assert!(summary.iter().any(|l| l.contains("regenerated via cargo generate-lockfile")));
+        assert!(
+            summary
+                .iter()
+                .any(|l| l.contains("markers cleared (--ours); run npm install"))
         );
     }
 }
