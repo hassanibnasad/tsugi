@@ -174,6 +174,11 @@ pub enum AgentDecision {
         thought: String,
         cmds: Vec<String>,
     },
+    /// Gather repository context via bounded read-only codebase tools.
+    ReadOnlyTools {
+        thought: String,
+        calls: Vec<ReadOnlyToolCall>,
+    },
     /// Delegate specific conflicted paths to the 3-way semantic conflict synthesizer.
     ResolveConflict {
         thought: String,
@@ -191,6 +196,48 @@ pub enum AgentDecision {
     },
     /// Execute a concrete Git resolution plan.
     Plan(ResolutionPlan),
+}
+
+/// Bounded read-only codebase inspection tool calls available on escalated routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadOnlyToolCall {
+    ReadFile {
+        path: String,
+        start: Option<usize>,
+        end: Option<usize>,
+    },
+    SearchCode {
+        query: String,
+        path: Option<String>,
+    },
+    GitShowCommit {
+        sha: String,
+        path: Option<String>,
+    },
+    ListAllConflicts,
+}
+
+impl ReadOnlyToolCall {
+    /// Compact human-readable command label for `AgentObservation.cmd`.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::ReadFile { path, start, end } => match (start, end) {
+                (Some(s), Some(e)) => format!("read_file({path}, {s}..{e})"),
+                (Some(s), None) => format!("read_file({path}, {s}..)"),
+                (None, Some(e)) => format!("read_file({path}, 1..{e})"),
+                (None, None) => format!("read_file({path})"),
+            },
+            Self::SearchCode { query, path } => match path {
+                Some(p) => format!("search_code(\"{query}\", {p})"),
+                None => format!("search_code(\"{query}\")"),
+            },
+            Self::GitShowCommit { sha, path } => match path {
+                Some(p) => format!("git_show_commit({sha}, {p})"),
+                None => format!("git_show_commit({sha})"),
+            },
+            Self::ListAllConflicts => "list_all_conflicts()".to_string(),
+        }
+    }
 }
 
 /// Output from the 3-way semantic conflict synthesizer for a single conflicted file.
@@ -551,6 +598,118 @@ pub enum EscalationTaskKind {
 pub enum InferenceRoute {
     Local1_5B,
     Escalated(EscalatedEndpoint),
+}
+
+/// Dynamic context, output, and step budgets resolved per inference regime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InferenceBudgets {
+    pub context_tokens: usize,
+    pub plan_generation_tokens: usize,
+    pub merge_generation_tokens: usize,
+    pub split_generation_tokens: usize,
+    pub explain_generation_tokens: usize,
+    pub max_agent_steps: usize,
+    pub max_recovery_steps: usize,
+    pub fact_sheet_char_limit: usize,
+    pub explain_fact_sheet_char_limit: usize,
+    pub inspect_char_limit: usize,
+    pub history_limit: usize,
+    pub observation_limit: usize,
+    pub hunk_context_lines: usize,
+    pub hunk_snippet_char_limit: usize,
+    pub whole_file_escalation_max_chars: usize,
+    pub verify_tail_char_limit: usize,
+    pub split_max_files: usize,
+    pub split_prompt_char_limit: usize,
+    pub split_preview_lines: usize,
+    pub use_expanded_fact_sheet: bool,
+}
+
+/// Return `true` when local inference is configured with a larger context window (> 4096 tokens).
+pub fn is_stronger_local_model(config: &TsugiConfig) -> bool {
+    config.max_context_tokens > 4096
+}
+
+/// Resolve dynamic context, generation, step, and prompt budgets for the active inference route.
+pub fn resolve_inference_budgets(
+    route: &InferenceRoute,
+    config: &TsugiConfig,
+) -> InferenceBudgets {
+    match route {
+        InferenceRoute::Local1_5B if !is_stronger_local_model(config) => InferenceBudgets {
+            context_tokens: config.max_context_tokens.max(2048),
+            plan_generation_tokens: config.max_generation_tokens.clamp(256, 384),
+            merge_generation_tokens: config.max_generation_tokens.max(512),
+            split_generation_tokens: config.max_generation_tokens.max(768),
+            explain_generation_tokens: 256,
+            max_agent_steps: config.max_agent_steps.clamp(1, 6),
+            max_recovery_steps: 3,
+            fact_sheet_char_limit: 4500,
+            explain_fact_sheet_char_limit: 2000,
+            inspect_char_limit: 1200,
+            history_limit: 3,
+            observation_limit: 5,
+            hunk_context_lines: 15,
+            hunk_snippet_char_limit: 1200,
+            whole_file_escalation_max_chars: 24_000,
+            verify_tail_char_limit: 2_000,
+            split_max_files: 30,
+            split_prompt_char_limit: 3600,
+            split_preview_lines: 2,
+            use_expanded_fact_sheet: false,
+        },
+        InferenceRoute::Local1_5B => {
+            let ctx = config.max_context_tokens.clamp(4_096, 32_768);
+            InferenceBudgets {
+                context_tokens: ctx,
+                plan_generation_tokens: config.max_generation_tokens.clamp(512, 2048),
+                merge_generation_tokens: config.max_generation_tokens.clamp(768, 4096),
+                split_generation_tokens: config.max_generation_tokens.clamp(1024, 4096),
+                explain_generation_tokens: config.max_generation_tokens.clamp(384, 1024),
+                max_agent_steps: config.max_agent_steps.clamp(1, 12),
+                max_recovery_steps: config.max_agent_steps.clamp(3, 6),
+                fact_sheet_char_limit: ctx.saturating_mul(2).clamp(6_000, 32_000),
+                explain_fact_sheet_char_limit: ctx.clamp(4_000, 16_000),
+                inspect_char_limit: (ctx / 2).clamp(2_400, 12_000),
+                history_limit: 6,
+                observation_limit: 10,
+                hunk_context_lines: 35,
+                hunk_snippet_char_limit: 3_000,
+                whole_file_escalation_max_chars: (ctx.saturating_mul(3) / 4).clamp(12_000, 24_000),
+                verify_tail_char_limit: (ctx / 4).clamp(2_000, 8_000),
+                split_max_files: 60,
+                split_prompt_char_limit: ctx.saturating_mul(2).clamp(6_000, 24_000),
+                split_preview_lines: 8,
+                use_expanded_fact_sheet: ctx >= 8192,
+            }
+        }
+        InferenceRoute::Escalated(endpoint) => {
+            let ctx = endpoint.context_tokens.clamp(4_096, 128_000);
+            let gen_tokens = endpoint.generation_tokens.clamp(512, 16_384);
+            InferenceBudgets {
+                context_tokens: ctx,
+                plan_generation_tokens: gen_tokens,
+                merge_generation_tokens: gen_tokens,
+                split_generation_tokens: gen_tokens,
+                explain_generation_tokens: gen_tokens,
+                max_agent_steps: endpoint.max_agent_steps.clamp(1, 20),
+                max_recovery_steps: endpoint.max_agent_steps.clamp(1, 8),
+                fact_sheet_char_limit: ctx,
+                explain_fact_sheet_char_limit: ctx,
+                inspect_char_limit: (ctx / 2).clamp(4_000, 32_000),
+                history_limit: 10,
+                observation_limit: 16,
+                hunk_context_lines: 60,
+                hunk_snippet_char_limit: (ctx / 4).clamp(4_000, 16_000),
+                whole_file_escalation_max_chars: (ctx.saturating_mul(3) / 4).clamp(12_000, 64_000),
+                verify_tail_char_limit: (ctx.saturating_mul(3) / 8).clamp(4_000, 24_000),
+                split_max_files: 100,
+                split_prompt_char_limit: (ctx.saturating_mul(7) / 8).clamp(4_096, 128_000),
+                split_preview_lines: 25,
+                use_expanded_fact_sheet: true,
+            }
+        }
+    }
 }
 
 /// Resolved endpoint metadata and expanded budgets for an escalated inference call.
@@ -1606,5 +1765,177 @@ mod tests {
         assert!(expanded.contains("src/file_6.rs"));
         assert!(expanded.contains("line_0_49"));
         assert!(expanded.contains("branch_34"));
+    }
+
+    #[test]
+    fn test_read_only_tool_call_display_label() {
+        assert_eq!(
+            ReadOnlyToolCall::ReadFile {
+                path: "src/lib.rs".to_string(),
+                start: Some(1),
+                end: Some(40),
+            }
+            .display_label(),
+            "read_file(src/lib.rs, 1..40)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::ReadFile {
+                path: "src/lib.rs".to_string(),
+                start: Some(10),
+                end: None,
+            }
+            .display_label(),
+            "read_file(src/lib.rs, 10..)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::ReadFile {
+                path: "src/lib.rs".to_string(),
+                start: None,
+                end: Some(20),
+            }
+            .display_label(),
+            "read_file(src/lib.rs, 1..20)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::ReadFile {
+                path: "src/lib.rs".to_string(),
+                start: None,
+                end: None,
+            }
+            .display_label(),
+            "read_file(src/lib.rs)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::SearchCode {
+                query: "compute".to_string(),
+                path: None,
+            }
+            .display_label(),
+            "search_code(\"compute\")"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::SearchCode {
+                query: "compute".to_string(),
+                path: Some("crates/tsugi-core".to_string()),
+            }
+            .display_label(),
+            "search_code(\"compute\", crates/tsugi-core)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::GitShowCommit {
+                sha: "HEAD~1".to_string(),
+                path: Some("src/lib.rs".to_string()),
+            }
+            .display_label(),
+            "git_show_commit(HEAD~1, src/lib.rs)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::GitShowCommit {
+                sha: "abc1234".to_string(),
+                path: None,
+            }
+            .display_label(),
+            "git_show_commit(abc1234)"
+        );
+        assert_eq!(
+            ReadOnlyToolCall::ListAllConflicts.display_label(),
+            "list_all_conflicts()"
+        );
+    }
+
+    #[test]
+    fn test_resolve_inference_budgets_all_regimes() {
+        // Regime 1: Compact CPU 1.5B defaults
+        let cfg_default = TsugiConfig::default();
+        assert!(!is_stronger_local_model(&cfg_default));
+        let b_cpu = resolve_inference_budgets(&InferenceRoute::Local1_5B, &cfg_default);
+        assert_eq!(b_cpu.context_tokens, 2048);
+        assert_eq!(b_cpu.plan_generation_tokens, 384);
+        assert_eq!(b_cpu.merge_generation_tokens, 512);
+        assert_eq!(b_cpu.split_generation_tokens, 768);
+        assert_eq!(b_cpu.explain_generation_tokens, 256);
+        assert_eq!(b_cpu.max_agent_steps, 4);
+        assert_eq!(b_cpu.max_recovery_steps, 3);
+        assert_eq!(b_cpu.fact_sheet_char_limit, 4500);
+        assert_eq!(b_cpu.explain_fact_sheet_char_limit, 2000);
+        assert_eq!(b_cpu.inspect_char_limit, 1200);
+        assert_eq!(b_cpu.history_limit, 3);
+        assert_eq!(b_cpu.observation_limit, 5);
+        assert_eq!(b_cpu.hunk_context_lines, 15);
+        assert_eq!(b_cpu.hunk_snippet_char_limit, 1200);
+        assert_eq!(b_cpu.split_max_files, 30);
+        assert_eq!(b_cpu.split_prompt_char_limit, 3600);
+        assert_eq!(b_cpu.split_preview_lines, 2);
+        assert!(!b_cpu.use_expanded_fact_sheet);
+
+        // Regime 2: Stronger local model (max_context_tokens > 4096)
+        let cfg_strong = TsugiConfig {
+            max_context_tokens: 16_384,
+            max_generation_tokens: 2048,
+            max_agent_steps: 8,
+            ..Default::default()
+        };
+        assert!(is_stronger_local_model(&cfg_strong));
+        let b_strong = resolve_inference_budgets(&InferenceRoute::Local1_5B, &cfg_strong);
+        assert_eq!(b_strong.context_tokens, 16_384);
+        assert_eq!(b_strong.plan_generation_tokens, 2048);
+        assert_eq!(b_strong.merge_generation_tokens, 2048);
+        assert_eq!(b_strong.split_generation_tokens, 2048);
+        assert_eq!(b_strong.explain_generation_tokens, 1024);
+        assert_eq!(b_strong.max_agent_steps, 8);
+        assert_eq!(b_strong.max_recovery_steps, 6);
+        assert_eq!(b_strong.fact_sheet_char_limit, 32_000);
+        assert_eq!(b_strong.explain_fact_sheet_char_limit, 16_000);
+        assert_eq!(b_strong.inspect_char_limit, 8_192);
+        assert_eq!(b_strong.history_limit, 6);
+        assert_eq!(b_strong.observation_limit, 10);
+        assert_eq!(b_strong.hunk_context_lines, 35);
+        assert_eq!(b_strong.hunk_snippet_char_limit, 3_000);
+        assert_eq!(b_strong.split_max_files, 60);
+        assert_eq!(b_strong.split_prompt_char_limit, 24_000);
+        assert_eq!(b_strong.split_preview_lines, 8);
+        assert!(b_strong.use_expanded_fact_sheet);
+
+        // Regime 2 boundary at 6144 (< 8192) keeps use_expanded_fact_sheet = false
+        let cfg_mid = TsugiConfig {
+            max_context_tokens: 6144,
+            ..Default::default()
+        };
+        let b_mid = resolve_inference_budgets(&InferenceRoute::Local1_5B, &cfg_mid);
+        assert!(!b_mid.use_expanded_fact_sheet);
+
+        // Regime 3: Escalated API / remote endpoint
+        let ep = EscalatedEndpoint {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32_768,
+            generation_tokens: 4_096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let b_esc = resolve_inference_budgets(&InferenceRoute::Escalated(ep), &cfg_default);
+        assert_eq!(b_esc.context_tokens, 32_768);
+        assert_eq!(b_esc.plan_generation_tokens, 4_096);
+        assert_eq!(b_esc.merge_generation_tokens, 4_096);
+        assert_eq!(b_esc.split_generation_tokens, 4_096);
+        assert_eq!(b_esc.explain_generation_tokens, 4_096);
+        assert_eq!(b_esc.max_agent_steps, 12);
+        assert_eq!(b_esc.max_recovery_steps, 8);
+        assert_eq!(b_esc.fact_sheet_char_limit, 32_768);
+        assert_eq!(b_esc.explain_fact_sheet_char_limit, 32_768);
+        assert_eq!(b_esc.inspect_char_limit, 16_384);
+        assert_eq!(b_esc.history_limit, 10);
+        assert_eq!(b_esc.observation_limit, 16);
+        assert_eq!(b_esc.hunk_context_lines, 60);
+        assert_eq!(b_esc.hunk_snippet_char_limit, 8_192);
+        assert_eq!(b_esc.whole_file_escalation_max_chars, 24_576);
+        assert_eq!(b_esc.verify_tail_char_limit, 12_288);
+        assert_eq!(b_esc.split_max_files, 100);
+        assert_eq!(b_esc.split_prompt_char_limit, 28_672);
+        assert_eq!(b_esc.split_preview_lines, 25);
+        assert!(b_esc.use_expanded_fact_sheet);
     }
 }
