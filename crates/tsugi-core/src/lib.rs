@@ -37,11 +37,13 @@ pub mod split_inference;
 pub mod explain;
 pub mod log_analysis;
 pub mod merge_resolver;
+pub mod read_tools;
 
 // Re-export primary deep types and seams
 pub use coordinator::{AgentPlanOutcome, PlanOutcome, RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine};
 pub use types::{
     BackendProtocol, ClarificationContext, EscalatedEndpoint, EscalationTaskKind, InferenceRoute,
+    ReadOnlyToolCall,
 };
 pub use backend_client::{
     RepairToolAction, StructuredMergeResult, ToolCallInvocation, ToolTurnMessage, ToolTurnResponse,
