@@ -869,6 +869,25 @@ pub fn validate_repo_relative_path(
     repo_root: &Path,
     rel_path: &str,
 ) -> Result<PathBuf, TsugiError> {
+    validate_repo_relative_path_with_options(repo_root, rel_path, false)
+}
+
+/// Validate that `rel_path` is a safe repository-relative path inside `repo_root` for
+/// read-only inspection (permits generated lockfiles while keeping `.git/`, `..`, UNC/drive,
+/// NTFS ADS, and symlink/junction escape protections strictly enforced).
+pub fn validate_repo_relative_read_path(
+    repo_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, TsugiError> {
+    validate_repo_relative_path_with_options(repo_root, rel_path, true)
+}
+
+/// Shared repository-relative path validator parameterized by `allow_lockfiles`.
+pub fn validate_repo_relative_path_with_options(
+    repo_root: &Path,
+    rel_path: &str,
+    allow_lockfiles: bool,
+) -> Result<PathBuf, TsugiError> {
     if rel_path.trim().is_empty() || rel_path.contains('\0') {
         return Err(TsugiError::PolicyViolation(
             "Empty or invalid repository-relative path".to_string(),
@@ -940,7 +959,7 @@ pub fn validate_repo_relative_path(
     }
 
     let norm_joined = normal_segments.join("/");
-    if crate::merge_resolver::is_generated_lockfile(&norm_joined) {
+    if !allow_lockfiles && crate::merge_resolver::is_generated_lockfile(&norm_joined) {
         return Err(TsugiError::PolicyViolation(format!(
             "Direct editing of generated lockfile '{}' is blocked by safety policy",
             rel_path
@@ -1008,6 +1027,69 @@ pub fn validate_repo_relative_path(
     }
 
     Ok(canon_root.join(&clean_rel))
+}
+
+/// Validate a single-commit SHA/ref string and resolve it to its pinned 40-char hex commit OID.
+///
+/// Prevents git flag injection, revision ranges (`..`), shell metacharacters, reflog syntax (`@{`),
+/// and non-commit objects.
+pub fn validate_git_commit_ref(repo_root: &Path, sha: &str) -> Result<String, TsugiError> {
+    let trimmed = sha.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(TsugiError::PolicyViolation(
+            "Commit ref must be 1..=128 non-empty characters".to_string(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Commit ref '{}' cannot start with '-' (git flag injection blocked)",
+            trimmed
+        )));
+    }
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| {
+            matches!(
+                c,
+                ':' | ';' | '|' | '&' | '$' | '`' | '\\' | '\0' | '\r' | '\n'
+            )
+        })
+    {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Commit ref '{}' contains forbidden range, whitespace, or shell characters",
+            trimmed
+        )));
+    }
+    if !trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '~' | '^'))
+    {
+        return Err(TsugiError::PolicyViolation(format!(
+            "Commit ref '{}' contains disallowed characters",
+            trimmed
+        )));
+    }
+
+    let repo = git2::Repository::open(repo_root)?;
+    let obj = repo.revparse_single(trimmed).map_err(|e| {
+        TsugiError::PolicyViolation(format!(
+            "Commit ref '{}' could not be resolved: {e}",
+            trimmed
+        ))
+    })?;
+    let commit = obj.peel_to_commit().map_err(|e| {
+        TsugiError::PolicyViolation(format!(
+            "Ref '{}' does not resolve to a commit: {e}",
+            trimmed
+        ))
+    })?;
+
+    Ok(commit.id().to_string())
 }
 
 /// Apply all safety policies to a resolution plan.
@@ -1437,6 +1519,149 @@ mod tests {
                     Err(TsugiError::PolicyViolation(_))
                 ),
                 "expected lockfile variant `{lock_variant}` to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_repo_relative_read_path_allows_lockfiles_blocks_escapes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path();
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        std::fs::create_dir_all(repo_root.join("packages/web")).unwrap();
+        std::fs::write(repo_root.join("Cargo.lock"), "# lock\n").unwrap();
+        std::fs::write(repo_root.join("packages/web/package-lock.json"), "{}\n").unwrap();
+        std::fs::write(repo_root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        // Reading lockfiles and normal files succeeds
+        assert!(validate_repo_relative_read_path(repo_root, "Cargo.lock").is_ok());
+        assert!(validate_repo_relative_read_path(repo_root, "packages/web/package-lock.json").is_ok());
+        assert!(validate_repo_relative_read_path(repo_root, "src/lib.rs").is_ok());
+
+        // Write validator still blocks lockfiles
+        assert!(matches!(
+            validate_repo_relative_path(repo_root, "Cargo.lock"),
+            Err(TsugiError::PolicyViolation(_))
+        ));
+
+        // Security invariants remain blocked for read paths
+        for bad in [
+            "",
+            "   ",
+            "../outside.txt",
+            "src/../../outside.txt",
+            "/etc/passwd",
+            r"\\server\share\file.txt",
+            "C:\\Windows\\win.ini",
+            "C:relative.txt",
+            ".git/config",
+            ".GIT/HEAD",
+            "foo.txt:stream",
+            "Cargo.lock ",
+        ] {
+            assert!(
+                matches!(
+                    validate_repo_relative_read_path(repo_root, bad),
+                    Err(TsugiError::PolicyViolation(_))
+                ),
+                "expected read path `{bad}` to be blocked"
+            );
+        }
+
+        // Symlink / junction escape outside repo_root and into .git remains blocked
+        let outside_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside_dir.path().join("secret.txt"), "secret").unwrap();
+        let outside_link = repo_root.join("outside_link");
+        let link_created = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&outside_link)
+                .arg(outside_dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside_dir.path(), &outside_link).is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if link_created {
+            assert!(
+                matches!(
+                    validate_repo_relative_read_path(repo_root, "outside_link/secret.txt"),
+                    Err(TsugiError::PolicyViolation(_))
+                ),
+                "expected symlink/junction outside repo_root to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_git_commit_ref() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        std::fs::write(tmp.path().join("a.txt"), "v1\n").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("a.txt")).unwrap();
+        idx.write().unwrap();
+        let tree1 = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+        let oid1 = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree1, &[])
+            .unwrap();
+
+        std::fs::write(tmp.path().join("a.txt"), "v2\n").unwrap();
+        idx.add_path(Path::new("a.txt")).unwrap();
+        idx.write().unwrap();
+        let tree2 = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+        let c1 = repo.find_commit(oid1).unwrap();
+        let oid2 = repo
+            .commit(Some("HEAD"), &sig, &sig, "second", &tree2, &[&c1])
+            .unwrap();
+
+        // Valid refs resolve to pinned 40-char hex OID
+        let resolved_head = validate_git_commit_ref(tmp.path(), "HEAD").unwrap();
+        assert_eq!(resolved_head, oid2.to_string());
+        assert_eq!(resolved_head.len(), 40);
+
+        let resolved_parent = validate_git_commit_ref(tmp.path(), "HEAD~1").unwrap();
+        assert_eq!(resolved_parent, oid1.to_string());
+
+        let short_prefix = &oid1.to_string()[..7];
+        assert_eq!(
+            validate_git_commit_ref(tmp.path(), short_prefix).unwrap(),
+            oid1.to_string()
+        );
+
+        // Dangerous / invalid refs are rejected
+        let too_long = "a".repeat(129);
+        for bad in [
+            "",
+            "   ",
+            too_long.as_str(),
+            "--output=/tmp/pwn",
+            "-n1",
+            "HEAD..HEAD~1",
+            "HEAD@{0}",
+            "HEAD:a.txt",
+            "HEAD;rm -rf /",
+            "HEAD | cat",
+            "HEAD && echo",
+            "$(whoami)",
+            "`whoami`",
+            "HEAD with space",
+            "nonexistent_branch_xyz",
+            "HEAD^{tree}",
+        ] {
+            assert!(
+                validate_git_commit_ref(tmp.path(), bad).is_err(),
+                "expected commit ref `{bad}` to be rejected"
             );
         }
     }
