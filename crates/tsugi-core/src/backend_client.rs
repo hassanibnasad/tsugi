@@ -4,6 +4,7 @@
 //! (`OpenAiCompatible`, `Anthropic`, `Gemini`), with native tool-calling schemas
 //! and plain-completion dispatch.
 
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -16,12 +17,16 @@ use crate::engine::parse_agent_step_output;
 use crate::formatter::build_user_prompt_with_limits;
 use crate::types::{
     AgentDecision, AgentObservation, BackendProtocol, ClarificationContext, EscalatedEndpoint,
-    EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource, RepoState, ResolutionPlan,
-    RiskTier, SessionTurn, TsugiConfig, TsugiError,
+    EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource, ReadOnlyToolCall, RepoState,
+    ResolutionPlan, RiskTier, SessionTurn, TsugiConfig, TsugiError, resolve_inference_budgets,
 };
 
 const ESCALATED_AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional PREVIOUS_TURNS, optional OBSERVATIONS from previous read-only Git inspections, optional CLARIFICATION_QA, and USER_INTENT.
-Select exactly one tool call to take the next action:
+Select tool calls to take the next action:
+- `read_file`: read a bounded line range (up to 400 lines / 32 KiB) from a repository-relative file when you need to inspect code, lockfiles, or config directly.
+- `search_code`: search tracked and working-tree source files in the repository for an exact literal substring (case-sensitive, capped at 50 matches).
+- `git_show_commit`: inspect a single commit's metadata and diff (`git show`), optionally scoped to one repository-relative path.
+- `list_all_conflicts`: list all active merge/rebase conflicts in the repository with conflict types, lockfile flags, and hunk summaries.
 - `git_inspect`: run 1-3 strictly read-only git commands (e.g. `git log --oneline -n 10`, `git rev-list --left-right --count main...develop`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more repository context before deciding.
 - `resolve_conflict`: delegate active semantic code conflicts that require 3-way synthesis rather than blind `--ours`/`--theirs`.
 - `ask_clarification` (when available): ask the developer a concise question ONLY when intent is genuinely ambiguous before rewriting shared history or discarding changes.
@@ -78,6 +83,20 @@ pub enum RepairToolAction {
         start_line: Option<usize>,
         end_line: Option<usize>,
     },
+    ReadFile {
+        path: String,
+        start: Option<usize>,
+        end: Option<usize>,
+    },
+    SearchCode {
+        query: String,
+        path: Option<String>,
+    },
+    GitShowCommit {
+        sha: String,
+        path: Option<String>,
+    },
+    ListAllConflicts,
     GitInspect {
         cmd: String,
     },
@@ -970,6 +989,127 @@ pub fn query_plain_completion(
 // Agentic Planning Tool Set (Native Tool-Calling + JSON Content Fallback)
 // ─────────────────────────────────────────────────────────────────────────────
 
+fn read_only_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "read_file",
+            description: "Read a bounded line range from a repository-relative file (up to 400 lines / 32 KiB per call).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Repository-relative file path" },
+                    "start": { "type": "integer", "description": "Optional 1-based inclusive start line (default 1)" },
+                    "end": { "type": "integer", "description": "Optional 1-based inclusive end line (clamped to start + 399)" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "search_code",
+            description: "Search tracked and working-tree source files in the repository for an exact literal substring (case-sensitive, capped at 50 matches).",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Non-empty literal substring to search for (1..=256 chars)" },
+                    "path": { "type": "string", "description": "Optional repository-relative file or directory prefix to scope search" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "git_show_commit",
+            description: "Inspect a single commit's metadata and diff (`git show`), optionally scoped to one repository-relative path.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "sha": { "type": "string", "description": "Commit SHA or safe single-commit ref (e.g. HEAD, HEAD~1, abc1234, MERGE_HEAD)" },
+                    "path": { "type": "string", "description": "Optional repository-relative path to filter the commit diff" }
+                },
+                "required": ["sha"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "list_all_conflicts",
+            description: "List all active merge/rebase conflicts in the repository with conflict types, lockfile flags, and hunk summaries.",
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+fn is_read_only_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "search_code" | "git_show_commit" | "list_all_conflicts"
+    )
+}
+
+fn is_recognized_planning_tool(name: &str) -> bool {
+    is_read_only_tool_name(name)
+        || matches!(
+            name,
+            "git_inspect" | "resolve_conflict" | "ask_clarification" | "reply" | "propose_plan"
+        )
+}
+
+fn parse_optional_usize(val: Option<&Value>) -> Option<usize> {
+    val.and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+fn parse_optional_non_empty_string(val: Option<&Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn tool_call_to_read_only_tool(call: &ToolCallInvocation) -> Result<ReadOnlyToolCall, TsugiError> {
+    let args = &call.arguments;
+    match call.name.as_str() {
+        "read_file" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`read_file` missing `path`".into()))?
+                .to_string();
+            let start = parse_optional_usize(args.get("start"));
+            let end = parse_optional_usize(args.get("end"));
+            Ok(ReadOnlyToolCall::ReadFile { path, start, end })
+        }
+        "search_code" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| TsugiError::InferenceError("`search_code` missing `query`".into()))?
+                .to_string();
+            let path = parse_optional_non_empty_string(args.get("path"));
+            Ok(ReadOnlyToolCall::SearchCode { query, path })
+        }
+        "git_show_commit" => {
+            let sha = args
+                .get("sha")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    TsugiError::InferenceError("`git_show_commit` missing `sha`".into())
+                })?
+                .to_string();
+            let path = parse_optional_non_empty_string(args.get("path"));
+            Ok(ReadOnlyToolCall::GitShowCommit { sha, path })
+        }
+        "list_all_conflicts" => Ok(ReadOnlyToolCall::ListAllConflicts),
+        other => Err(TsugiError::InferenceError(format!(
+            "Unknown read-only tool `{other}`"
+        ))),
+    }
+}
+
 fn agent_planning_tools(allow_clarification: bool) -> Vec<ToolSpec> {
     let mut tools = vec![
         ToolSpec {
@@ -1073,13 +1213,13 @@ fn agent_planning_tools(allow_clarification: bool) -> Vec<ToolSpec> {
         );
     }
 
+    tools.extend(read_only_tool_specs());
     tools
 }
 
 /// Execute one agentic planning step against an escalated backend using native tool-calling,
-/// with expanded context (`to_fact_sheet_expanded(endpoint.context_tokens.clamp(4_096, 128_000))`,
-/// `history_limit=10`, `observation_limit=16`) and clean JSON content fallback when an
-/// OpenAI-compatible server omits `tool_calls`.
+/// with dynamic budgets via [`resolve_inference_budgets`] and clean text tool-call / JSON content
+/// fallback when an OpenAI-compatible server omits `tool_calls`.
 #[allow(clippy::too_many_arguments)]
 pub fn query_agent_step_native(
     endpoint: &EscalatedEndpoint,
@@ -1091,16 +1231,16 @@ pub fn query_agent_step_native(
     allow_clarification: bool,
     config: &TsugiConfig,
 ) -> Result<AgentDecision, TsugiError> {
-    let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
-    let fact_sheet = state.to_fact_sheet_expanded(fact_sheet_budget);
+    let budgets = resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), config);
+    let fact_sheet = state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit);
     let user_prompt = build_user_prompt_with_limits(
         &fact_sheet,
         user_intent,
         observations,
         session_history,
         clarification,
-        10,
-        16,
+        budgets.history_limit,
+        budgets.observation_limit,
     );
     let tools = agent_planning_tools(allow_clarification);
     let conversation = [ToolTurnMessage::User(user_prompt)];
@@ -1110,17 +1250,50 @@ pub fn query_agent_step_native(
         &conversation,
         &tools,
         ToolChoiceMode::Required,
-        endpoint.generation_tokens,
+        budgets.plan_generation_tokens,
     );
 
     let val = send_protocol_json(endpoint, &payload, config)?;
     let parsed = parse_tool_turn_response(endpoint.protocol, &val)?;
 
-    if let Some(call) = parsed.tool_calls.first() {
-        return tool_call_to_agent_decision(call);
+    if !parsed.tool_calls.is_empty() {
+        let mut ro_calls = Vec::new();
+        for tc in &parsed.tool_calls {
+            if is_read_only_tool_name(&tc.name) {
+                ro_calls.push(tool_call_to_read_only_tool(tc)?);
+                if ro_calls.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        if !ro_calls.is_empty() {
+            let thought = parsed
+                .text
+                .clone()
+                .unwrap_or_else(|| format!("Inspect codebase ({} tool call(s))", ro_calls.len()));
+            return Ok(AgentDecision::ReadOnlyTools {
+                thought,
+                calls: ro_calls,
+            });
+        }
+        if let Some(call) = parsed.tool_calls.first() {
+            return tool_call_to_agent_decision(call);
+        }
     }
 
     if let Some(ref text) = parsed.text {
+        if let Some(fallback_call) = try_parse_text_tool_call(text)
+            && is_recognized_planning_tool(&fallback_call.name)
+        {
+            if is_read_only_tool_name(&fallback_call.name) {
+                let ro_call = tool_call_to_read_only_tool(&fallback_call)?;
+                return Ok(AgentDecision::ReadOnlyTools {
+                    thought: format!("Inspect codebase ({})", ro_call.display_label()),
+                    calls: vec![ro_call],
+                });
+            }
+            return tool_call_to_agent_decision(&fallback_call);
+        }
         return parse_agent_step_output(text);
     }
 
@@ -1262,7 +1435,7 @@ fn tool_call_to_agent_decision(call: &ToolCallInvocation) -> Result<AgentDecisio
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn repair_tool_specs() -> Vec<ToolSpec> {
-    vec![
+    let mut specs = vec![
         ToolSpec {
             name: "read_repo_file",
             description: "Read lines from a repository-relative file (bounded up to 400 lines per call).",
@@ -1330,7 +1503,9 @@ fn repair_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
-    ]
+    ];
+    specs.extend(read_only_tool_specs());
+    specs
 }
 
 fn single_turn_merge_tools() -> Vec<ToolSpec> {
@@ -1418,19 +1593,27 @@ pub fn parse_repair_tool_call(call: &ToolCallInvocation) -> Result<RepairToolAct
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| TsugiError::InferenceError("`read_repo_file` missing `path`".into()))?
                 .to_string();
-            let start_line = args
-                .get("start_line")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let end_line = args
-                .get("end_line")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
+            let start_line = parse_optional_usize(args.get("start_line"));
+            let end_line = parse_optional_usize(args.get("end_line"));
             Ok(RepairToolAction::ReadRepoFile {
                 path,
                 start_line,
                 end_line,
             })
+        }
+        "read_file" | "search_code" | "git_show_commit" | "list_all_conflicts" => {
+            match tool_call_to_read_only_tool(call)? {
+                ReadOnlyToolCall::ReadFile { path, start, end } => {
+                    Ok(RepairToolAction::ReadFile { path, start, end })
+                }
+                ReadOnlyToolCall::SearchCode { query, path } => {
+                    Ok(RepairToolAction::SearchCode { query, path })
+                }
+                ReadOnlyToolCall::GitShowCommit { sha, path } => {
+                    Ok(RepairToolAction::GitShowCommit { sha, path })
+                }
+                ReadOnlyToolCall::ListAllConflicts => Ok(RepairToolAction::ListAllConflicts),
+            }
         }
         "git_inspect" => {
             let cmd = args
@@ -1548,6 +1731,165 @@ pub fn query_structured_merge_synthesis(
 
     Err(TsugiError::InferenceError(
         "Escalated merge synthesis returned neither tool_calls nor text".into(),
+    ))
+}
+
+const MAX_MERGE_TOOL_TURNS: usize = 6;
+
+/// Dispatch an escalated merge synthesis loop with bounded read-only codebase tools
+/// (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`) alongside
+/// `submit_merge_resolution`. Executes up to 6 read-only tool turns before forcing a final
+/// `submit_merge_resolution` turn if needed; preserves 1-round-trip latency when the model
+/// responds immediately with `submit_merge_resolution` or plain JSON/fenced code.
+pub fn query_structured_merge_synthesis_with_tools(
+    repo_path: &Path,
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<StructuredMergeResult, TsugiError> {
+    let mut tools = single_turn_merge_tools();
+    tools.extend(read_only_tool_specs());
+
+    let budgets = resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), config);
+    let mut conversation = vec![ToolTurnMessage::User(user_prompt.to_string())];
+
+    for _turn in 0..MAX_MERGE_TOOL_TURNS {
+        let payload = build_tool_request_payload(
+            endpoint,
+            system_prompt,
+            &conversation,
+            &tools,
+            ToolChoiceMode::Auto,
+            max_tokens,
+        );
+        let val = send_protocol_json(endpoint, &payload, config)?;
+        let resp = parse_tool_turn_response(endpoint.protocol, &val)?;
+
+        if let Some(submit_call) = resp
+            .tool_calls
+            .iter()
+            .find(|c| c.name == "submit_merge_resolution")
+        {
+            return serde_json::from_value::<StructuredMergeResult>(submit_call.arguments.clone())
+                .map_err(|e| {
+                    TsugiError::InferenceError(format!(
+                        "Invalid `submit_merge_resolution` arguments: {e}"
+                    ))
+                });
+        }
+
+        if !resp.tool_calls.is_empty() {
+            conversation.push(ToolTurnMessage::Assistant {
+                text: resp.text.clone(),
+                tool_calls: resp.tool_calls.clone(),
+            });
+            for tc in &resp.tool_calls {
+                let (content, is_error) = if is_read_only_tool_name(&tc.name) {
+                    match tool_call_to_read_only_tool(tc) {
+                        Ok(ro_call) => crate::read_tools::execute_read_only_tool(
+                            repo_path,
+                            &ro_call,
+                            budgets.inspect_char_limit,
+                        ),
+                        Err(e) => (e.to_string(), true),
+                    }
+                } else {
+                    (
+                        format!(
+                            "Unsupported tool `{}` in merge synthesis; call read-only tools or `submit_merge_resolution`",
+                            tc.name
+                        ),
+                        true,
+                    )
+                };
+                conversation.push(ToolTurnMessage::ToolResult {
+                    tool_call_id: tc.id.clone(),
+                    tool_name: tc.name.clone(),
+                    content,
+                    is_error,
+                });
+            }
+            continue;
+        }
+
+        if let Some(ref text) = resp.text {
+            if let Some(fallback_call) = try_parse_text_tool_call(text) {
+                if fallback_call.name == "submit_merge_resolution" {
+                    return serde_json::from_value::<StructuredMergeResult>(
+                        fallback_call.arguments,
+                    )
+                    .map_err(|e| {
+                        TsugiError::InferenceError(format!(
+                            "Invalid `submit_merge_resolution` arguments: {e}"
+                        ))
+                    });
+                }
+                if is_read_only_tool_name(&fallback_call.name) {
+                    let (content, is_error) = match tool_call_to_read_only_tool(&fallback_call) {
+                        Ok(ro_call) => crate::read_tools::execute_read_only_tool(
+                            repo_path,
+                            &ro_call,
+                            budgets.inspect_char_limit,
+                        ),
+                        Err(e) => (e.to_string(), true),
+                    };
+                    conversation.push(ToolTurnMessage::Assistant {
+                        text: resp.text.clone(),
+                        tool_calls: vec![fallback_call.clone()],
+                    });
+                    conversation.push(ToolTurnMessage::ToolResult {
+                        tool_call_id: fallback_call.id,
+                        tool_name: fallback_call.name,
+                        content,
+                        is_error,
+                    });
+                    continue;
+                }
+            }
+            return parse_structured_merge_text(text);
+        }
+
+        return Err(TsugiError::InferenceError(
+            "Escalated merge synthesis returned neither tool_calls nor text".into(),
+        ));
+    }
+
+    // Final forced submission turn after MAX_MERGE_TOOL_TURNS tool turns
+    let final_tools = single_turn_merge_tools();
+    let final_payload = build_tool_request_payload(
+        endpoint,
+        system_prompt,
+        &conversation,
+        &final_tools,
+        ToolChoiceMode::Required,
+        max_tokens,
+    );
+    let val = send_protocol_json(endpoint, &final_payload, config)?;
+    let resp = parse_tool_turn_response(endpoint.protocol, &val)?;
+
+    if let Some(call) = resp
+        .tool_calls
+        .iter()
+        .find(|c| c.name == "submit_merge_resolution")
+        .or_else(|| resp.tool_calls.first())
+    {
+        return serde_json::from_value::<StructuredMergeResult>(call.arguments.clone()).map_err(
+            |e| {
+                TsugiError::InferenceError(format!(
+                    "Invalid `submit_merge_resolution` arguments: {e}"
+                ))
+            },
+        );
+    }
+
+    if let Some(ref text) = resp.text {
+        return parse_structured_merge_text(text);
+    }
+
+    Err(TsugiError::InferenceError(
+        "Escalated merge synthesis failed to submit final resolution after tool turns".into(),
     ))
 }
 
@@ -2252,5 +2594,477 @@ mod tests {
             "expected prompt bounded by endpoint.context_tokens=4096, got {} chars",
             sent_user_prompt.len()
         );
+    }
+
+    #[test]
+    fn test_read_only_tool_schemas_gemini_compatible() {
+        let specs = read_only_tool_specs();
+        let names: Vec<&str> = specs.iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "read_file",
+                "search_code",
+                "git_show_commit",
+                "list_all_conflicts"
+            ]
+        );
+
+        let ep = EscalatedEndpoint {
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            protocol: BackendProtocol::Gemini,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        let all_planning = agent_planning_tools(true);
+        let payload = build_tool_request_payload(
+            &ep,
+            ESCALATED_AGENT_SYSTEM_PROMPT,
+            &[ToolTurnMessage::User("check repo".to_string())],
+            &all_planning,
+            ToolChoiceMode::Required,
+            1024,
+        );
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("additionalProperties"));
+        assert!(!serialized.contains("$ref"));
+        assert!(!serialized.contains("oneOf"));
+        assert!(!serialized.contains("anyOf"));
+        assert!(!serialized.contains("allOf"));
+
+        let decl_names: Vec<&str> = payload["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        for expected in [
+            "read_file",
+            "search_code",
+            "git_show_commit",
+            "list_all_conflicts",
+            "git_inspect",
+            "propose_plan",
+        ] {
+            assert!(
+                decl_names.contains(&expected),
+                "missing Gemini declaration `{expected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_mixed_parallel_tool_calls_prioritize_read_only_tools_up_to_five() {
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Checking code before planning",
+                    "tool_calls": [
+                        {
+                            "id": "tc0",
+                            "type": "function",
+                            "function": {
+                                "name": "git_inspect",
+                                "arguments": "{\"cmds\":[\"git status\"]}"
+                            }
+                        },
+                        {
+                            "id": "tc1",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"src/a.rs\",\"start\":1,\"end\":20}"
+                            }
+                        },
+                        {
+                            "id": "tc2",
+                            "type": "function",
+                            "function": {
+                                "name": "search_code",
+                                "arguments": "{\"query\":\"foo\"}"
+                            }
+                        },
+                        {
+                            "id": "tc3",
+                            "type": "function",
+                            "function": {
+                                "name": "git_show_commit",
+                                "arguments": "{\"sha\":\"HEAD\"}"
+                            }
+                        },
+                        {
+                            "id": "tc4",
+                            "type": "function",
+                            "function": {
+                                "name": "list_all_conflicts",
+                                "arguments": "{}"
+                            }
+                        },
+                        {
+                            "id": "tc5",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"src/b.rs\"}"
+                            }
+                        },
+                        {
+                            "id": "tc6",
+                            "type": "function",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": "{\"path\":\"src/c.rs\"}"
+                            }
+                        },
+                        {
+                            "id": "tc7",
+                            "type": "function",
+                            "function": {
+                                "name": "propose_plan",
+                                "arguments": "{\"root_cause\":\"x\",\"risk_tier\":\"READ_ONLY\",\"execution_steps\":[{\"cmd\":\"git status\",\"explanation\":\"s\"}],\"rollback_cmd\":\"none\"}"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+
+        let (url, _handle) = spawn_mock_http_server(vec![resp]);
+        let cfg = TsugiConfig::default();
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let state = sample_state(1);
+
+        let decision =
+            query_agent_step_native(&ep, &state, "inspect", &[], &[], None, true, &cfg).unwrap();
+        match decision {
+            AgentDecision::ReadOnlyTools { thought, calls } => {
+                assert_eq!(thought, "Checking code before planning");
+                assert_eq!(calls.len(), 5);
+                assert_eq!(
+                    calls[0],
+                    ReadOnlyToolCall::ReadFile {
+                        path: "src/a.rs".to_string(),
+                        start: Some(1),
+                        end: Some(20),
+                    }
+                );
+                assert_eq!(
+                    calls[1],
+                    ReadOnlyToolCall::SearchCode {
+                        query: "foo".to_string(),
+                        path: None,
+                    }
+                );
+                assert_eq!(
+                    calls[2],
+                    ReadOnlyToolCall::GitShowCommit {
+                        sha: "HEAD".to_string(),
+                        path: None,
+                    }
+                );
+                assert_eq!(calls[3], ReadOnlyToolCall::ListAllConflicts);
+                assert_eq!(
+                    calls[4],
+                    ReadOnlyToolCall::ReadFile {
+                        path: "src/b.rs".to_string(),
+                        start: None,
+                        end: None,
+                    }
+                );
+            }
+            other => panic!("Expected ReadOnlyTools, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_agent_step_text_tool_call_fallback() {
+        let resp_ro_text = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"name\": \"search_code\", \"arguments\": {\"query\": \"helper_fn\", \"path\": \"src\"}}"
+                }
+            }]
+        });
+        let resp_inspect_text = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Let me inspect:\n{\"tool\": \"git_inspect\", \"input\": {\"thought\": \"check log\", \"cmds\": [\"git log -n 3\"]}}"
+                }
+            }]
+        });
+
+        let (url, _handle) = spawn_mock_http_server(vec![resp_ro_text, resp_inspect_text]);
+        let cfg = TsugiConfig::default();
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "qwen2.5-coder:14b".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let state = sample_state(1);
+
+        let d1 =
+            query_agent_step_native(&ep, &state, "check", &[], &[], None, true, &cfg).unwrap();
+        match d1 {
+            AgentDecision::ReadOnlyTools { calls, .. } => {
+                assert_eq!(
+                    calls,
+                    vec![ReadOnlyToolCall::SearchCode {
+                        query: "helper_fn".to_string(),
+                        path: Some("src".to_string()),
+                    }]
+                );
+            }
+            other => panic!("Expected ReadOnlyTools, got {other:?}"),
+        }
+
+        let d2 =
+            query_agent_step_native(&ep, &state, "check", &[], &[], None, true, &cfg).unwrap();
+        match d2 {
+            AgentDecision::Inspect { thought, cmds } => {
+                assert_eq!(thought, "check log");
+                assert_eq!(cmds, vec!["git log -n 3"]);
+            }
+            other => panic!("Expected Inspect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_repair_tool_call_all_new_and_legacy_tools() {
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "1".into(),
+                name: "read_repo_file".into(),
+                arguments: json!({"path": "src/a.rs", "start_line": 2, "end_line": 10}),
+            })
+            .unwrap(),
+            RepairToolAction::ReadRepoFile {
+                path: "src/a.rs".into(),
+                start_line: Some(2),
+                end_line: Some(10),
+            }
+        );
+
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "2".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "Cargo.lock", "start": 1, "end": 50}),
+            })
+            .unwrap(),
+            RepairToolAction::ReadFile {
+                path: "Cargo.lock".into(),
+                start: Some(1),
+                end: Some(50),
+            }
+        );
+
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "3".into(),
+                name: "search_code".into(),
+                arguments: json!({"query": "compute_v2", "path": "src"}),
+            })
+            .unwrap(),
+            RepairToolAction::SearchCode {
+                query: "compute_v2".into(),
+                path: Some("src".into()),
+            }
+        );
+
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "4".into(),
+                name: "git_show_commit".into(),
+                arguments: json!({"sha": "HEAD~1", "path": "src/lib.rs"}),
+            })
+            .unwrap(),
+            RepairToolAction::GitShowCommit {
+                sha: "HEAD~1".into(),
+                path: Some("src/lib.rs".into()),
+            }
+        );
+
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "5".into(),
+                name: "list_all_conflicts".into(),
+                arguments: json!({}),
+            })
+            .unwrap(),
+            RepairToolAction::ListAllConflicts
+        );
+
+        let repair_names: Vec<&str> = repair_tool_specs().iter().map(|s| s.name).collect();
+        for expected in [
+            "read_repo_file",
+            "read_file",
+            "search_code",
+            "git_show_commit",
+            "list_all_conflicts",
+            "git_inspect",
+            "write_repo_file",
+            "patch_repo_file",
+            "finish_repair",
+        ] {
+            assert!(repair_names.contains(&expected));
+        }
+    }
+
+    #[test]
+    fn test_structured_merge_synthesis_with_tools_multi_turn_and_forced_final() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/helper.rs"),
+            "pub fn helper_sig(x: i32, y: i32) -> i32 { x + y }\n",
+        )
+        .unwrap();
+
+        // Case 1: Model reads `src/helper.rs` via read_file, then submits final resolution
+        let turn1 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_r1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": "{\"path\":\"src/helper.rs\",\"start\":1,\"end\":10}"
+                        }
+                    }]
+                }
+            }]
+        });
+        let turn2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_submit",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_merge_resolution",
+                            "arguments": "{\"rationale\":\"Matched helper_sig arity\",\"resolved_code\":\"helper_sig(1, 2)\",\"confidence\":0.96}"
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let (url, handle) = spawn_mock_http_server(vec![turn1, turn2]);
+        let cfg = TsugiConfig::default();
+        let ep = EscalatedEndpoint {
+            base_url: url,
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+
+        let res = query_structured_merge_synthesis_with_tools(
+            root, &ep, "sys", "resolve", 4096, &cfg,
+        )
+        .unwrap();
+        assert_eq!(res.resolved_code, "helper_sig(1, 2)");
+        assert_eq!(res.rationale, "Matched helper_sig arity");
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        // Turn 2 includes tool output from executing `read_file` on `src/helper.rs`
+        let messages = reqs[1].body["messages"].as_array().unwrap();
+        let tool_msg = messages
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool result message");
+        assert!(tool_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("pub fn helper_sig(x: i32, y: i32) -> i32"));
+
+        // Case 2: 6 read-only tool turns trigger forced final `submit_merge_resolution` turn (7 total)
+        let mut many_turns: Vec<Value> = (0..6)
+            .map(|i| {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": format!("call_loop_{i}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "search_code",
+                                    "arguments": "{\"query\":\"helper_sig\"}"
+                                }
+                            }]
+                        }
+                    }]
+                })
+            })
+            .collect();
+        many_turns.push(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_forced",
+                        "type": "function",
+                        "function": {
+                            "name": "submit_merge_resolution",
+                            "arguments": "{\"rationale\":\"Forced final turn\",\"resolved_code\":\"helper_sig(3, 4)\"}"
+                        }
+                    }]
+                }
+            }]
+        }));
+
+        let (url2, handle2) = spawn_mock_http_server(many_turns);
+        let ep2 = EscalatedEndpoint {
+            base_url: url2,
+            ..ep
+        };
+        let res2 = query_structured_merge_synthesis_with_tools(
+            root, &ep2, "sys", "resolve", 4096, &cfg,
+        )
+        .unwrap();
+        assert_eq!(res2.resolved_code, "helper_sig(3, 4)");
+        let reqs2 = handle2.join().unwrap();
+        assert_eq!(reqs2.len(), 7);
+        assert_eq!(reqs2[6].body["tool_choice"], "required");
+        assert_eq!(reqs2[6].body["tools"].as_array().unwrap().len(), 1);
     }
 }
