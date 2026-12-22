@@ -4,7 +4,10 @@
 //! Uses a fast Tier-0 static catalog for common commands (<0.1ms, zero RAM)
 //! and falls back to the local SLM for complex contextual commands.
 
-use crate::types::{EscalationTaskKind, InferenceRoute, RepoState, TsugiConfig, TsugiError};
+use crate::types::{
+    EscalationTaskKind, InferenceRoute, RepoState, TsugiConfig, TsugiError,
+    resolve_inference_budgets,
+};
 
 /// Query a static explanation for a known Git command.
 pub fn explain_command_static(cmd: &str) -> Option<&'static str> {
@@ -144,6 +147,26 @@ pub fn explain_command_static(cmd: &str) -> Option<&'static str> {
 
 const EXPLAIN_SYSTEM_PROMPT: &str = "You are tsugi, an expert Git diagnostic and explanation engine. Provide clear, accurate, and contextual explanations of Git commands and strategies.";
 
+fn build_explain_user_prompt(
+    cmd: &str,
+    state: Option<&RepoState>,
+    fact_sheet_limit: usize,
+    use_expanded: bool,
+) -> String {
+    if let Some(s) = state {
+        let fact_sheet = if use_expanded {
+            s.to_fact_sheet_expanded(fact_sheet_limit)
+        } else {
+            s.to_fact_sheet_bounded(fact_sheet_limit)
+        };
+        format!(
+            "{fact_sheet}\n\nExplain what this command does and its risk in this repository: `{cmd}`"
+        )
+    } else {
+        format!("Explain what this command does and what is the risk: `{cmd}`")
+    }
+}
+
 /// Explain a Git command, with contextual repository awareness and LLM fallback.
 pub fn explain_command(
     cmd: &str,
@@ -169,21 +192,19 @@ pub fn explain_command(
             config,
         ) {
             InferenceRoute::Escalated(endpoint) => {
-                let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
-                let user_prompt = if let Some(s) = state {
-                    format!(
-                        "{}\n\nExplain what this command does and its risk in this repository: `{}`",
-                        s.to_fact_sheet_expanded(fact_sheet_budget),
-                        cmd
-                    )
-                } else {
-                    format!("Explain what this command does and what is the risk: `{cmd}`")
-                };
+                let route = InferenceRoute::Escalated(endpoint.clone());
+                let budgets = resolve_inference_budgets(&route, config);
+                let user_prompt = build_explain_user_prompt(
+                    cmd,
+                    state,
+                    budgets.explain_fact_sheet_char_limit,
+                    budgets.use_expanded_fact_sheet,
+                );
                 match crate::backend_client::query_plain_completion(
                     &endpoint,
                     EXPLAIN_SYSTEM_PROMPT,
                     &user_prompt,
-                    endpoint.generation_tokens,
+                    budgets.explain_generation_tokens,
                     config,
                 ) {
                     Ok(answer) if !answer.trim().is_empty() => {
@@ -193,17 +214,14 @@ pub fn explain_command(
                         if config.escalation_fallback_to_local
                             && crate::engine::is_local_1_5b_ready(config)
                         {
-                            let compact_prompt = if let Some(s) = state {
-                                format!(
-                                    "{}\n\nExplain what this command does and its risk in this repository: `{}`",
-                                    s.to_fact_sheet_bounded(2000),
-                                    cmd
-                                )
-                            } else {
-                                format!(
-                                    "Explain what this command does and what is the risk: `{cmd}`"
-                                )
-                            };
+                            let local_budgets =
+                                resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+                            let compact_prompt = build_explain_user_prompt(
+                                cmd,
+                                state,
+                                local_budgets.explain_fact_sheet_char_limit,
+                                local_budgets.use_expanded_fact_sheet,
+                            );
                             let chatml = crate::engine::format_chatml_prompt(
                                 EXPLAIN_SYSTEM_PROMPT,
                                 &compact_prompt,
@@ -211,7 +229,7 @@ pub fn explain_command(
                             if let Ok((answer, _)) = crate::engine::query_local_1_5b_with_messages(
                                 &chatml,
                                 None,
-                                256,
+                                local_budgets.explain_generation_tokens,
                                 config,
                             ) && !answer.trim().is_empty()
                             {
@@ -222,20 +240,21 @@ pub fn explain_command(
                 }
             }
             InferenceRoute::Local1_5B => {
-                let user_prompt = if let Some(s) = state {
-                    format!(
-                        "{}\n\nExplain what this command does and its risk in this repository: `{}`",
-                        s.to_fact_sheet_bounded(2000),
-                        cmd
-                    )
-                } else {
-                    format!("Explain what this command does and what is the risk: `{cmd}`")
-                };
+                let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+                let user_prompt = build_explain_user_prompt(
+                    cmd,
+                    state,
+                    budgets.explain_fact_sheet_char_limit,
+                    budgets.use_expanded_fact_sheet,
+                );
                 let chatml =
                     crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
-                if let Ok((answer, _)) =
-                    crate::engine::query_local_1_5b_with_messages(&chatml, None, 256, config)
-                    && !answer.trim().is_empty()
+                if let Ok((answer, _)) = crate::engine::query_local_1_5b_with_messages(
+                    &chatml,
+                    None,
+                    budgets.explain_generation_tokens,
+                    config,
+                ) && !answer.trim().is_empty()
                 {
                     return Ok(answer.trim().to_string());
                 }
@@ -280,5 +299,130 @@ mod tests {
         let config = TsugiConfig::default();
         let res = explain_command("git custom-tool --flag", None, &config).unwrap();
         assert!(res.contains("custom-tool"));
+    }
+
+    #[test]
+    fn test_explain_command_dynamic_budgets_local_vs_stronger_local_vs_escalated() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            while captured.len() < 3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                if request_line.trim().is_empty() {
+                    // Ignore bare TCP readiness probes from `is_llama_server_running`.
+                    continue;
+                }
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let idx = captured.len();
+                let resp_body = if idx < 2 {
+                    captured.push((
+                        val["prompt"].as_str().unwrap_or("").to_string(),
+                        val["n_predict"].as_u64().unwrap_or(0),
+                    ));
+                    serde_json::json!({ "content": "Local explanation" }).to_string()
+                } else {
+                    captured.push((
+                        val["messages"][1]["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string(),
+                        val["max_tokens"].as_u64().unwrap_or(0),
+                    ));
+                    serde_json::json!({
+                        "choices": [{
+                            "message": { "content": "Escalated explanation" }
+                        }]
+                    })
+                    .to_string()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        let mut state = crate::engine::empty_probe_state();
+        for i in 0..6 {
+            let raw_lines: Vec<String> = (0..30)
+                .map(|l| format!("conflict_{i}_line_{l}_{}", "E".repeat(80)))
+                .collect();
+            state.conflicts.push(crate::types::ConflictEntry {
+                path: format!("src/mod_{i}.rs"),
+                conflict_type: crate::types::ConflictType::BothModified,
+                primary_hunk: Some(crate::types::ConflictHunk {
+                    file_path: format!("src/mod_{i}.rs"),
+                    ours_branch: "HEAD".to_string(),
+                    theirs_branch: "feat".to_string(),
+                    ours_content: vec![],
+                    theirs_content: vec![],
+                    raw_lines,
+                    total_lines: 30,
+                }),
+                hunks: vec![],
+            });
+        }
+
+        // 1. Default 1.5B (2048 ctx): 2000 char fact sheet + 256 tokens
+        let cfg_default = TsugiConfig {
+            llama_server_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
+        let out1 = explain_command("git custom-cmd --check", Some(&state), &cfg_default).unwrap();
+        assert_eq!(out1, "Local explanation");
+
+        // 2. Stronger local (16384 ctx, 768 gen): expanded 16000 char fact sheet + 768 tokens
+        let cfg_strong = TsugiConfig {
+            llama_server_url: Some(format!("http://{addr}")),
+            max_context_tokens: 16384,
+            max_generation_tokens: 768,
+            ..Default::default()
+        };
+        let out2 = explain_command("git custom-cmd --check", Some(&state), &cfg_strong).unwrap();
+        assert_eq!(out2, "Local explanation");
+
+        // 3. Escalated endpoint: expanded fact sheet + escalated generation tokens
+        let cfg_esc = TsugiConfig {
+            openai_api_base: Some(format!("http://{addr}/v1")),
+            escalated_context_tokens: 32768,
+            escalated_generation_tokens: 2048,
+            ..Default::default()
+        };
+        let out3 = explain_command("git custom-cmd --check", Some(&state), &cfg_esc).unwrap();
+        assert_eq!(out3, "Escalated explanation");
+
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].1, 256);
+        assert!(captured[0].0.chars().count() < 2600);
+        assert_eq!(captured[1].1, 768);
+        assert!(captured[1].0.chars().count() > 8000);
+        assert_eq!(captured[2].1, 2048);
+        assert!(captured[2].0.chars().count() > 12_000);
     }
 }

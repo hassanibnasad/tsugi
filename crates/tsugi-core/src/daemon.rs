@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::config_dir;
 use crate::engine::{find_llama_server_with_config, select_model_tier};
-use crate::types::{ModelTier, TsugiConfig, TsugiError};
+use crate::types::{resolve_inference_budgets, InferenceRoute, ModelTier, TsugiConfig, TsugiError};
 
 /// Persisted state of the active local `llama-server` daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +28,13 @@ pub struct DaemonState {
     pub tier: ModelTier,
     pub started_at_unix: u64,
     pub last_active_unix: u64,
+    #[serde(default)]
+    pub ctx_size: Option<usize>,
+}
+
+fn daemon_state_matches(state: &DaemonState, model_path: &Path, ctx_size: usize) -> bool {
+    let ctx_matches = state.ctx_size.map_or(ctx_size == 2048, |c| c == ctx_size);
+    state.model_path == model_path && ctx_matches
 }
 
 /// Live status summary returned by `daemon_status()`.
@@ -316,11 +323,12 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
     let Some(model_path) = resolve_model_for_tier(config, desired_tier) else {
         return Ok(None);
     };
+    let ctx_size = resolve_inference_budgets(&InferenceRoute::Local1_5B, config).context_tokens;
 
-    // Fast path: healthy daemon already matches desired model
+    // Fast path: healthy daemon already matches desired model and context size
     if let Some(state) = read_daemon_state() {
         let (tcp_open, healthy) = probe_server_health(state.port);
-        if tcp_open && healthy && state.model_path == model_path {
+        if tcp_open && healthy && daemon_state_matches(&state, &model_path, ctx_size) {
             touch_daemon_activity();
             return Ok(Some(format!("http://127.0.0.1:{}", state.port)));
         }
@@ -333,13 +341,13 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
     if let Some(state) = read_daemon_state() {
         let (tcp_open, healthy) = probe_server_health(state.port);
         if tcp_open && healthy {
-            if state.model_path == model_path {
+            if daemon_state_matches(&state, &model_path, ctx_size) {
                 touch_daemon_activity();
                 return Ok(Some(format!("http://127.0.0.1:{}", state.port)));
             }
-            // Memory tier shifted -> recycle daemon with appropriate model
+            // Memory tier or context size shifted -> recycle daemon with updated config
             info!(
-                "Recycling daemon due to model tier change ({:?})",
+                "Recycling daemon due to model tier or context size change (tier={:?}, ctx={ctx_size})",
                 desired_tier
             );
             terminate_pid(state.pid);
@@ -360,7 +368,6 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
     let port = pick_available_port(config.daemon_port);
     let caps = detect_server_capabilities(&server_bin);
     let threads = config.n_threads.max(1);
-    let ctx_size = config.max_context_tokens.max(2048);
 
     let mut cmd = Command::new(&server_bin);
     cmd.arg("-m")
@@ -434,6 +441,7 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
         tier: desired_tier,
         started_at_unix: now,
         last_active_unix: now,
+        ctx_size: Some(ctx_size),
     };
     write_daemon_state(&state)?;
 
@@ -555,12 +563,63 @@ mod tests {
             tier: ModelTier::Primary,
             started_at_unix: 1000,
             last_active_unix: 1050,
+            ctx_size: Some(8192),
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: DaemonState = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.pid, 4242);
         assert_eq!(parsed.port, 8089);
         assert_eq!(parsed.tier, ModelTier::Primary);
+        assert_eq!(parsed.ctx_size, Some(8192));
+    }
+
+    #[test]
+    fn test_daemon_state_serde_backwards_compatibility_missing_ctx_size() {
+        let legacy_json = r#"{
+            "pid": 1234,
+            "port": 8089,
+            "model_path": "tsugi-1.5b.gguf",
+            "tier": "Primary",
+            "started_at_unix": 100,
+            "last_active_unix": 200
+        }"#;
+        let parsed: DaemonState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.pid, 1234);
+        assert_eq!(parsed.ctx_size, None);
+    }
+
+    #[test]
+    fn test_daemon_state_context_mismatch_detection() {
+        let model = PathBuf::from("model.gguf");
+        let other_model = PathBuf::from("other.gguf");
+
+        let legacy_state = DaemonState {
+            pid: 1,
+            port: 8089,
+            model_path: model.clone(),
+            tier: ModelTier::Primary,
+            started_at_unix: 1,
+            last_active_unix: 1,
+            ctx_size: None,
+        };
+        // Legacy daemon.json without ctx_size matches default 2048, mismatches higher ctx
+        assert!(daemon_state_matches(&legacy_state, &model, 2048));
+        assert!(!daemon_state_matches(&legacy_state, &model, 8192));
+        assert!(!daemon_state_matches(&legacy_state, &other_model, 2048));
+
+        let ctx_state = DaemonState {
+            ctx_size: Some(2048),
+            ..legacy_state.clone()
+        };
+        assert!(daemon_state_matches(&ctx_state, &model, 2048));
+        assert!(!daemon_state_matches(&ctx_state, &model, 16384));
+
+        let large_ctx_state = DaemonState {
+            ctx_size: Some(16384),
+            ..legacy_state
+        };
+        assert!(daemon_state_matches(&large_ctx_state, &model, 16384));
+        assert!(!daemon_state_matches(&large_ctx_state, &model, 2048));
     }
 
     #[test]

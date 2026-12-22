@@ -36,7 +36,7 @@ use crate::types::{
     AgentDecision, AgentObservation, BackendProtocol, ChangedFile, ClarificationContext,
     EscalatedEndpoint, EscalationTaskKind, ExecutionStep, InferenceRoute, ModelTier, PlanSource,
     ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
-    TsugiConfig, TsugiError,
+    TsugiConfig, TsugiError, resolve_inference_budgets,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -570,8 +570,13 @@ pub fn resolve_with_llm_full_context(
         state,
         config,
     ) {
-        let fact_sheet_budget = endpoint.context_tokens.clamp(4_096, 128_000);
-        let fact_sheet = state.to_fact_sheet_expanded(fact_sheet_budget);
+        let route = InferenceRoute::Escalated(endpoint.clone());
+        let budgets = resolve_inference_budgets(&route, config);
+        let fact_sheet = if budgets.use_expanded_fact_sheet {
+            state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit)
+        } else {
+            state.to_fact_sheet_bounded(budgets.fact_sheet_char_limit)
+        };
         let (system_prompt, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
             &fact_sheet,
             user_intent,
@@ -579,14 +584,14 @@ pub fn resolve_with_llm_full_context(
             session_history,
             clarification,
             config.use_few_shot_examples,
-            10,
-            16,
+            budgets.history_limit,
+            budgets.observation_limit,
         );
         match crate::backend_client::query_plain_completion(
             &endpoint,
             &system_prompt,
             &user_prompt,
-            endpoint.generation_tokens,
+            budgets.plan_generation_tokens,
             config,
         ) {
             Ok(raw_output) => {
@@ -623,15 +628,22 @@ fn resolve_with_llm_full_context_local(
     clarification: Option<&ClarificationContext>,
     config: &TsugiConfig,
 ) -> Result<ResolutionPlan, TsugiError> {
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
     // Step 1: Construct bounded prompt aligned with training schema
-    let fact_sheet = state.to_fact_sheet_bounded(4500);
-    let (system_prompt, user_prompt) = build_prompt_parts_with_clarification(
+    let fact_sheet = if budgets.use_expanded_fact_sheet {
+        state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit)
+    } else {
+        state.to_fact_sheet_bounded(budgets.fact_sheet_char_limit)
+    };
+    let (system_prompt, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
         &fact_sheet,
         user_intent,
         observations,
         session_history,
         clarification,
         config.use_few_shot_examples,
+        budgets.history_limit,
+        budgets.observation_limit,
     );
     let chatml_prompt = format_chatml_prompt(&system_prompt, &user_prompt);
     debug!("Constructed prompt ({} chars)", chatml_prompt.len());
@@ -640,7 +652,7 @@ fn resolve_with_llm_full_context_local(
     let (raw_output, tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(("tsugi_plan.gbnf", TSUGI_PLAN_GBNF)),
-        config.max_generation_tokens.clamp(256, 384),
+        budgets.plan_generation_tokens,
         config,
     )?;
 
@@ -763,14 +775,21 @@ fn resolve_agent_step_local(
     allow_clarification: bool,
     config: &TsugiConfig,
 ) -> Result<AgentDecision, TsugiError> {
-    let fact_sheet = state.to_fact_sheet_bounded(4500);
-    let (_, user_prompt) = build_prompt_parts_with_clarification(
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+    let fact_sheet = if budgets.use_expanded_fact_sheet {
+        state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit)
+    } else {
+        state.to_fact_sheet_bounded(budgets.fact_sheet_char_limit)
+    };
+    let (_, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
         &fact_sheet,
         user_intent,
         observations,
         session_history,
         clarification,
         false,
+        budgets.history_limit,
+        budgets.observation_limit,
     );
     let system_prompt = if config.use_few_shot_examples {
         format!(
@@ -795,7 +814,7 @@ fn resolve_agent_step_local(
     let (raw_output, tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(grammar_spec),
-        config.max_generation_tokens.clamp(256, 384),
+        budgets.plan_generation_tokens,
         config,
     )?;
 
@@ -1106,12 +1125,13 @@ fn query_local_1_5b_with_tier(
         None => None,
     };
 
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
     let raw = invoke_llama_cli(
         model_path,
         chatml_prompt,
         grammar_path.as_deref(),
         max_tokens,
-        config.max_context_tokens.max(2048),
+        budgets.context_tokens,
         config.n_threads,
         config.prompt_lookup_decoding,
         Some(config),
@@ -2482,5 +2502,139 @@ Done!"#;
             "Expected ~32768-bounded prompt, got {} chars",
             msg_large.chars().count()
         );
+    }
+
+    #[test]
+    fn test_local_stronger_context_scales_budgets_while_default_1_5b_is_preserved() {
+        let plan_resp = serde_json::json!({
+            "content": r#"{"root_cause":"Big conflict","risk_tier":"MUTATING_SAFE","execution_steps":[{"cmd":"git status","explanation":"Check","requires_confirmation":false}],"rollback_cmd":"git status","confidence":0.9}"#
+        })
+        .to_string();
+        let step_resp = serde_json::json!({
+            "content": r#"{"action":"REPLY","thought":"ok","reply":"Checked."}"#
+        })
+        .to_string();
+
+        let (url, handle) = spawn_mock_http_server_with_bodies(vec![
+            (200, plan_resp.clone()),
+            (200, step_resp.clone()),
+            (200, plan_resp),
+            (200, step_resp),
+        ]);
+
+        let mut state = empty_probe_state();
+        for i in 0..8 {
+            let raw_lines: Vec<String> = (0..40)
+                .map(|l| format!("conflict_{i}_line_{l}_{}", "Q".repeat(90)))
+                .collect();
+            state.conflicts.push(crate::types::ConflictEntry {
+                path: format!("src/file_{i}.rs"),
+                conflict_type: crate::types::ConflictType::BothModified,
+                primary_hunk: Some(crate::types::ConflictHunk {
+                    file_path: format!("src/file_{i}.rs"),
+                    ours_branch: "HEAD".to_string(),
+                    theirs_branch: "feat".to_string(),
+                    ours_content: vec![],
+                    theirs_content: vec![],
+                    raw_lines,
+                    total_lines: 40,
+                }),
+                hunks: vec![],
+            });
+        }
+        let history: Vec<SessionTurn> = (0..8)
+            .map(|i| SessionTurn {
+                user_prompt: format!("hist_prompt_{i}"),
+                assistant_response: format!("hist_resp_{i}"),
+                executed: true,
+                commands_executed: vec![],
+                outcome_note: None,
+            })
+            .collect();
+        let observations: Vec<AgentObservation> = (0..12)
+            .map(|i| AgentObservation {
+                cmd: format!("git log -{i}"),
+                output: format!("obs_out_{i}"),
+            })
+            .collect();
+
+        // 1. Default 1.5B (2048 ctx, 512 gen, 4 steps): compact 4500/3/5/384 unchanged
+        let cfg_default = TsugiConfig {
+            llama_server_url: Some(url.clone()),
+            ..Default::default()
+        };
+        resolve_with_llm_full_context_local(
+            &state,
+            "resolve conflicts",
+            &observations,
+            &history,
+            None,
+            &cfg_default,
+        )
+        .expect("default local plan should succeed");
+        resolve_agent_step_local(
+            &state,
+            "resolve conflicts",
+            &observations,
+            &history,
+            None,
+            true,
+            &cfg_default,
+        )
+        .expect("default local step should succeed");
+
+        // 2. Stronger local (16384 ctx, 1024 gen): scaled fact sheet, 6 history, 10 obs, 1024 tokens
+        let cfg_strong = TsugiConfig {
+            llama_server_url: Some(url),
+            max_context_tokens: 16384,
+            max_generation_tokens: 1024,
+            ..Default::default()
+        };
+        resolve_with_llm_full_context_local(
+            &state,
+            "resolve conflicts",
+            &observations,
+            &history,
+            None,
+            &cfg_strong,
+        )
+        .expect("stronger local plan should succeed");
+        resolve_agent_step_local(
+            &state,
+            "resolve conflicts",
+            &observations,
+            &history,
+            None,
+            true,
+            &cfg_strong,
+        )
+        .expect("stronger local step should succeed");
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 4);
+
+        for idx in [0, 1] {
+            let p = reqs[idx].body["prompt"].as_str().unwrap();
+            assert_eq!(reqs[idx].body["n_predict"].as_u64().unwrap(), 384);
+            assert!(p.contains("hist_prompt_7"));
+            assert!(!p.contains("hist_prompt_4"));
+            assert!(p.contains("obs_out_11"));
+            assert!(!p.contains("obs_out_6"));
+            assert!(p.chars().count() < 8000);
+        }
+
+        for idx in [2, 3] {
+            let p = reqs[idx].body["prompt"].as_str().unwrap();
+            assert_eq!(reqs[idx].body["n_predict"].as_u64().unwrap(), 1024);
+            assert!(p.contains("hist_prompt_2"));
+            assert!(!p.contains("hist_prompt_1\n"));
+            assert!(p.contains("obs_out_2"));
+            assert!(!p.contains("obs_out_1\n"));
+            assert!(
+                p.chars().count() > 15_000,
+                "Stronger local (16384) must expand fact sheet beyond 4500 chars, got {}",
+                p.chars().count()
+            );
+        }
     }
 }

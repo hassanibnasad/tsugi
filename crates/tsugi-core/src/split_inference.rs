@@ -16,7 +16,7 @@ use crate::engine::{
 use crate::tier0_split::is_scratch_or_temp_file;
 use crate::types::{
     ChangedFile, EscalatedEndpoint, EscalationTaskKind, InferenceRoute, ProposedCommit,
-    SplitCommitPlan, TsugiConfig, TsugiError,
+    SplitCommitPlan, TsugiConfig, TsugiError, resolve_inference_budgets,
 };
 
 const TSUGI_SPLIT_GBNF: &str = include_str!("../../../grammars/tsugi_split.gbnf");
@@ -68,15 +68,21 @@ fn split_with_escalated_endpoint(
     endpoint: &EscalatedEndpoint,
     config: &TsugiConfig,
 ) -> Result<SplitCommitPlan, TsugiError> {
-    let prompt_budget = (endpoint.context_tokens.saturating_mul(7) / 8).clamp(4_096, 128_000);
-    let user_prompt = build_split_user_prompt_with_budget(files, 100, prompt_budget, 25);
+    let route = InferenceRoute::Escalated(endpoint.clone());
+    let budgets = resolve_inference_budgets(&route, config);
+    let user_prompt = build_split_user_prompt_with_budget(
+        files,
+        budgets.split_max_files,
+        budgets.split_prompt_char_limit,
+        budgets.split_preview_lines,
+    );
     debug!("Escalated split prompt ({} chars)", user_prompt.len());
 
     let raw_output = crate::backend_client::query_plain_completion(
         endpoint,
         SPLIT_SYSTEM_PROMPT,
         &user_prompt,
-        endpoint.generation_tokens,
+        budgets.split_generation_tokens,
         config,
     )?;
 
@@ -86,8 +92,12 @@ fn split_with_escalated_endpoint(
 
     let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
     if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
-        let retry_user_prompt =
-            build_split_user_prompt_with_budget(&missing_after_pass1, 100, prompt_budget, 25);
+        let retry_user_prompt = build_split_user_prompt_with_budget(
+            &missing_after_pass1,
+            budgets.split_max_files,
+            budgets.split_prompt_char_limit,
+            budgets.split_preview_lines,
+        );
         debug!(
             "Retrying escalated split inference for {} omitted non-scratch file(s)",
             missing_after_pass1.len()
@@ -96,7 +106,7 @@ fn split_with_escalated_endpoint(
             endpoint,
             SPLIT_SYSTEM_PROMPT,
             &retry_user_prompt,
-            endpoint.generation_tokens,
+            budgets.split_generation_tokens,
             config,
         ) && let Ok(mut retry_plan) = parse_split_json(&retry_raw)
         {
@@ -121,14 +131,20 @@ fn split_with_local_1_5b(
     files: &[ChangedFile],
     config: &TsugiConfig,
 ) -> Result<SplitCommitPlan, TsugiError> {
-    let user_prompt = build_split_user_prompt(files);
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+    let user_prompt = build_split_user_prompt_with_budget(
+        files,
+        budgets.split_max_files,
+        budgets.split_prompt_char_limit,
+        budgets.split_preview_lines,
+    );
     let chatml_prompt = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &user_prompt);
     debug!("Split prompt:\n{}", chatml_prompt);
 
     let (raw_output, _tier) = query_local_1_5b_with_messages(
         &chatml_prompt,
         Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
-        config.max_generation_tokens.max(768),
+        budgets.split_generation_tokens,
         config,
     )?;
 
@@ -141,7 +157,12 @@ fn split_with_local_1_5b(
     // messages to files missed due to output truncation or few-shot anchoring.
     let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
     if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
-        let retry_user_prompt = build_split_user_prompt(&missing_after_pass1);
+        let retry_user_prompt = build_split_user_prompt_with_budget(
+            &missing_after_pass1,
+            budgets.split_max_files,
+            budgets.split_prompt_char_limit,
+            budgets.split_preview_lines,
+        );
         let retry_chatml = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &retry_user_prompt);
         debug!(
             "Retrying split inference for {} omitted non-scratch file(s)",
@@ -150,7 +171,7 @@ fn split_with_local_1_5b(
         if let Ok((retry_raw, _)) = query_local_1_5b_with_messages(
             &retry_chatml,
             Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
-            config.max_generation_tokens.max(768),
+            budgets.split_generation_tokens,
             config,
         )
             && let Ok(mut retry_plan) = parse_split_json(&retry_raw) {
@@ -750,5 +771,100 @@ mod tests {
             32768 * 7 / 8,
             prompts[1].len()
         );
+    }
+
+    #[test]
+    fn test_split_with_local_1_5b_scales_for_stronger_local_vs_default() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let files: Vec<ChangedFile> = (0..45)
+            .map(|i| ChangedFile {
+                path: format!("src/mod_{i}.rs"),
+                status: FileDeltaStatus::Modified,
+                additions: 15,
+                deletions: 3,
+                diff_preview: (0..10)
+                    .map(|l| format!("+let v_{i}_{l} = \"{}\";", "B".repeat(60)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+            .collect();
+
+        let all_paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let split_resp = serde_json::json!({
+            "content": serde_json::json!({
+                "summary": "All modules",
+                "commits": [{
+                    "commit_type": "feat",
+                    "scope": "core",
+                    "message": "feat(core): update modules",
+                    "explanation": "Group module changes",
+                    "files": all_paths
+                }]
+            }).to_string()
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp_clone = split_resp.clone();
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                captured.push((
+                    val["prompt"].as_str().unwrap_or("").to_string(),
+                    val["n_predict"].as_u64().unwrap_or(0),
+                ));
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_clone.len(),
+                    resp_clone
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        // 1. Default 1.5B (2048 ctx): 30 files max, 3600 prompt limit, 768 n_predict
+        let cfg_default = TsugiConfig {
+            llama_server_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
+        split_with_local_1_5b(&files, &cfg_default).expect("default local split should succeed");
+
+        // 2. Stronger local (16384 ctx, 1536 gen): 60 files max, expanded prompt & n_predict=1536
+        let cfg_strong = TsugiConfig {
+            llama_server_url: Some(format!("http://{addr}")),
+            max_context_tokens: 16384,
+            max_generation_tokens: 1536,
+            ..Default::default()
+        };
+        split_with_local_1_5b(&files, &cfg_strong).expect("stronger local split should succeed");
+
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].1, 768);
+        assert!(!captured[0].0.contains("src/mod_40.rs"));
+        assert_eq!(captured[1].1, 1536);
+        assert!(captured[1].0.contains("src/mod_40.rs"));
+        assert!(captured[1].0.len() > captured[0].0.len() + 2000);
     }
 }
