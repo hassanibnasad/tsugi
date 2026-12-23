@@ -344,6 +344,191 @@ fn build_endpoint_url(endpoint: &EscalatedEndpoint) -> String {
     }
 }
 
+fn apply_protocol_auth_headers(
+    mut req: reqwest::blocking::RequestBuilder,
+    protocol: BackendProtocol,
+    api_key: Option<&str>,
+) -> reqwest::blocking::RequestBuilder {
+    match protocol {
+        BackendProtocol::OpenAiCompatible => {
+            if let Some(key) = api_key {
+                req = req.header("Authorization", format!("Bearer {key}"));
+            }
+        }
+        BackendProtocol::Anthropic => {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(key) = api_key {
+                req = req.header("x-api-key", key);
+            }
+        }
+        BackendProtocol::Gemini => {
+            if let Some(key) = api_key {
+                req = req.header("x-goog-api-key", key);
+            }
+        }
+    }
+    req
+}
+
+fn build_probe_url(endpoint: &EscalatedEndpoint) -> String {
+    let base = endpoint.base_url.trim().trim_end_matches('/');
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => {
+            let root = base.strip_suffix("/chat/completions").unwrap_or(base);
+            format!("{root}/models")
+        }
+        BackendProtocol::Anthropic => {
+            let root = base
+                .strip_suffix("/v1/messages")
+                .or_else(|| base.strip_suffix("/v1"))
+                .unwrap_or(base);
+            format!("{root}/v1/models")
+        }
+        BackendProtocol::Gemini => {
+            let root = base
+                .split("/models/")
+                .next()
+                .unwrap_or(base)
+                .trim_end_matches('/');
+            let root = root
+                .strip_suffix("/v1beta")
+                .or_else(|| root.strip_suffix("/v1"))
+                .unwrap_or(root);
+            format!("{root}/v1beta/models?pageSize=20")
+        }
+    }
+}
+
+/// Result of probing an escalated backend endpoint without leaking secrets.
+#[derive(Debug, Clone, Serialize)]
+pub struct EndpointProbeResult {
+    pub base_url: String,
+    pub probe_url: String,
+    pub protocol: BackendProtocol,
+    pub model: String,
+    pub reachable: bool,
+    pub auth_configured: bool,
+    pub model_listed: Option<bool>,
+    pub status_code: Option<u16>,
+    pub latency_ms: u128,
+    pub detail: String,
+}
+
+fn check_model_in_list_json(body: &str, model: &str) -> Option<bool> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let target = model.trim();
+    if let Some(items) = parsed.get("data").and_then(Value::as_array) {
+        return Some(items.iter().any(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == target)
+        }));
+    }
+    if let Some(items) = parsed.get("models").and_then(Value::as_array) {
+        return Some(items.iter().any(|item| {
+            item.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name == target || name == format!("models/{target}"))
+        }));
+    }
+    None
+}
+
+fn redact_secret_text(text: &str, secret: Option<&str>) -> String {
+    let clipped: String = text.trim().chars().take(240).collect();
+    match secret.filter(|s| !s.is_empty()) {
+        Some(key) => clipped.replace(key, "[REDACTED]"),
+        None => clipped,
+    }
+}
+
+/// Probe connectivity and authentication for the configured escalated endpoint.
+pub fn probe_escalated_endpoint(config: &TsugiConfig) -> Result<EndpointProbeResult, TsugiError> {
+    let endpoint = select_escalation_endpoint(config).ok_or_else(|| {
+        TsugiError::ConfigError(
+            "No escalation endpoint configured. Run `tsugi config set-escalation --preset ollama` (or openai/anthropic/gemini).".to_string(),
+        )
+    })?;
+    let probe_url = build_probe_url(&endpoint);
+    let api_key = resolve_api_key(config, &endpoint);
+    let auth_configured = api_key.is_some();
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| TsugiError::InferenceError(format!("Failed to build HTTP client: {e}")))?;
+
+    let req = apply_protocol_auth_headers(client.get(&probe_url), endpoint.protocol, api_key.as_deref());
+    let started = std::time::Instant::now();
+
+    match req.send() {
+        Ok(resp) => {
+            let latency_ms = started.elapsed().as_millis();
+            let status = resp.status();
+            let code = status.as_u16();
+            let body = resp.text().unwrap_or_default();
+            if status.is_success() {
+                let model_listed = check_model_in_list_json(&body, &endpoint.model);
+                let detail = match model_listed {
+                    Some(true) => format!("HTTP {code}; model '{}' listed by endpoint", endpoint.model),
+                    Some(false) => format!(
+                        "HTTP {code}; endpoint reachable, but model '{}' was not found in model list",
+                        endpoint.model
+                    ),
+                    None => format!("HTTP {code}; endpoint reachable"),
+                };
+                Ok(EndpointProbeResult {
+                    base_url: endpoint.base_url,
+                    probe_url,
+                    protocol: endpoint.protocol,
+                    model: endpoint.model,
+                    reachable: true,
+                    auth_configured,
+                    model_listed,
+                    status_code: Some(code),
+                    latency_ms,
+                    detail,
+                })
+            } else {
+                let snippet = redact_secret_text(&body, api_key.as_deref());
+                let detail = if snippet.is_empty() {
+                    format!("HTTP {code}")
+                } else {
+                    format!("HTTP {code}: {snippet}")
+                };
+                Ok(EndpointProbeResult {
+                    base_url: endpoint.base_url,
+                    probe_url,
+                    protocol: endpoint.protocol,
+                    model: endpoint.model,
+                    reachable: false,
+                    auth_configured,
+                    model_listed: None,
+                    status_code: Some(code),
+                    latency_ms,
+                    detail,
+                })
+            }
+        }
+        Err(err) => {
+            let latency_ms = started.elapsed().as_millis();
+            Ok(EndpointProbeResult {
+                base_url: endpoint.base_url,
+                probe_url,
+                protocol: endpoint.protocol,
+                model: endpoint.model,
+                reachable: false,
+                auth_configured,
+                model_listed: None,
+                status_code: None,
+                latency_ms,
+                detail: redact_secret_text(&err.to_string(), api_key.as_deref()),
+            })
+        }
+    }
+}
+
 fn send_protocol_json(
     endpoint: &EscalatedEndpoint,
     payload: &Value,
@@ -353,29 +538,14 @@ fn send_protocol_json(
     let url = build_endpoint_url(endpoint);
     let api_key = resolve_api_key(config, endpoint);
 
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .body(payload.to_string());
-
-    match endpoint.protocol {
-        BackendProtocol::OpenAiCompatible => {
-            if let Some(ref key) = api_key {
-                req = req.header("Authorization", format!("Bearer {key}"));
-            }
-        }
-        BackendProtocol::Anthropic => {
-            req = req.header("anthropic-version", "2023-06-01");
-            if let Some(ref key) = api_key {
-                req = req.header("x-api-key", key);
-            }
-        }
-        BackendProtocol::Gemini => {
-            if let Some(ref key) = api_key {
-                req = req.header("x-goog-api-key", key);
-            }
-        }
-    }
+    let req = apply_protocol_auth_headers(
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(payload.to_string()),
+        endpoint.protocol,
+        api_key.as_deref(),
+    );
 
     debug!("Sending {:?} request to {}", endpoint.protocol, url);
 
@@ -3066,5 +3236,90 @@ mod tests {
         assert_eq!(reqs2.len(), 7);
         assert_eq!(reqs2[6].body["tool_choice"], "required");
         assert_eq!(reqs2[6].body["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_probe_escalated_endpoint_unconfigured_returns_error() {
+        let cfg = TsugiConfig::default();
+        let err = probe_escalated_endpoint(&cfg).unwrap_err();
+        assert!(err.to_string().contains("set-escalation"));
+    }
+
+    #[test]
+    fn test_probe_escalated_endpoint_openai_models_and_redaction() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut auth = String::new();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+                if h.to_ascii_lowercase().starts_with("authorization:") {
+                    auth = h;
+                }
+            }
+            let body = r#"{"data":[{"id":"qwen2.5-coder:14b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            (req_line, auth)
+        });
+
+        let cfg = TsugiConfig {
+            merge_api_base: Some(format!("http://127.0.0.1:{port}/v1")),
+            merge_model: Some("qwen2.5-coder:14b".to_string()),
+            merge_api_key: Some("sk-probe-secret-42".to_string()),
+            ..Default::default()
+        };
+        let res = probe_escalated_endpoint(&cfg).unwrap();
+        let (req_line, auth) = server.join().unwrap();
+        assert!(req_line.starts_with("GET /v1/models "));
+        assert!(auth.contains("Bearer sk-probe-secret-42"));
+        assert!(res.reachable);
+        assert!(res.auth_configured);
+        assert_eq!(res.model_listed, Some(true));
+        assert!(!res.detail.contains("sk-probe-secret-42"));
+    }
+
+    #[test]
+    fn test_build_probe_url_all_protocols() {
+        let ep_oai = EscalatedEndpoint {
+            base_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+            model: "qwen2.5-coder:14b".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 4096,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        assert_eq!(build_probe_url(&ep_oai), "http://127.0.0.1:11434/v1/models");
+
+        let ep_ant = EscalatedEndpoint {
+            base_url: "https://api.anthropic.com".to_string(),
+            protocol: BackendProtocol::Anthropic,
+            ..ep_oai.clone()
+        };
+        assert_eq!(build_probe_url(&ep_ant), "https://api.anthropic.com/v1/models");
+
+        let ep_gem = EscalatedEndpoint {
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            protocol: BackendProtocol::Gemini,
+            ..ep_oai
+        };
+        assert_eq!(
+            build_probe_url(&ep_gem),
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=20"
+        );
     }
 }
