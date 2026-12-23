@@ -21,7 +21,7 @@
 ### Intended Use
 Tsugi is an enterprise-grade terminal Git assistant that autonomously diagnoses complex, stuck, or conflicting Git repository states (diverged branches, interrupted rebases, unmerged conflicts, detached HEADs) and generates verified, step-by-step resolution plans.
 
-### Four-Layer Safety Pipeline
+### Four-Layer Safety Pipeline (v0.3.0)
 ```
 [User Git Issue]
        │
@@ -30,16 +30,19 @@ Tsugi is an enterprise-grade terminal Git assistant that autonomously diagnoses 
                                            with hunks, stage blobs, worktrees & graph topology
        │
        ▼
-2. Tier-0 Fast-Path (<2ms) ──────────────► 80+ deterministic patterns (no LLM required)
+2. Tier-0 Fast-Path (<2ms) ──────────────► 80+ deterministic patterns + lockfile/whitespace/import
+                                           conflict handlers (no LLM required)
        │ (if unhandled)
        ▼
-3. CPU-Tuned Daemon (GBNF Grammars) ─────► Idle-timeout llama-server (mmap + KV prefix cache)
-                                           Bounded INSPECT -> RESOLVE_CONFLICT -> PLAN loop
+3. Hybrid Inference & Tools ─────────────► Local CPU-tuned llama-server (GBNF, 2048/4 defaults)
+                                           with optional escalation (Ollama / OpenAI / Anthropic / Gemini)
+                                           for semantic conflicts, multi-file merges & repair loops
+                                           using bounded read_file / search_code / git_show_commit tools
        │
        ▼
 4. Guardrail Policy & Safety Vault ──────► Blocks protected-branch rewrites, enforces --force-dangerous,
-                                           creates 3-parent shadow snapshot commit,
-                                           and executes with bounded recovery.
+                                           creates shadow + conflict-metadata snapshots,
+                                           batch-applies, verifies build/tests, and repairs (2–4x) or rolls back.
 ```
 
 ---

@@ -24,8 +24,10 @@ Uses libgit2 to inspect `.git/` state directories and produce a compact `RepoSta
 ### Layer 2: Tier-0 Fast-Path Engine (`tier0.rs`)
 Pattern-matches 80+ canonical Git scenarios deterministically in <2ms **without invoking the LLM**. Handles ~80-90% of common developer issues (detached HEADs, diverged remotes, unpushed tracking, submodules, fast-forwards, stashes, and cleanup) with zero memory overhead.
 
-### Layer 3: CPU-Tuned Idle-Timeout Daemon & Agentic Loop (`daemon.rs`, `engine.rs`)
-Runs an auto-managed, idle-timeout `llama-server` daemon locally via `mmap` (zero `mlock` memory starvation), physical CPU core thread auto-tuning (`sysinfo`), `q8_0` KV-cache quantization, and `cache_prompt` prefix reuse across turns — shutting down cleanly after 5 minutes of inactivity so idle RAM returns to 0 MB. Uses GBNF grammar constraints (`tsugi_agent_step.gbnf`, `tsugi_plan.gbnf`, `tsugi_split.gbnf`, `tsugi_merge.gbnf`) for bounded `INSPECT` -> `RESOLVE_CONFLICT` -> `PLAN` reasoning and falls back to `llama-cli` if needed.
+### Layer 3: CPU-Tuned Idle-Timeout Daemon, Hybrid Escalation & Read-Only Tools (`daemon.rs`, `engine.rs`, `backend_client.rs`, `read_tools.rs`)
+Runs an auto-managed, idle-timeout `llama-server` daemon locally via `mmap` (zero `mlock` memory starvation), physical CPU core thread auto-tuning (`sysinfo`), `q8_0` KV-cache quantization, and `cache_prompt` prefix reuse across turns — shutting down cleanly after 5 minutes of inactivity so idle RAM returns to 0 MB. Uses GBNF grammar constraints (`tsugi_agent_step.gbnf`, `tsugi_agent_step_post_clarify.gbnf`, `tsugi_plan.gbnf`, `tsugi_split.gbnf`, `tsugi_merge.gbnf`) for bounded `INSPECT` -> `RESOLVE_CONFLICT` -> `REPLY` -> `PLAN` reasoning and falls back to `llama-cli` if needed.
+
+For complex semantic conflicts, multi-file merges, and verification repairs, `tsugi` can optionally escalate to a stronger local or API model (`OpenAiCompatible`, `Anthropic`, `Gemini`) with native tool-calling (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`), dynamic context/step budgets, deterministic lockfile/whitespace/import-order pre-resolution, batch apply, auto-detected repo verification (`cargo check`, `package.json`, `pytest`, `go test`), and a bounded `2..=4` compile-error repair loop — keeping `SafetyVault` snapshots, guardrails, and user confirmations local.
 
 ### Layer 4: Guardrail + Snapshot + Ledger (`guardrail.rs`, `safety_vault.rs`, `ledger.rs`)
 - **Guardrail**: Hard-blocks force-push/force-delete on protected branches (`main`, `master`, `release/*` unless `allow_protected_branch_rewrite: true` is configured), rewrites feature-branch `--force` to `--force-with-lease`, blocks non-`git` execution, and requires `--yes --force-dangerous` before auto-confirming `MutatingDangerous` or `HistoryRewrite` plans.
@@ -78,6 +80,13 @@ tsugi status
 tsugi daemon status
 tsugi daemon stop
 
+# Optional: configure hybrid model escalation for semantic conflicts & repair (never pass raw keys on CLI)
+tsugi config set-escalation --preset ollama
+tsugi config set-escalation --preset anthropic --api-key-env ANTHROPIC_API_KEY
+tsugi config show
+tsugi config test
+tsugi config clear-escalation
+
 # Non-interactive automation (safe commands vs explicit dangerous opt-in)
 tsugi fix --yes "unstage temp.log"
 tsugi fix --yes --force-dangerous "reset hard HEAD~1"
@@ -113,6 +122,16 @@ The primary fine-tuned model ([hassanibnasad/tsugi-1.5b](https://huggingface.co/
 | [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) (fine-tuned) | `Q8_0` GGUF (`tsugi-1.5b-q8_0.gguf`) | ~1.65 GB | Default Primary (≥ 1.2 GB free RAM) |
 | Qwen2.5-Coder-1.5B-Instruct (`--stock`) | `Q4_K_M` | ~1.12 GB | Stock Primary fallback |
 | Qwen3-0.6B | `Q4_K_M` | ~397 MB | Low-memory fallback (< 1.2 GB free RAM) |
+
+## Phase 4: Real-Repo Conflict Mining & Build/Test Benchmark
+
+```bash
+# Mine real 2-parent conflicting merge commits (skips binaries, lockfile-only merges, and secrets)
+python training/mine_merge_conflicts.py --repo /path/to/repo --emit-sft-jsonl training/dataset/real_merge_sft.jsonl
+
+# Replay conflicts in ephemeral worktrees and score real build/test pass rate + zero data loss
+python training/eval_merge_bench.py --dataset training/dataset/tsugi_real_conflicts.jsonl --gate --min-verify-pass 80
+```
 
 ## Building
 
