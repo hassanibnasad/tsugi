@@ -49,11 +49,25 @@ def read_workspace_version(cargo_toml: Path) -> str:
     raise ValueError(f"Could not find [workspace.package].version in {cargo_toml}")
 
 
-def replace_workspace_version(cargo_toml: Path, new_version: str, dry_run: bool = False) -> Tuple[str, bool]:
-    """Update `[workspace.package].version` in `Cargo.toml`; return `(old_version, changed)`."""
-    raw = cargo_toml.read_text(encoding="utf-8")
+def _read_text_preserve_eol(path: Path) -> Tuple[str, str, bool]:
+    """Read UTF-8 text preserving exact line endings; return `(raw, newline, trailing_nl)`."""
+    with path.open("r", encoding="utf-8", newline="") as f:
+        raw = f.read()
     newline = "\r\n" if "\r\n" in raw else "\n"
     trailing_nl = raw.endswith(("\n", "\r\n"))
+    return raw, newline, trailing_nl
+
+
+def _write_text_preserve_eol(path: Path, lines: list, newline: str, trailing_nl: bool) -> None:
+    """Write lines with the exact line-ending sequence without OS newline translation."""
+    updated = newline.join(lines) + (newline if trailing_nl else "")
+    with path.open("w", encoding="utf-8", newline="") as f:
+        f.write(updated)
+
+
+def replace_workspace_version(cargo_toml: Path, new_version: str, dry_run: bool = False) -> Tuple[str, bool]:
+    """Update `[workspace.package].version` in `Cargo.toml`; return `(old_version, changed)`."""
+    raw, newline, trailing_nl = _read_text_preserve_eol(cargo_toml)
     lines = raw.splitlines()
 
     in_ws_pkg = False
@@ -81,8 +95,7 @@ def replace_workspace_version(cargo_toml: Path, new_version: str, dry_run: bool 
         raise ValueError(f"Could not find [workspace.package].version in {cargo_toml}")
 
     if changed and not dry_run:
-        updated = newline.join(out_lines) + (newline if trailing_nl else "")
-        cargo_toml.write_text(updated, encoding="utf-8")
+        _write_text_preserve_eol(cargo_toml, out_lines, newline, trailing_nl)
 
     return old_version, changed
 
@@ -122,9 +135,7 @@ def update_lockfile_versions(cargo_lock: Path, new_version: str, dry_run: bool =
     if not cargo_lock.is_file():
         return False
 
-    raw = cargo_lock.read_text(encoding="utf-8")
-    newline = "\r\n" if "\r\n" in raw else "\n"
-    trailing_nl = raw.endswith(("\n", "\r\n"))
+    raw, newline, trailing_nl = _read_text_preserve_eol(cargo_lock)
     lines = raw.splitlines()
 
     in_pkg = False
@@ -153,8 +164,7 @@ def update_lockfile_versions(cargo_lock: Path, new_version: str, dry_run: bool =
         out_lines.append(line)
 
     if changed and not dry_run:
-        updated = newline.join(out_lines) + (newline if trailing_nl else "")
-        cargo_lock.write_text(updated, encoding="utf-8")
+        _write_text_preserve_eol(cargo_lock, out_lines, newline, trailing_nl)
 
     return changed
 
@@ -172,9 +182,7 @@ def update_changelog(changelog_path: Path, new_version: str, release_date: str, 
     if has_changelog_heading(changelog_path, new_version):
         return False
 
-    raw = changelog_path.read_text(encoding="utf-8")
-    newline = "\r\n" if "\r\n" in raw else "\n"
-    trailing_nl = raw.endswith(("\n", "\r\n"))
+    raw, newline, trailing_nl = _read_text_preserve_eol(changelog_path)
     lines = raw.splitlines()
 
     heading = f"## [{new_version}] - {release_date}"
@@ -193,8 +201,7 @@ def update_changelog(changelog_path: Path, new_version: str, release_date: str, 
         out_lines.append(heading)
 
     if not dry_run:
-        updated = newline.join(out_lines) + (newline if trailing_nl else "")
-        changelog_path.write_text(updated, encoding="utf-8")
+        _write_text_preserve_eol(changelog_path, out_lines, newline, trailing_nl)
 
     return True
 
