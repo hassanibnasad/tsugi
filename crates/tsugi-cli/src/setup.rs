@@ -130,9 +130,10 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
     }
 
     // 3. Resolve or download the Primary GGUF model
-    println!("\n  {} Configuring primary language model (1.5B Q4_K_M)...", "3.".cyan().bold());
     let prefer_finetuned =
         options.use_finetuned || (!options.use_stock && CUSTOM_FINETUNE_MODEL_SHA256.is_some());
+    let quant_label = if prefer_finetuned { "Q8_0" } else { "Q4_K_M" };
+    println!("\n  {} Configuring primary language model (1.5B {quant_label})...", "3.".cyan().bold());
 
     if let Some(custom_path) = options.model_path {
         if !custom_path.exists() {
@@ -309,7 +310,7 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
             } else {
                 println!(
                     "    · Escalation: {}",
-                    "not configured (100% offline; optionally set `merge_api_base` in config.json for semantic merge/repair escalation)".dimmed()
+                    "not configured (100% offline; run `tsugi config set-escalation --preset ollama` for semantic merge/repair escalation)".dimmed()
                 );
             }
             println!("\n  Try running {} inside any Git repository to test.", "tsugi diagnose".white().bold());

@@ -41,8 +41,8 @@ mod spinner;
 mod split_ui;
 
 use tsugi_core::{
-    backend_client::infer_protocol,
-    config::{check_setup, load_config, SetupStatus},
+    backend_client::{infer_protocol, probe_escalated_endpoint},
+    config::{check_setup, load_config, save_config, SetupStatus},
     formatter,
     probe,
     tier0,
@@ -143,6 +143,12 @@ enum Commands {
         skip_fallback: bool,
     },
 
+    /// View or configure hybrid model escalation and verification settings
+    Config {
+        #[command(subcommand)]
+        action: ConfigActions,
+    },
+
     /// Manage the local idle-timeout llama-server inference daemon
     Daemon {
         #[command(subcommand)]
@@ -229,6 +235,18 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum ConfigActions {
+    /// Print active escalation and verification config (secrets redacted)
+    Show,
+    /// Configure dedicated escalation endpoint for semantic conflicts & repair
+    SetEscalation(Box<EscalationCliOptions>),
+    /// Clear merge escalation settings (returns to offline local 1.5B mode)
+    ClearEscalation,
+    /// Test connectivity and authentication for the configured escalation endpoint
+    Test,
+}
+
+#[derive(Subcommand)]
 enum DaemonActions {
     /// Inspect local llama-server daemon health, PID, and endpoint
     Status,
@@ -299,6 +317,12 @@ pub fn run() {
             use_stock: stock,
             skip_fallback,
         }),
+        Some(Commands::Config { action }) => match action {
+            ConfigActions::Show => cmd_config_show(cli.json),
+            ConfigActions::SetEscalation(opts) => cmd_config_set_escalation(*opts),
+            ConfigActions::ClearEscalation => cmd_config_clear_escalation(),
+            ConfigActions::Test => cmd_config_test(cli.json),
+        },
         Some(Commands::Daemon { action }) => match action {
             DaemonActions::Status => cmd_daemon_status(),
             DaemonActions::Stop => cmd_daemon_stop(),
@@ -870,6 +894,273 @@ pub fn format_hybrid_escalation_status(cfg: &TsugiConfig) -> String {
     lines.join("\n")
 }
 
+#[derive(clap::Args, Debug, Default)]
+struct EscalationCliOptions {
+    /// Preset defaults: ollama, openai, anthropic, gemini
+    #[arg(long)]
+    preset: Option<String>,
+    /// Escalated endpoint base URL
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Model ID for the escalated endpoint
+    #[arg(long)]
+    model: Option<String>,
+    /// Explicit protocol override: openai_compatible, anthropic, gemini
+    #[arg(long)]
+    protocol: Option<String>,
+    /// Environment variable name holding the API key (never pass raw keys on CLI)
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// Context window budget for escalated backends
+    #[arg(long)]
+    context_tokens: Option<usize>,
+    /// Max output tokens for escalated backends
+    #[arg(long)]
+    generation_tokens: Option<usize>,
+    /// Max agent loop iterations for escalated backends
+    #[arg(long)]
+    max_agent_steps: Option<usize>,
+    /// Bounded compile/test repair iterations (clamped to 2..=4 at runtime)
+    #[arg(long)]
+    max_repair_iterations: Option<usize>,
+    /// Explicit post-merge verification command override
+    #[arg(long)]
+    verify_cmd: Option<String>,
+    /// Enable or disable repo-wide verification command auto-detection
+    #[arg(long)]
+    auto_detect_verify: Option<bool>,
+    /// Fall back to local 1.5B model if escalation fails on non-repair tasks
+    #[arg(long)]
+    fallback_to_local: Option<bool>,
+    /// Remove any legacy inline `merge_api_key` stored in config.json
+    #[arg(long)]
+    clear_inline_key: bool,
+}
+
+fn parse_backend_protocol(raw: &str) -> Result<BackendProtocol> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai_compatible" | "openai" | "openai-compatible" | "ollama" => {
+            Ok(BackendProtocol::OpenAiCompatible)
+        }
+        "anthropic" | "claude" => Ok(BackendProtocol::Anthropic),
+        "gemini" | "google" => Ok(BackendProtocol::Gemini),
+        other => anyhow::bail!(
+            "Unsupported protocol '{other}'. Expected one of: openai_compatible, anthropic, gemini"
+        ),
+    }
+}
+
+fn apply_escalation_options(cfg: &mut TsugiConfig, opts: EscalationCliOptions) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+
+    if let Some(ref preset) = opts.preset {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "ollama" => {
+                cfg.merge_api_base = Some("http://127.0.0.1:11434/v1".to_string());
+                cfg.merge_protocol = Some(BackendProtocol::OpenAiCompatible);
+                cfg.merge_model = Some("qwen2.5-coder:14b".to_string());
+                cfg.merge_api_key_env = None;
+            }
+            "openai" => {
+                cfg.merge_api_base = Some("https://api.openai.com/v1".to_string());
+                cfg.merge_protocol = Some(BackendProtocol::OpenAiCompatible);
+                cfg.merge_model = Some("gpt-4o".to_string());
+                cfg.merge_api_key_env = Some("OPENAI_API_KEY".to_string());
+            }
+            "anthropic" => {
+                cfg.merge_api_base = Some("https://api.anthropic.com".to_string());
+                cfg.merge_protocol = Some(BackendProtocol::Anthropic);
+                cfg.merge_model = Some("claude-sonnet-4-20250514".to_string());
+                cfg.merge_api_key_env = Some("ANTHROPIC_API_KEY".to_string());
+            }
+            "gemini" => {
+                cfg.merge_api_base = Some("https://generativelanguage.googleapis.com".to_string());
+                cfg.merge_protocol = Some(BackendProtocol::Gemini);
+                cfg.merge_model = Some("gemini-2.5-pro".to_string());
+                cfg.merge_api_key_env = Some("GEMINI_API_KEY".to_string());
+            }
+            other => anyhow::bail!(
+                "Unknown preset '{other}'. Expected one of: ollama, openai, anthropic, gemini"
+            ),
+        }
+    }
+
+    if let Some(url) = opts.base_url {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--base-url cannot be empty");
+        }
+        cfg.merge_api_base = Some(trimmed.to_string());
+        if opts.protocol.is_none() && opts.preset.is_none() {
+            cfg.merge_protocol = None;
+        }
+    }
+    if let Some(model) = opts.model {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("--model cannot be empty");
+        }
+        cfg.merge_model = Some(trimmed.to_string());
+    }
+    if let Some(proto_raw) = opts.protocol {
+        cfg.merge_protocol = Some(parse_backend_protocol(&proto_raw)?);
+    }
+    if let Some(env_name) = opts.api_key_env {
+        let trimmed = env_name.trim();
+        if trimmed.is_empty() {
+            cfg.merge_api_key_env = None;
+        } else {
+            cfg.merge_api_key_env = Some(trimmed.to_string());
+        }
+    }
+    if let Some(ctx) = opts.context_tokens {
+        cfg.escalated_context_tokens = ctx;
+    }
+    if let Some(gen_tok) = opts.generation_tokens {
+        cfg.escalated_generation_tokens = gen_tok;
+    }
+    if let Some(steps) = opts.max_agent_steps {
+        cfg.escalated_max_agent_steps = steps;
+    }
+    if let Some(iters) = opts.max_repair_iterations {
+        if !(2..=4).contains(&iters) {
+            warnings.push(format!(
+                "max_repair_iterations={iters} will be clamped to {} at runtime (supported range: 2..=4)",
+                iters.clamp(2, 4)
+            ));
+        }
+        cfg.max_repair_iterations = iters;
+    }
+    if let Some(cmd) = opts.verify_cmd {
+        let trimmed = cmd.trim();
+        cfg.conflict_verify_cmd = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(auto_verify) = opts.auto_detect_verify {
+        cfg.auto_detect_verify_cmd = auto_verify;
+    }
+    if let Some(fallback) = opts.fallback_to_local {
+        cfg.escalation_fallback_to_local = fallback;
+    }
+    if opts.clear_inline_key {
+        cfg.merge_api_key = None;
+    }
+
+    if let Some(ref env_name) = cfg.merge_api_key_env
+        && std::env::var(env_name)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_none()
+    {
+        warnings.push(format!(
+            "Environment variable '{env_name}' is not currently set in this shell"
+        ));
+    }
+    if cfg
+        .merge_api_key
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        warnings.push(
+            "Inline `merge_api_key` is still set in config.json; prefer `--api-key-env` and `--clear-inline-key`"
+                .to_string(),
+        );
+    }
+
+    Ok(warnings)
+}
+
+fn cmd_config_show(json_out: bool) -> Result<()> {
+    let cfg = load_config().unwrap_or_default();
+    if json_out {
+        let protocol = cfg
+            .merge_api_base
+            .as_deref()
+            .map(|b| infer_protocol(b, cfg.merge_protocol));
+        let payload = serde_json::json!({
+            "merge_api_base": cfg.merge_api_base,
+            "merge_model": cfg.merge_model,
+            "merge_protocol": protocol,
+            "merge_api_key_set": cfg.merge_api_key.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            "merge_api_key_env": cfg.merge_api_key_env,
+            "escalated_context_tokens": cfg.escalated_context_tokens,
+            "escalated_generation_tokens": cfg.escalated_generation_tokens,
+            "escalated_max_agent_steps": cfg.escalated_max_agent_steps,
+            "max_repair_iterations": cfg.max_repair_iterations,
+            "effective_repair_iterations": cfg.effective_repair_iterations(),
+            "auto_detect_verify_cmd": cfg.auto_detect_verify_cmd,
+            "conflict_verify_cmd": cfg.conflict_verify_cmd,
+            "escalate_semantic_conflicts": cfg.escalate_semantic_conflicts,
+            "escalate_multi_file_merges": cfg.escalate_multi_file_merges,
+            "escalate_failed_repairs": cfg.escalate_failed_repairs,
+            "escalation_fallback_to_local": cfg.escalation_fallback_to_local,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    formatter::print_banner();
+    print_hybrid_escalation_status(&cfg);
+    Ok(())
+}
+
+fn cmd_config_set_escalation(opts: EscalationCliOptions) -> Result<()> {
+    let mut cfg = load_config().unwrap_or_default();
+    let warnings = apply_escalation_options(&mut cfg, opts)?;
+    save_config(&cfg)?;
+    println!("\n  {} Saved escalation configuration.", "✔".green().bold());
+    print_hybrid_escalation_status(&cfg);
+    for w in warnings {
+        println!("  {} {}", "⚠".yellow(), w.yellow());
+    }
+    println!(
+        "\n  Run {} to verify connectivity and authentication.",
+        "tsugi config test".white().bold()
+    );
+    Ok(())
+}
+
+fn cmd_config_clear_escalation() -> Result<()> {
+    let mut cfg = load_config().unwrap_or_default();
+    cfg.merge_api_base = None;
+    cfg.merge_model = None;
+    cfg.merge_protocol = None;
+    cfg.merge_api_key = None;
+    cfg.merge_api_key_env = None;
+    save_config(&cfg)?;
+    println!(
+        "\n  {} Cleared escalation endpoint settings (offline local 1.5B mode active).",
+        "✔".green().bold()
+    );
+    Ok(())
+}
+
+fn cmd_config_test(json_out: bool) -> Result<()> {
+    let cfg = load_config().unwrap_or_default();
+    let res = probe_escalated_endpoint(&cfg)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        formatter::print_banner();
+        println!(
+            "\n  {} Escalation Endpoint Probe",
+            if res.reachable { "✔".green().bold() } else { "✖".red().bold() }
+        );
+        println!("  · Endpoint:  {} ({:?})", res.base_url.cyan(), res.protocol);
+        println!("  · Probe URL: {}", res.probe_url.dimmed());
+        println!("  · Model:     {}", res.model.white().bold());
+        println!("  · Auth:      {}", if res.auth_configured { "configured" } else { "not set" });
+        println!("  · Latency:   {} ms", res.latency_ms);
+        println!("  · Detail:    {}", res.detail);
+    }
+    if !res.reachable {
+        anyhow::bail!("Escalation endpoint probe failed: {}", res.detail);
+    }
+    Ok(())
+}
+
 fn print_hybrid_escalation_status(cfg: &TsugiConfig) {
     println!("\n  {}", "Hybrid Escalation & Verification".white().bold());
     println!("  {}", "────────────────────────────────".dimmed());
@@ -1138,6 +1429,56 @@ mod tests {
         assert!(formatted.contains("merge_api_base: not configured"));
         assert!(formatted.contains("merge_api_key: not set"));
         assert!(formatted.contains("max_repair_iterations: 1 (effective: 2)"));
+    }
+
+    #[test]
+    fn test_apply_escalation_options_presets_and_inline_cleanup() {
+        let mut cfg = TsugiConfig {
+            merge_api_key: Some("legacy-inline".to_string()),
+            ..Default::default()
+        };
+        let warnings = apply_escalation_options(
+            &mut cfg,
+            EscalationCliOptions {
+                preset: Some("anthropic".to_string()),
+                max_repair_iterations: Some(9),
+                clear_inline_key: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.merge_api_base.as_deref(), Some("https://api.anthropic.com"));
+        assert_eq!(cfg.merge_protocol, Some(BackendProtocol::Anthropic));
+        assert_eq!(cfg.merge_api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert!(cfg.merge_api_key.is_none());
+        assert!(warnings.iter().any(|w| w.contains("clamped to 4")));
+
+        apply_escalation_options(
+            &mut cfg,
+            EscalationCliOptions {
+                preset: Some("ollama".to_string()),
+                model: Some("qwen2.5-coder:32b".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.merge_api_base.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        assert_eq!(cfg.merge_model.as_deref(), Some("qwen2.5-coder:32b"));
+        assert!(cfg.merge_api_key_env.is_none());
+    }
+
+    #[test]
+    fn test_apply_escalation_options_rejects_bad_preset_and_protocol() {
+        let mut cfg = TsugiConfig::default();
+        assert!(apply_escalation_options(
+            &mut cfg,
+            EscalationCliOptions {
+                preset: Some("unknown".to_string()),
+                ..Default::default()
+            }
+        )
+        .is_err());
+        assert!(parse_backend_protocol("grpc").is_err());
     }
 }
 
