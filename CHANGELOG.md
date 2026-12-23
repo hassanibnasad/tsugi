@@ -6,6 +6,28 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Hybrid model routing & multi-protocol escalation (Phase 1, `36df814`)**:
+  - Added `BackendProtocol` (`OpenAiCompatible`, `Anthropic`, `Gemini`), `EscalationTaskKind`, `InferenceRoute`, `EscalatedEndpoint`, and `select_inference_route` (`backend_client.rs`, `types.rs`, `config.rs`) so Tier-0 + local `tsugi-1.5b-q8_0.gguf` continue handling simple offline Git commands while semantic conflicts, multi-file merges, and failed verification repairs escalate cleanly.
+  - Added secret-redacted `Debug` output and status reporting for `merge_api_key`, keeping `SafetyVault` snapshots, guardrails, and user confirmation local.
+- **Transactional batch conflict apply, auto-detected verification & bounded repair loop (Phase 2, `36df814`)**:
+  - Added `detect_repo_verification` (`Cargo.toml` -> `cargo check --all-targets`, `package.json`, `pyproject.toml`, `go.mod`, plus explicit `conflict_verify_cmd` override) and batch conflict orchestration (`synthesize_batch_conflicts`, `apply_verify_and_repair_batch`, `resolve_and_verify_batch`).
+  - Added bounded `2..=4` repair iterations feeding compiler/test stderr back with `validate_repo_relative_path` path guardrails and `snapshot_conflict_metadata` in `SafetyVault` for atomic rollback of unmerged stages, ongoing-op `.git/` metadata, and untracked repair files.
+- **Bounded read-only codebase tools, deterministic handlers & dynamic budgets (Phase 3, `dece910`..`2879826`)**:
+  - Added `read_file`, `search_code`, `git_show_commit`, and `list_all_conflicts` (`read_tools.rs`), integrated into agentic planning and tool-augmented merge synthesis.
+  - Added deterministic conflict resolution without an LLM (lockfile regeneration via `cargo generate-lockfile` under `SafetyVault` rollback, horizontal whitespace, and non-colliding import-order conflicts) and fixed `:1:` ancestor hunk-base extraction in `merge_resolver.rs`.
+  - Added dynamic `InferenceBudgets` and daemon `ctx_size` scaling for escalated/larger models while preserving compact `2048`/`4` defaults on CPU 1.5B, plus 10 black-box acceptance tests (`phase3_acceptance.rs`).
+- **Escalation Setup UX (`tsugi config`, `backend_client.rs`, `setup.rs`)**:
+  - Added `tsugi config show`, `set-escalation` (`--preset ollama|openai|anthropic|gemini`, `--api-key-env` only — never raw keys on CLI), `clear-escalation`, and `test` backed by `probe_escalated_endpoint` with secret redaction and `--json` support.
+- **Phase 4 real-repo merge mining & build/test benchmark (`training/`)**:
+  - Added `mine_merge_conflicts.py` (replaying 2-parent merge commits with `git merge-tree --write-tree`, binary/lockfile/secret filtering, optional `--emit-sft-jsonl`), `eval_merge_bench.py` (ephemeral worktree replay scored on real repo build/test pass rate, conflict-marker cleanliness, zero data loss, and human-merge similarity), and offline fixture tests (`test_phase4_pipeline.py`).
+
+### Fixed
+- Fixed `scripts/bump_version.py` line-ending preservation (`newline=""`) so LF files stay LF and CRLF files stay CRLF on Windows when `core.autocrlf=false`, covered by `scripts/test_bump_version.py`.
+- Updated stale `1.5B Q4_K_M` setup prompt label in `crates/tsugi-cli/src/setup.rs` to match the pinned `Q8_0` primary model default and pointed users to `tsugi config set-escalation --preset ollama`.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
