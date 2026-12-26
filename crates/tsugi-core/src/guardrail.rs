@@ -118,86 +118,13 @@ fn matches_command_pattern(cmd_tokens: &[String], pattern: &str) -> bool {
 ///
 /// Guarantees that every returned segment parses cleanly via `shlex::split` and starts with `git`.
 pub fn split_git_command_chain(cmd: &str) -> Result<Vec<Vec<String>>, TsugiError> {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return Err(TsugiError::PolicyViolation(
-            "Empty command step encountered".to_string(),
-        ));
-    }
-
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut chars = trimmed.chars().peekable();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    while let Some(c) = chars.next() {
-        if escaped {
-            current.push(c);
-            escaped = false;
-            continue;
-        }
-
-        if c == '\\' && !in_single {
-            current.push(c);
-            escaped = true;
-            continue;
-        }
-
-        if c == '\'' && !in_double {
-            in_single = !in_single;
-            current.push(c);
-            continue;
-        }
-
-        if c == '"' && !in_single {
-            in_double = !in_double;
-            current.push(c);
-            continue;
-        }
-
-        // Forbid command substitution / backticks even in double quotes
-        if !in_single && (c == '`' || (c == '$' && chars.peek() == Some(&'('))) {
-            return Err(TsugiError::PolicyViolation(format!(
-                "Command '{}' contains forbidden shell substitution syntax",
-                cmd
-            )));
-        }
-
-        if !in_single && !in_double {
-            if matches!(c, ';' | '|' | '\n' | '\r' | '>' | '<') {
-                return Err(TsugiError::PolicyViolation(format!(
-                    "Command '{}' contains forbidden shell operator '{}'",
-                    cmd, c
-                )));
-            }
-            if c == '&' {
-                if chars.peek() == Some(&'&') {
-                    chars.next();
-                    segments.push(current.trim().to_string());
-                    current.clear();
-                    continue;
-                } else {
-                    return Err(TsugiError::PolicyViolation(format!(
-                        "Command '{}' contains unsupported background operator '&'",
-                        cmd
-                    )));
-                }
-            }
-        }
-
-        current.push(c);
-    }
-
-    if !current.trim().is_empty() {
-        segments.push(current.trim().to_string());
-    } else if !segments.is_empty() {
-        return Err(TsugiError::PolicyViolation(format!(
-            "Command '{}' has trailing '&&' with no following git command",
-            cmd
-        )));
-    }
+    let segments = crate::executor::split_chain_segments(
+        cmd,
+        crate::executor::ChainSplitPolicy {
+            forbid_shell_ops: true,
+            allow_literal_backslash: false,
+        },
+    )?;
 
     let mut parsed_segments = Vec::with_capacity(segments.len());
     for seg in segments {
@@ -959,7 +886,7 @@ pub fn validate_repo_relative_path_with_options(
     }
 
     let norm_joined = normal_segments.join("/");
-    if !allow_lockfiles && crate::merge_resolver::is_generated_lockfile(&norm_joined) {
+    if !allow_lockfiles && crate::conflict_facts::is_generated_lockfile(&norm_joined) {
         return Err(TsugiError::PolicyViolation(format!(
             "Direct editing of generated lockfile '{}' is blocked by safety policy",
             rel_path
