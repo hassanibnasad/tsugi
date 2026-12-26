@@ -27,6 +27,7 @@ pub mod backend_client;
 pub mod config;
 pub mod daemon;
 pub mod inference_router;
+pub mod conflict_facts;
 pub mod guardrail;
 pub mod ledger;
 pub mod safety_vault;
