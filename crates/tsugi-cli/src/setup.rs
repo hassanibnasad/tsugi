@@ -288,22 +288,14 @@ pub fn run_setup(options: SetupOptions) -> Result<()> {
                     "pending".yellow().to_string()
                 }
             );
-            if let Some(ref merge_base) = config.merge_api_base
-                && !merge_base.trim().is_empty()
+            let esc = tsugi_core::inference_router::describe_escalation_status(&config);
+            if esc.configured
+                && let (Some(base), Some(proto)) = (esc.base_url, esc.protocol)
             {
-                let proto = tsugi_core::backend_client::infer_protocol(
-                    merge_base,
-                    config.merge_protocol,
-                );
-                let model = config
-                    .merge_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
+                let model = esc.model.as_deref().unwrap_or("default");
                 println!(
                     "    · Escalation: {} ({:?}, model: {}) [preserved]",
-                    merge_base.cyan(),
+                    base.cyan(),
                     proto,
                     model
                 );
