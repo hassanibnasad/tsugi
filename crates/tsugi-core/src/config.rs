@@ -170,10 +170,15 @@ pub fn default_api_key_env(protocol: BackendProtocol) -> &'static str {
     }
 }
 
-fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+pub fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+/// Check whether an inline merge API key is present without exposing its value.
+pub fn merge_api_key_is_set(config: &TsugiConfig) -> bool {
+    non_empty_trimmed(config.merge_api_key.as_deref()).is_some()
 }
 
 fn read_non_empty_env(var_name: Option<&str>) -> Option<String> {
@@ -224,86 +229,7 @@ pub fn resolve_api_key(config: &TsugiConfig, endpoint: &EscalatedEndpoint) -> Op
     }
 }
 
-/// Check if a local llama-server instance is actively listening.
-/// Returns false immediately if no URL is explicitly configured.
-pub fn is_llama_server_running(url: Option<&str>) -> bool {
-    use std::net::ToSocketAddrs;
-
-    let url_str = match url {
-        Some(u) if !u.trim().is_empty() => u.trim(),
-        _ => return false,
-    };
-    let trimmed = url_str.trim_start_matches("http://").trim_start_matches("https://");
-    let host_port = match trimmed.split('/').next() {
-        Some(hp) if !hp.is_empty() => hp,
-        _ => return false,
-    };
-    if let Ok(addrs) = host_port.to_socket_addrs() {
-        for addr in addrs {
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Check if the required model files exist and the tool is ready to use.
-pub fn check_setup() -> SetupStatus {
-    let config = match load_config() {
-        Ok(c) => c,
-        Err(_) => return SetupStatus::NoConfig,
-    };
-
-    let server_active = is_llama_server_running(config.llama_server_url.as_deref())
-        || crate::daemon::daemon_status(&config).healthy
-        || is_llama_server_running(Some(&format!("http://127.0.0.1:{}", config.daemon_port)));
-
-    let has_openai_endpoint = config
-        .openai_api_base
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-
-    let has_primary = config
-        .primary_model_path
-        .as_ref()
-        .map(|p| p.exists())
-        .unwrap_or(false);
-
-    let has_fallback = config
-        .fallback_model_path
-        .as_ref()
-        .map(|p| p.exists())
-        .unwrap_or(false);
-
-    let has_llama_cli = crate::engine::find_llama_cli_with_config(Some(&config)).is_ok();
-    let has_llama_server = crate::engine::find_llama_server_with_config(Some(&config)).is_ok();
-
-    let has_any_model = has_primary || has_fallback;
-
-    if server_active || has_openai_endpoint || (has_any_model && (has_llama_server || has_llama_cli)) {
-        SetupStatus::Ready {
-            primary_model: config.primary_model_path.clone(),
-            fallback_model: config.fallback_model_path.clone(),
-            has_llama_cli,
-            has_llama_server,
-            server_endpoint: if server_active {
-                config
-                    .llama_server_url
-                    .clone()
-                    .or_else(|| crate::daemon::daemon_status(&config).endpoint)
-                    .or_else(|| Some(format!("http://127.0.0.1:{}", config.daemon_port)))
-            } else {
-                config.openai_api_base.clone()
-            },
-        }
-    } else if has_any_model && !has_llama_cli && !has_llama_server {
-        SetupStatus::MissingLlamaCli
-    } else {
-        SetupStatus::MissingModel
-    }
-}
+pub use crate::inference_router::{check_setup, is_llama_server_running};
 
 /// The current setup status of the tool.
 #[derive(Debug)]
