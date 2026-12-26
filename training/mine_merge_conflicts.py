@@ -31,11 +31,14 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+# Keep aligned with crates/tsugi-core/src/conflict_facts.rs::LOCKFILE_SPECS
 LOCKFILE_NAMES = {
     "Cargo.lock",
     "package-lock.json",
     "pnpm-lock.yaml",
     "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
     "poetry.lock",
     "go.sum",
     "Gemfile.lock",

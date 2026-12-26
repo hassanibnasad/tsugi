@@ -79,6 +79,22 @@ def _init_fixture_repo(repo: Path) -> None:
 
 
 class TestPhase4Pipeline(unittest.TestCase):
+    def test_lockfile_names_match_core_registry(self) -> None:
+        self.assertEqual(
+            mmc.LOCKFILE_NAMES,
+            {
+                "Cargo.lock",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lock",
+                "bun.lockb",
+                "poetry.lock",
+                "go.sum",
+                "Gemfile.lock",
+            },
+        )
+
     def test_mine_filters_binary_and_secret_and_emits_sft(self) -> None:
         mmc.ensure_merge_tree_supported()
         with tempfile.TemporaryDirectory() as tmp:
