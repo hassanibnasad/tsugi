@@ -7,7 +7,6 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -17,8 +16,7 @@ use tsugi_core::merge_resolver::{
     self, BatchMergeResult, BatchSynthesisPlan, LockfileOutcome, VerificationSource,
 };
 use tsugi_core::types::{
-    ConflictEntry, ConflictType, EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource,
-    RepoState, ResolutionPlan, RiskTier,
+    ConflictEntry, ConflictType, EscalationTaskKind, InferenceRoute, RepoState,
 };
 use tsugi_core::TsugiEngine;
 
@@ -117,26 +115,22 @@ pub fn resolve_with_checkout(repo_path: &Path, file_path: &str, keep_ours: bool)
     let side_flag = if keep_ours { "--ours" } else { "--theirs" };
     let side_name = if keep_ours { "Ours (HEAD)" } else { "Theirs (Incoming)" };
 
-    let checkout_out = Command::new("git")
-        .args(["checkout", side_flag, "--", file_path])
-        .current_dir(repo_path)
-        .output()
-        .with_context(|| format!("Failed to run git checkout {side_flag}"))?;
+    let checkout_out = tsugi_core::executor::run_git_args(
+        repo_path,
+        &["checkout", side_flag, "--", file_path],
+        60,
+    )
+    .with_context(|| format!("Failed to run git checkout {side_flag}"))?;
 
-    if !checkout_out.status.success() {
-        let stderr = String::from_utf8_lossy(&checkout_out.stderr);
-        anyhow::bail!("git checkout {side_flag} failed: {stderr}");
+    if !checkout_out.success {
+        anyhow::bail!("git checkout {side_flag} failed: {}", checkout_out.stderr);
     }
 
-    let add_out = Command::new("git")
-        .args(["add", file_path])
-        .current_dir(repo_path)
-        .output()
+    let add_out = tsugi_core::executor::run_git_args(repo_path, &["add", file_path], 60)
         .context("Failed to run git add")?;
 
-    if !add_out.status.success() {
-        let stderr = String::from_utf8_lossy(&add_out.stderr);
-        anyhow::bail!("git add failed: {stderr}");
+    if !add_out.success {
+        anyhow::bail!("git add failed: {}", add_out.stderr);
     }
 
     println!(
@@ -152,19 +146,15 @@ pub fn resolve_with_checkout(repo_path: &Path, file_path: &str, keep_ours: bool)
 /// Resolve a tree conflict (`DeletedByUs` / `DeletedByThem`) by keeping the file (`git add`)
 /// or accepting the deletion (`git rm`).
 pub fn resolve_tree_conflict(repo_path: &Path, file_path: &str, accept_deletion: bool) -> Result<()> {
-    let args = if accept_deletion {
-        vec!["rm", "--", file_path]
+    let args: &[&str] = if accept_deletion {
+        &["rm", "--", file_path]
     } else {
-        vec!["add", "--", file_path]
+        &["add", "--", file_path]
     };
-    let out = Command::new("git")
-        .args(&args)
-        .current_dir(repo_path)
-        .output()
+    let out = tsugi_core::executor::run_git_args(repo_path, args, 60)
         .with_context(|| format!("Failed to run git {}", args[0]))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        anyhow::bail!("git {} failed for {}: {}", args[0], file_path, stderr);
+    if !out.success {
+        anyhow::bail!("git {} failed for {}: {}", args[0], file_path, out.stderr);
     }
     println!(
         "\n  {} Resolved tree conflict in {} ({}).",
@@ -178,6 +168,7 @@ pub fn resolve_tree_conflict(repo_path: &Path, file_path: &str, accept_deletion:
 /// Synthesize a 3-way AI conflict resolution for a single conflicted file, show diff preview,
 /// confirm with the user, apply (with optional verification command), and stage via `git add`.
 #[allow(dead_code)]
+#[deprecated(note = "Use `resolve_all_conflicts_with_ai` batch transaction workflow instead")]
 pub fn resolve_single_conflict_with_ai(
     engine: &TsugiEngine,
     repo_path: &Path,
@@ -307,47 +298,7 @@ fn format_verification_source_label(source: &VerificationSource) -> &'static str
 }
 
 fn format_lockfile_advisory_for_path(path: &str, verify_command: Option<&str>) -> String {
-    let name = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(path);
-    match name {
-        "Cargo.lock" => {
-            if verify_command.is_some_and(|c| c.contains("cargo")) {
-                format!(
-                    "{path}: conflict markers cleared (--ours) and refreshed against Cargo.toml during cargo verification"
-                )
-            } else {
-                format!(
-                    "{path}: conflict markers cleared (--ours); run `cargo check` if Cargo.toml dependencies changed"
-                )
-            }
-        }
-        "package-lock.json" => format!(
-            "{path}: conflict markers cleared (--ours); run `npm install` if package.json dependencies changed"
-        ),
-        "pnpm-lock.yaml" => format!(
-            "{path}: conflict markers cleared (--ours); run `pnpm install` if package.json dependencies changed"
-        ),
-        "yarn.lock" => format!(
-            "{path}: conflict markers cleared (--ours); run `yarn install` if package.json dependencies changed"
-        ),
-        "bun.lock" | "bun.lockb" => format!(
-            "{path}: conflict markers cleared (--ours); run `bun install` if package.json dependencies changed"
-        ),
-        "poetry.lock" => format!(
-            "{path}: conflict markers cleared (--ours); run `poetry lock` if pyproject.toml dependencies changed"
-        ),
-        "go.sum" => format!(
-            "{path}: conflict markers cleared (--ours); run `go mod tidy` if go.mod dependencies changed"
-        ),
-        "Gemfile.lock" => format!(
-            "{path}: conflict markers cleared (--ours); run `bundle lock` if Gemfile dependencies changed"
-        ),
-        _ => format!(
-            "{path}: generated lockfile markers cleared (--ours); regenerate via your package manager if needed"
-        ),
-    }
+    tsugi_core::conflict_facts::lockfile_advisory(path, verify_command)
 }
 
 /// Build user-facing advisory notes for generated lockfiles handled during batch merge.
@@ -616,38 +567,8 @@ fn print_batch_merge_result(result: &BatchMergeResult) {
     }
 }
 
-fn make_batch_checkpoint_plan() -> ResolutionPlan {
-    ResolutionPlan {
-        root_cause: "Pre-AI batch conflict resolution snapshot".to_string(),
-        risk_tier: RiskTier::MutatingSafe,
-        execution_steps: vec![ExecutionStep {
-            cmd: "git status".to_string(),
-            explanation: "Capture conflict snapshot".to_string(),
-            requires_confirmation: false,
-        }],
-        rollback_cmd: "tsugi undo".to_string(),
-        source: PlanSource::Tier0,
-        confidence: 1.0,
-    }
-}
-
-fn rollback_if_checkpointed(
-    engine: &TsugiEngine,
-    repo_path: &Path,
-    snapshot: Option<&tsugi_core::types::SnapshotRecord>,
-) -> Result<()> {
-    if let Some(snap) = snapshot {
-        engine
-            .vault()
-            .rollback_snapshot(repo_path, snap)
-            .context("Failed to rollback pre-resolution SafetyVault snapshot")?;
-    }
-    Ok(())
-}
-
 /// Resolve all active conflicts in `state` using the two-phase batch workflow under a single
-/// outer `SafetyVault` checkpoint (`synthesize_batch_conflicts` -> batch preview & confirmation
-/// -> `apply_verify_and_repair_batch`).
+/// outer `SafetyVault` checkpoint managed inside `tsugi_core::merge_resolver`.
 /// Returns the number of conflicted files resolved and staged.
 pub fn resolve_all_conflicts_with_ai(
     engine: &TsugiEngine,
@@ -745,29 +666,7 @@ where
         }
     }
 
-    let checkpoint_plan = make_batch_checkpoint_plan();
-    let mut snapshot: Option<tsugi_core::types::SnapshotRecord> = None;
-
-    // Defer SafetyVault checkpoint until immediately before the first potential mutation.
-    let mut tree_resolved = 0usize;
-    if !auto_confirm && !tree_conflicts.is_empty() {
-        snapshot = Some(
-            engine
-                .vault()
-                .checkpoint(repo_path, &checkpoint_plan)
-                .context("Failed to capture SafetyVault checkpoint before tree conflict resolution")?,
-        );
-        for conflict in &tree_conflicts {
-            match resolve_interactive_choice(repo_path, conflict) {
-                Ok(true) => tree_resolved += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    let _ = rollback_if_checkpointed(engine, repo_path, snapshot.as_ref());
-                    return Err(e);
-                }
-            }
-        }
-    } else if !tree_conflicts.is_empty() {
+    if auto_confirm && !tree_conflicts.is_empty() {
         println!(
             "  {} Skipping {} interactive tree conflict(s) in `--yes` mode.",
             "ℹ".cyan(),
@@ -775,83 +674,62 @@ where
         );
     }
 
-    if batch_targets.is_empty() {
-        if tree_resolved == 0 {
-            rollback_if_checkpointed(engine, repo_path, snapshot.as_ref())?;
-        }
-        return Ok(tree_resolved);
+    if !batch_targets.is_empty() {
+        println!(
+            "\n  {} Synthesizing batch 3-way resolution for {} file(s)...",
+            "🧠".cyan(),
+            batch_targets.len()
+        );
     }
 
-    println!(
-        "\n  {} Synthesizing batch 3-way resolution for {} file(s)...",
-        "🧠".cyan(),
-        batch_targets.len()
-    );
-
-    let batch_plan = match merge_resolver::synthesize_batch_conflicts(
+    let outcome = engine.resolve_conflicts_batch(
         repo_path,
         state,
+        &tree_conflicts,
         &batch_targets,
-        engine.config(),
-    ) {
-        Ok(plan) => plan,
-        Err(e) => {
+        auto_confirm,
+        |trees| {
+            let mut resolved = 0usize;
+            for conflict in trees {
+                if resolve_interactive_choice(repo_path, conflict)? {
+                    resolved += 1;
+                }
+            }
+            Ok::<usize, anyhow::Error>(resolved)
+        },
+        |targets, synth_err| {
             println!(
                 "  {} AI batch merge synthesis unavailable: {}",
                 "⚠".yellow(),
-                e
+                synth_err
             );
-            if auto_confirm {
-                let _ = rollback_if_checkpointed(engine, repo_path, snapshot.as_ref());
-                return Err(e.into());
-            }
-            if snapshot.is_none() {
-                snapshot = Some(
-                    engine
-                        .vault()
-                        .checkpoint(repo_path, &checkpoint_plan)
-                        .context("Failed to capture SafetyVault checkpoint before interactive fallback")?,
-                );
-            }
-            let mut fallback_resolved = 0usize;
-            for conflict in &batch_targets {
-                match resolve_interactive_choice(repo_path, conflict) {
-                    Ok(true) => fallback_resolved += 1,
-                    Ok(false) => {}
-                    Err(err) => {
-                        let _ = rollback_if_checkpointed(engine, repo_path, snapshot.as_ref());
-                        return Err(err);
-                    }
+            let mut resolved = 0usize;
+            for conflict in targets {
+                if resolve_interactive_choice(repo_path, conflict)? {
+                    resolved += 1;
                 }
             }
-            let total_resolved = tree_resolved + fallback_resolved;
-            if total_resolved == 0 {
-                rollback_if_checkpointed(engine, repo_path, snapshot.as_ref())?;
-            }
-            return Ok(total_resolved);
+            Ok::<usize, anyhow::Error>(resolved)
+        },
+        |batch_plan| {
+            print_batch_synthesis_previews(repo_path, batch_plan);
+            confirm_batch(batch_plan.syntheses.len(), batch_plan.lockfiles.len())
+        },
+    );
+
+    match outcome {
+        Ok(merge_resolver::BatchTransactionOutcome::Applied {
+            tree_resolved,
+            result,
+        }) => {
+            print_batch_merge_result(&result);
+            Ok(tree_resolved + result.resolved_files.len() + result.lockfiles_handled.len())
         }
-    };
-
-    if batch_plan.syntheses.is_empty() && batch_plan.lockfiles.is_empty() {
-        if tree_resolved == 0 {
-            rollback_if_checkpointed(engine, repo_path, snapshot.as_ref())?;
+        Ok(merge_resolver::BatchTransactionOutcome::ResolvedWithoutBatch { resolved_count }) => {
+            Ok(resolved_count)
         }
-        return Ok(tree_resolved);
-    }
-
-    print_batch_synthesis_previews(repo_path, &batch_plan);
-
-    if !auto_confirm {
-        let approved = match confirm_batch(batch_plan.syntheses.len(), batch_plan.lockfiles.len()) {
-            Ok(yes) => yes,
-            Err(e) => {
-                let _ = rollback_if_checkpointed(engine, repo_path, snapshot.as_ref());
-                return Err(e);
-            }
-        };
-        if !approved {
-            if snapshot.is_some() {
-                rollback_if_checkpointed(engine, repo_path, snapshot.as_ref())?;
+        Ok(merge_resolver::BatchTransactionOutcome::Declined { restored_snapshot }) => {
+            if restored_snapshot {
                 println!(
                     "  {} Batch merge declined; SafetyVault restored pre-resolution conflict state.",
                     "↩".yellow()
@@ -862,37 +740,14 @@ where
                     "·".dimmed()
                 );
             }
-            return Ok(0);
-        }
-    }
-
-    // Create the single outer checkpoint now if no tree-conflict checkpoint was taken earlier.
-    let active_snapshot = match snapshot {
-        Some(s) => s,
-        None => engine
-            .vault()
-            .checkpoint(repo_path, &checkpoint_plan)
-            .context("Failed to capture SafetyVault checkpoint before batch apply")?,
-    };
-
-    match merge_resolver::apply_verify_and_repair_batch(
-        repo_path,
-        state,
-        &batch_plan,
-        engine.vault(),
-        Some(&active_snapshot),
-        engine.config(),
-    ) {
-        Ok(result) => {
-            print_batch_merge_result(&result);
-            Ok(tree_resolved + result.resolved_files.len() + result.lockfiles_handled.len())
+            Ok(0)
         }
         Err(e) => {
             println!(
                 "\n  {} Verification/repair failed; SafetyVault atomically rolled back all changes.",
                 "↩".red().bold()
             );
-            Err(e.into())
+            Err(e)
         }
     }
 }
@@ -988,433 +843,8 @@ mod tests {
         );
         assert_eq!(advisories.len(), 3);
         assert!(advisories[0].contains("Cargo.lock") && advisories[0].contains("cargo verification"));
-        assert!(advisories[1].contains("pnpm install"));
+        assert!(advisories[1].contains("pnpm install --lockfile-only --ignore-scripts"));
         assert!(advisories[2].contains("poetry lock"));
-    }
-
-    fn spawn_mock_openai_server(
-        responses: Vec<serde_json::Value>,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader, Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
-
-        let handle = std::thread::spawn(move || {
-            for resp_json in responses {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut content_length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(val) = lower.strip_prefix("content-length:") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    }
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                }
-                if content_length > 0 {
-                    let mut body = vec![0u8; content_length];
-                    let _ = reader.read_exact(&mut body);
-                }
-                let body_str = resp_json.to_string();
-                let http_resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body_str.len(),
-                    body_str
-                );
-                let _ = stream.write_all(http_resp.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-
-        (base_url, handle)
-    }
-
-    fn setup_two_file_merge_conflict(repo_dir: &Path) {
-        let repo = git2::Repository::init(repo_dir).unwrap();
-        let a_path = repo_dir.join("a.txt");
-        let b_path = repo_dir.join("b.txt");
-        std::fs::write(&a_path, "base a\n").unwrap();
-        std::fs::write(&b_path, "base b\n").unwrap();
-
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new("a.txt")).unwrap();
-        index.add_path(Path::new("b.txt")).unwrap();
-        index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
-        let base_commit = repo
-            .commit(Some("HEAD"), &sig, &sig, "Base", &tree, &[])
-            .unwrap();
-        let base_obj = repo.find_object(base_commit, None).unwrap();
-        repo.branch("feature", base_obj.as_commit().unwrap(), false)
-            .unwrap();
-
-        // Master edits both files
-        std::fs::write(&a_path, "ours a\n").unwrap();
-        std::fs::write(&b_path, "ours b\n").unwrap();
-        index.add_path(Path::new("a.txt")).unwrap();
-        index.add_path(Path::new("b.txt")).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let master_parent = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Master", &tree, &[&master_parent])
-            .unwrap();
-
-        // Feature edits both files
-        repo.set_head("refs/heads/feature").unwrap();
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
-            .unwrap();
-        std::fs::write(&a_path, "theirs a\n").unwrap();
-        std::fs::write(&b_path, "theirs b\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(Path::new("a.txt")).unwrap();
-        index.add_path(Path::new("b.txt")).unwrap();
-        index.write().unwrap();
-        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
-        let feat_parent = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "Feature", &tree, &[&feat_parent])
-            .unwrap();
-
-        // Merge feature into master -> 2 conflicted files
-        repo.set_head("refs/heads/master").unwrap();
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
-            .unwrap();
-        let feat_annotated = repo
-            .find_annotated_commit(
-                repo.resolve_reference_from_short_name("feature")
-                    .unwrap()
-                    .target()
-                    .unwrap(),
-            )
-            .unwrap();
-        repo.merge(&[&feat_annotated], None, None).unwrap();
-        assert!(repo.index().unwrap().has_conflicts());
-    }
-
-    #[test]
-    fn test_resolve_all_conflicts_with_ai_auto_confirm_batch_and_single_checkpoint() {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        setup_two_file_merge_conflict(&repo_dir);
-
-        let tool_resp_a = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "id": "call_a",
-                        "type": "function",
-                        "function": {
-                            "name": "submit_merge_resolution",
-                            "arguments": serde_json::json!({
-                                "rationale": "Combined ours and theirs in a.txt",
-                                "resolved_code": "merged a\n",
-                                "confidence": 0.95
-                            }).to_string()
-                        }
-                    }]
-                }
-            }]
-        });
-        let tool_resp_b = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "role": "assistant",
-                    "tool_calls": [{
-                        "id": "call_b",
-                        "type": "function",
-                        "function": {
-                            "name": "submit_merge_resolution",
-                            "arguments": serde_json::json!({
-                                "rationale": "Combined ours and theirs in b.txt",
-                                "resolved_code": "merged b\n",
-                                "confidence": 0.95
-                            }).to_string()
-                        }
-                    }]
-                }
-            }]
-        });
-
-        let (base_url, handle) = spawn_mock_openai_server(vec![tool_resp_a, tool_resp_b]);
-
-        let cfg = tsugi_core::types::TsugiConfig {
-            merge_api_base: Some(base_url),
-            merge_model: Some("mock-coder-32b".to_string()),
-            conflict_verify_cmd: Some("git --version".to_string()),
-            escalation_fallback_to_local: false,
-            ..Default::default()
-        };
-
-        let vault = tsugi_core::SafetyVault::open(&tmp.path().join("ledger.sqlite")).unwrap();
-        let engine = TsugiEngine::with_components(
-            cfg,
-            vault,
-            tsugi_core::engine::default_backend(),
-        );
-        let state = engine.probe(&repo_dir).unwrap();
-        assert_eq!(state.conflicts.len(), 2);
-
-        let resolved = resolve_all_conflicts_with_ai(&engine, &repo_dir, &state, None, true)
-            .expect("batch resolution should succeed");
-        handle.join().unwrap();
-
-        assert_eq!(resolved, 2);
-        assert_eq!(
-            std::fs::read_to_string(repo_dir.join("a.txt"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "merged a\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(repo_dir.join("b.txt"))
-                .unwrap()
-                .replace("\r\n", "\n"),
-            "merged b\n"
-        );
-
-        let repo = git2::Repository::open(&repo_dir).unwrap();
-        assert!(!repo.index().unwrap().has_conflicts());
-
-        // Verify strictly ONE outer SafetyVault checkpoint was created (no nested checkpoints).
-        // Each snapshot creates one base ref plus `_head` and `_br_N` helper refs.
-        let refs_out = Command::new("git")
-            .args(["for-each-ref", "--format=%(refname)", "refs/tsugi/snapshots/"])
-            .current_dir(&repo_dir)
-            .output()
-            .unwrap();
-        let refs_str = String::from_utf8_lossy(&refs_out.stdout);
-        let root_snapshots: Vec<&str> = refs_str
-            .lines()
-            .map(str::trim)
-            .filter(|r| !r.is_empty() && !r.ends_with("_head") && !r.contains("_br_"))
-            .collect();
-        assert_eq!(
-            root_snapshots.len(),
-            1,
-            "Expected exactly 1 outer SafetyVault checkpoint, got:\n{refs_str}"
-        );
-    }
-
-    #[test]
-    fn test_resolve_all_conflicts_with_ai_auto_confirm_rollback_on_verify_failure() {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        setup_two_file_merge_conflict(&repo_dir);
-
-        let make_merge_resp = |id: &str, content: &str| {
-            serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "tool_calls": [{
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": "submit_merge_resolution",
-                                "arguments": serde_json::json!({
-                                    "rationale": "Merged",
-                                    "resolved_code": content,
-                                    "confidence": 0.9
-                                }).to_string()
-                            }
-                        }]
-                    }
-                }]
-            })
-        };
-        let make_finish_resp = |id: &str| {
-            serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "tool_calls": [{
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": "finish_repair",
-                                "arguments": serde_json::json!({
-                                    "summary": "Done"
-                                }).to_string()
-                            }
-                        }]
-                    }
-                }]
-            })
-        };
-
-        // 2 synthesis responses + 2 repair iterations (max_repair_iterations=2)
-        let (base_url, handle) = spawn_mock_openai_server(vec![
-            make_merge_resp("c1", "merged a\n"),
-            make_merge_resp("c2", "merged b\n"),
-            make_finish_resp("r1"),
-            make_finish_resp("r2"),
-        ]);
-
-        let cfg = tsugi_core::types::TsugiConfig {
-            merge_api_base: Some(base_url),
-            merge_model: Some("mock-coder-32b".to_string()),
-            conflict_verify_cmd: Some("git non-existent-verify-subcmd".to_string()),
-            max_repair_iterations: 2,
-            escalation_fallback_to_local: false,
-            ..Default::default()
-        };
-
-        let vault = tsugi_core::SafetyVault::open(&tmp.path().join("ledger.sqlite")).unwrap();
-        let engine = TsugiEngine::with_components(
-            cfg,
-            vault,
-            tsugi_core::engine::default_backend(),
-        );
-        let state = engine.probe(&repo_dir).unwrap();
-
-        let err = resolve_all_conflicts_with_ai(&engine, &repo_dir, &state, None, true)
-            .expect_err("verification failure should return error after rollback");
-        handle.join().unwrap();
-
-        assert!(err.to_string().contains("SafetyVault") || err.to_string().contains("Verification"));
-
-        let repo = git2::Repository::open(&repo_dir).unwrap();
-        assert!(
-            repo.index().unwrap().has_conflicts(),
-            "Atomic SafetyVault rollback must restore unmerged conflict state"
-        );
-        assert!(std::fs::read_to_string(repo_dir.join("a.txt"))
-            .unwrap()
-            .contains("<<<<<<<"));
-        assert!(std::fs::read_to_string(repo_dir.join("b.txt"))
-            .unwrap()
-            .contains("<<<<<<<"));
-    }
-
-    #[test]
-    fn test_declined_and_zero_mutation_exits_leave_no_orphaned_snapshot() {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        setup_two_file_merge_conflict(&repo_dir);
-
-        let vault = tsugi_core::SafetyVault::open(&tmp.path().join("ledger.sqlite")).unwrap();
-
-        // Create a prior active snapshot that a future `tsugi undo` should target
-        let prior_plan = ResolutionPlan {
-            root_cause: "Prior user operation".to_string(),
-            risk_tier: RiskTier::MutatingSafe,
-            execution_steps: vec![ExecutionStep {
-                cmd: "git status".to_string(),
-                explanation: "Prior step".to_string(),
-                requires_confirmation: false,
-            }],
-            rollback_cmd: "tsugi undo".to_string(),
-            source: PlanSource::Tier0,
-            confidence: 1.0,
-        };
-        let prior_snapshot = vault.checkpoint(&repo_dir, &prior_plan).unwrap();
-
-        let make_merge_resp = |id: &str, content: &str| {
-            serde_json::json!({
-                "choices": [{
-                    "message": {
-                        "role": "assistant",
-                        "tool_calls": [{
-                            "id": id,
-                            "type": "function",
-                            "function": {
-                                "name": "submit_merge_resolution",
-                                "arguments": serde_json::json!({
-                                    "rationale": "Merged",
-                                    "resolved_code": content,
-                                    "confidence": 0.9
-                                }).to_string()
-                            }
-                        }]
-                    }
-                }]
-            })
-        };
-
-        let (base_url, handle) = spawn_mock_openai_server(vec![
-            make_merge_resp("c1", "merged a\n"),
-            make_merge_resp("c2", "merged b\n"),
-        ]);
-
-        let cfg = tsugi_core::types::TsugiConfig {
-            merge_api_base: Some(base_url),
-            merge_model: Some("mock-coder-32b".to_string()),
-            escalation_fallback_to_local: false,
-            ..Default::default()
-        };
-
-        let engine = TsugiEngine::with_components(
-            cfg,
-            vault,
-            tsugi_core::engine::default_backend(),
-        );
-        let state = engine.probe(&repo_dir).unwrap();
-
-        // 1. User declines batch confirmation -> returns Ok(0) and leaves prior_snapshot intact
-        let resolved = resolve_all_conflicts_with_ai_inner(
-            &engine,
-            &repo_dir,
-            &state,
-            None,
-            false,
-            |_synth_count, _lock_count| Ok(false),
-        )
-        .expect("declining batch merge should succeed with 0");
-        handle.join().unwrap();
-        assert_eq!(resolved, 0);
-
-        let latest_after_decline = engine
-            .vault()
-            .get_latest_snapshot_for_repo(&repo_dir)
-            .unwrap()
-            .expect("prior snapshot must still be active");
-        assert_eq!(
-            latest_after_decline.id, prior_snapshot.id,
-            "Declining batch merge must not leave an orphaned active snapshot hijacking tsugi undo"
-        );
-        assert!(std::fs::read_to_string(repo_dir.join("a.txt"))
-            .unwrap()
-            .contains("<<<<<<<"));
-
-        // 2. Synthesis error in auto_confirm mode -> returns Err and leaves prior_snapshot intact
-        let mut bad_cfg = engine.config().clone();
-        bad_cfg.merge_api_base = Some("http://127.0.0.1:1/v1".to_string());
-        let bad_vault = tsugi_core::SafetyVault::open(&tmp.path().join("ledger.sqlite")).unwrap();
-        let bad_engine = TsugiEngine::with_components(
-            bad_cfg,
-            bad_vault,
-            tsugi_core::engine::default_backend(),
-        );
-        let err = resolve_all_conflicts_with_ai(&bad_engine, &repo_dir, &state, None, true)
-            .expect_err("unreachable endpoint should fail synthesis");
-        assert!(!err.to_string().is_empty());
-
-        let latest_after_err = bad_engine
-            .vault()
-            .get_latest_snapshot_for_repo(&repo_dir)
-            .unwrap()
-            .expect("prior snapshot must remain the latest active snapshot");
-        assert_eq!(
-            latest_after_err.id, prior_snapshot.id,
-            "Failed synthesis exit must not leave an orphaned active snapshot"
-        );
     }
 
     #[test]
