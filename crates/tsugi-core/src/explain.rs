@@ -186,12 +186,35 @@ pub fn explain_command(
         let probe_state = state
             .cloned()
             .unwrap_or_else(crate::engine::empty_probe_state);
-        match crate::backend_client::select_inference_route(
+        let run_local = || -> Result<String, TsugiError> {
+            let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+            let user_prompt = build_explain_user_prompt(
+                cmd,
+                state,
+                budgets.explain_fact_sheet_char_limit,
+                budgets.use_expanded_fact_sheet,
+            );
+            let chatml =
+                crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
+            let (answer, _) = crate::engine::query_local_1_5b_with_messages(
+                &chatml,
+                None,
+                budgets.explain_generation_tokens,
+                config,
+            )?;
+            let trimmed = answer.trim();
+            if trimmed.is_empty() {
+                Err(TsugiError::InferenceError("Empty explanation".into()))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        };
+
+        if let Ok(answer) = crate::inference_router::execute_with_escalation_fallback(
             EscalationTaskKind::SplitOrExplain,
             &probe_state,
             config,
-        ) {
-            InferenceRoute::Escalated(endpoint) => {
+            |endpoint| {
                 let route = InferenceRoute::Escalated(endpoint.clone());
                 let budgets = resolve_inference_budgets(&route, config);
                 let user_prompt = build_explain_user_prompt(
@@ -200,65 +223,23 @@ pub fn explain_command(
                     budgets.explain_fact_sheet_char_limit,
                     budgets.use_expanded_fact_sheet,
                 );
-                match crate::backend_client::query_plain_completion(
-                    &endpoint,
+                let answer = crate::backend_client::query_plain_completion(
+                    endpoint,
                     EXPLAIN_SYSTEM_PROMPT,
                     &user_prompt,
                     budgets.explain_generation_tokens,
                     config,
-                ) {
-                    Ok(answer) if !answer.trim().is_empty() => {
-                        return Ok(answer.trim().to_string());
-                    }
-                    Ok(_) | Err(_) => {
-                        if config.escalation_fallback_to_local
-                            && crate::engine::is_local_1_5b_ready(config)
-                        {
-                            let local_budgets =
-                                resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
-                            let compact_prompt = build_explain_user_prompt(
-                                cmd,
-                                state,
-                                local_budgets.explain_fact_sheet_char_limit,
-                                local_budgets.use_expanded_fact_sheet,
-                            );
-                            let chatml = crate::engine::format_chatml_prompt(
-                                EXPLAIN_SYSTEM_PROMPT,
-                                &compact_prompt,
-                            );
-                            if let Ok((answer, _)) = crate::engine::query_local_1_5b_with_messages(
-                                &chatml,
-                                None,
-                                local_budgets.explain_generation_tokens,
-                                config,
-                            ) && !answer.trim().is_empty()
-                            {
-                                return Ok(answer.trim().to_string());
-                            }
-                        }
-                    }
+                )?;
+                let trimmed = answer.trim();
+                if trimmed.is_empty() {
+                    Err(TsugiError::InferenceError("Empty explanation".into()))
+                } else {
+                    Ok(trimmed.to_string())
                 }
-            }
-            InferenceRoute::Local1_5B => {
-                let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
-                let user_prompt = build_explain_user_prompt(
-                    cmd,
-                    state,
-                    budgets.explain_fact_sheet_char_limit,
-                    budgets.use_expanded_fact_sheet,
-                );
-                let chatml =
-                    crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
-                if let Ok((answer, _)) = crate::engine::query_local_1_5b_with_messages(
-                    &chatml,
-                    None,
-                    budgets.explain_generation_tokens,
-                    config,
-                ) && !answer.trim().is_empty()
-                {
-                    return Ok(answer.trim().to_string());
-                }
-            }
+            },
+            run_local,
+        ) {
+            return Ok(answer);
         }
     }
 
