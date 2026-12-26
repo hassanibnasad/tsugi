@@ -10,6 +10,7 @@
 //! - Merge commit pollution in feature branch
 
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
 
 use anyhow::{Context, Result};
@@ -114,22 +115,21 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         });
     }
 
-    // 2. Query commits ahead/behind base using git CLI
+    // 2. Query commits ahead/behind base using hardened git runner
     let rev_range = format!("{}..HEAD", base_branch);
-    let log_output = Command::new("git")
-        .args(["log", &rev_range, "--oneline"])
-        .current_dir(repo_path)
-        .output();
+    let log_output = tsugi_core::executor::run_git_args(
+        repo_path,
+        &["log", &rev_range, "--oneline"],
+        30,
+    );
 
     let commit_lines: Vec<String> = match log_output {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            stdout
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect()
-        }
+        Ok(out) if out.success => out
+            .stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
         _ => Vec::new(),
     };
 
@@ -150,11 +150,8 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
         let wip_commits: Vec<&String> = commit_lines
             .iter()
             .filter(|c| {
-                let lower = c.to_lowercase();
-                lower.contains("wip")
-                    || lower.contains("fixup!")
-                    || lower.contains("squash!")
-                    || lower.contains("temp")
+                let msg_part = c.split_once(' ').map(|x| x.1).unwrap_or(c.as_str());
+                tsugi_core::log_analysis::is_wip_commit_message(msg_part)
             })
             .collect();
 
@@ -172,15 +169,11 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
             });
         }
 
-        // 4. Conventional Commits format
-        let conventional_prefixes = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"];
+        // 4. Conventional Commits format (shared canonical rule with `log_analysis`)
         let mut non_conventional = 0;
         for line in &commit_lines {
             let msg_part = line.split_once(' ').map(|x| x.1).unwrap_or("");
-            let is_conv = conventional_prefixes.iter().any(|&p| {
-                msg_part.starts_with(&format!("{}:", p)) || msg_part.starts_with(&format!("{}(", p))
-            });
-            if !is_conv {
+            if !tsugi_core::log_analysis::is_conventional_commit_message(msg_part) {
                 non_conventional += 1;
             }
         }
@@ -225,13 +218,16 @@ pub fn run_pr_check(repo_path: &Path, custom_base: Option<&str>) -> Result<PrChe
 
     // 6. Secret scanning on three-dot merge-base diff (only changes introduced by this branch)
     let diff_range = format!("{}...HEAD", base_branch);
-    let diff_output = Command::new("git")
-        .args(["diff", &diff_range])
-        .current_dir(repo_path)
-        .output();
+    let diff_output = tsugi_core::executor::run_git_args(
+        repo_path,
+        &["diff", &diff_range],
+        60,
+    );
 
-    if let Ok(out) = diff_output {
-        let diff_str = String::from_utf8_lossy(&out.stdout);
+    if let Ok(out) = diff_output
+        && out.success
+    {
+        let diff_str = out.stdout;
         let detected_secrets = scan_diff_for_secrets(&diff_str);
 
         if detected_secrets.is_empty() {
@@ -411,5 +407,35 @@ mod tests {
         run_git(&["switch", "feat/clean-pr"]);
         let report = run_pr_check(tmp.path(), Some("main")).unwrap();
         assert!(report.is_ready(), "unrelated commit on main must not fail feat branch PR check");
+    }
+
+    #[test]
+    fn test_pr_check_wip_and_conventional_rules_avoid_false_positives() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@test.com"]);
+        std::fs::write(tmp.path().join("app.txt"), "base\n").unwrap();
+        run_git(&["add", "app.txt"]);
+        run_git(&["commit", "-m", "chore: initial commit"]);
+
+        run_git(&["switch", "-c", "feat/template-cleanup"]);
+        std::fs::write(tmp.path().join("tpl.txt"), "tpl\n").unwrap();
+        run_git(&["add", "tpl.txt"]);
+        run_git(&["commit", "-m", "Feat: attempt template migration and wiped cache"]);
+
+        let report = run_pr_check(tmp.path(), Some("main")).unwrap();
+        assert!(report.is_ready(), "benign words 'attempt', 'template', 'wiped' must pass WIP check");
+        let conv = report.items.iter().find(|i| i.title == "Conventional Commits").unwrap();
+        assert_eq!(conv.severity, CheckSeverity::Passed);
     }
 }
