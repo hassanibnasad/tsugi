@@ -151,11 +151,10 @@ pub fn probe_server_health(port: u16) -> (bool, bool) {
     if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_err() {
         return (false, false);
     }
-    let client = match reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_millis(200))
-        .timeout(Duration::from_millis(600))
-        .build()
-    {
+    let client = match crate::inference_router::build_http_client(
+        Duration::from_millis(200),
+        Duration::from_millis(600),
+    ) {
         Ok(c) => c,
         Err(_) => return (true, false),
     };
@@ -166,33 +165,24 @@ pub fn probe_server_health(port: u16) -> (bool, bool) {
 }
 
 fn detect_server_capabilities(server_bin: &Path) -> ServerCapabilities {
-    let cache = SERVER_CAPS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((ref cached_path, caps)) = *guard
-            && cached_path == server_bin {
-                return caps;
-            }
-
-    let mut caps = ServerCapabilities::default();
-    if let Ok(out) = Command::new(server_bin)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .output()
-    {
-        let help_text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        caps.kv_cache_type =
-            help_text.contains("--cache-type-k") && help_text.contains("--cache-type-v");
-        caps.parallel = help_text.contains("--parallel");
-    }
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((server_bin.to_path_buf(), caps));
-    }
-    caps
+    crate::inference_router::cache_binary_probe(&SERVER_CAPS_CACHE, server_bin, || {
+        let mut caps = ServerCapabilities::default();
+        if let Ok(out) = Command::new(server_bin)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .output()
+        {
+            let help_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            caps.kv_cache_type =
+                help_text.contains("--cache-type-k") && help_text.contains("--cache-type-v");
+            caps.parallel = help_text.contains("--parallel");
+        }
+        caps
+    })
 }
 
 fn pick_available_port(preferred: u16) -> u16 {
