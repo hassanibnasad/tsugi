@@ -6,17 +6,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::config;
 use crate::engine::{
-    empty_probe_state, ensure_grammar_content, format_chatml_prompt, is_local_1_5b_ready,
+    empty_probe_state, ensure_grammar_content, format_chatml_prompt,
     query_local_1_5b_with_messages,
 };
 use crate::tier0_split::is_scratch_or_temp_file;
 use crate::types::{
-    ChangedFile, EscalatedEndpoint, EscalationTaskKind, InferenceRoute, ProposedCommit,
-    SplitCommitPlan, TsugiConfig, TsugiError, resolve_inference_budgets,
+    ChangedFile, EscalationTaskKind, InferenceRoute, ProposedCommit, SplitCommitPlan, TsugiConfig,
+    TsugiError, resolve_inference_budgets,
 };
 
 const TSUGI_SPLIT_GBNF: &str = include_str!("../../../grammars/tsugi_split.gbnf");
@@ -33,6 +33,23 @@ pub fn ensure_split_grammar_file(path: &Path) -> Result<(), TsugiError> {
     ensure_grammar_content(path, TSUGI_SPLIT_GBNF)
 }
 
+fn split_with_local_1_5b(
+    files: &[ChangedFile],
+    config: &TsugiConfig,
+) -> Result<SplitCommitPlan, TsugiError> {
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+    run_split_with_retry(files, &budgets, "Split", |user_prompt| {
+        let chatml_prompt = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, user_prompt);
+        query_local_1_5b_with_messages(
+            &chatml_prompt,
+            Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
+            budgets.split_generation_tokens,
+            config,
+        )
+        .map(|(raw, _)| raw)
+    })
+}
+
 /// Cluster changed files using either the configured escalated backend (expanded context,
 /// no ChatML/GBNF) or the local 1.5B SLM (compact prompt + GBNF grammar constraints).
 pub fn split_with_llm(
@@ -40,56 +57,48 @@ pub fn split_with_llm(
     config: &TsugiConfig,
 ) -> Result<SplitCommitPlan, TsugiError> {
     let probe_state = empty_probe_state();
-    match crate::backend_client::select_inference_route(
+    crate::inference_router::execute_with_escalation_fallback(
         EscalationTaskKind::SplitOrExplain,
         &probe_state,
         config,
-    ) {
-        InferenceRoute::Escalated(endpoint) => {
-            match split_with_escalated_endpoint(files, &endpoint, config) {
-                Ok(plan) => return Ok(plan),
-                Err(e) => {
-                    if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
-                        warn!("Escalated split inference failed ({e}); falling back to local 1.5B");
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        InferenceRoute::Local1_5B => {}
-    }
-
-    split_with_local_1_5b(files, config)
+        |endpoint| {
+            let route = InferenceRoute::Escalated(endpoint.clone());
+            let budgets = resolve_inference_budgets(&route, config);
+            run_split_with_retry(files, &budgets, "Escalated split", |user_prompt| {
+                crate::backend_client::query_plain_completion(
+                    endpoint,
+                    SPLIT_SYSTEM_PROMPT,
+                    user_prompt,
+                    budgets.split_generation_tokens,
+                    config,
+                )
+            })
+        },
+        || split_with_local_1_5b(files, config),
+    )
 }
 
-fn split_with_escalated_endpoint(
+fn run_split_with_retry(
     files: &[ChangedFile],
-    endpoint: &EscalatedEndpoint,
-    config: &TsugiConfig,
+    budgets: &crate::types::InferenceBudgets,
+    label: &str,
+    mut query_fn: impl FnMut(&str) -> Result<String, TsugiError>,
 ) -> Result<SplitCommitPlan, TsugiError> {
-    let route = InferenceRoute::Escalated(endpoint.clone());
-    let budgets = resolve_inference_budgets(&route, config);
     let user_prompt = build_split_user_prompt_with_budget(
         files,
         budgets.split_max_files,
         budgets.split_prompt_char_limit,
         budgets.split_preview_lines,
     );
-    debug!("Escalated split prompt ({} chars)", user_prompt.len());
+    debug!("{label} prompt ({} chars)", user_prompt.len());
 
-    let raw_output = crate::backend_client::query_plain_completion(
-        endpoint,
-        SPLIT_SYSTEM_PROMPT,
-        &user_prompt,
-        budgets.split_generation_tokens,
-        config,
-    )?;
-
-    debug!("Raw escalated split output: {}", raw_output);
+    let raw_output = query_fn(&user_prompt)?;
+    debug!("Raw {label} output: {}", raw_output);
     let mut plan = parse_split_json(&raw_output)?;
     normalize_split_plan(&mut plan, files);
 
+    // Retry once with just omitted non-scratch files so the model can assign semantic
+    // messages to files missed due to output truncation or few-shot anchoring.
     let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
     if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
         let retry_user_prompt = build_split_user_prompt_with_budget(
@@ -99,16 +108,11 @@ fn split_with_escalated_endpoint(
             budgets.split_preview_lines,
         );
         debug!(
-            "Retrying escalated split inference for {} omitted non-scratch file(s)",
+            "Retrying {label} inference for {} omitted non-scratch file(s)",
             missing_after_pass1.len()
         );
-        if let Ok(retry_raw) = crate::backend_client::query_plain_completion(
-            endpoint,
-            SPLIT_SYSTEM_PROMPT,
-            &retry_user_prompt,
-            budgets.split_generation_tokens,
-            config,
-        ) && let Ok(mut retry_plan) = parse_split_json(&retry_raw)
+        if let Ok(retry_raw) = query_fn(&retry_user_prompt)
+            && let Ok(mut retry_plan) = parse_split_json(&retry_raw)
         {
             normalize_split_plan(&mut retry_plan, &missing_after_pass1);
             plan.commits.extend(retry_plan.commits);
@@ -119,72 +123,7 @@ fn split_with_escalated_endpoint(
     reconcile_unassigned_non_scratch(&mut plan, files);
 
     info!(
-        "Escalated split inference complete: {} commits produced, {} unassigned files",
-        plan.commits.len(),
-        plan.unassigned_files.len()
-    );
-
-    Ok(plan)
-}
-
-fn split_with_local_1_5b(
-    files: &[ChangedFile],
-    config: &TsugiConfig,
-) -> Result<SplitCommitPlan, TsugiError> {
-    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
-    let user_prompt = build_split_user_prompt_with_budget(
-        files,
-        budgets.split_max_files,
-        budgets.split_prompt_char_limit,
-        budgets.split_preview_lines,
-    );
-    let chatml_prompt = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &user_prompt);
-    debug!("Split prompt:\n{}", chatml_prompt);
-
-    let (raw_output, _tier) = query_local_1_5b_with_messages(
-        &chatml_prompt,
-        Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
-        budgets.split_generation_tokens,
-        config,
-    )?;
-
-    debug!("Raw split output: {}", raw_output);
-
-    let mut plan = parse_split_json(&raw_output)?;
-    normalize_split_plan(&mut plan, files);
-
-    // Retry once with just omitted non-scratch files so the SLM can assign semantic
-    // messages to files missed due to output truncation or few-shot anchoring.
-    let missing_after_pass1 = collect_unassigned_non_scratch(&plan, files);
-    if !missing_after_pass1.is_empty() && !plan.commits.is_empty() {
-        let retry_user_prompt = build_split_user_prompt_with_budget(
-            &missing_after_pass1,
-            budgets.split_max_files,
-            budgets.split_prompt_char_limit,
-            budgets.split_preview_lines,
-        );
-        let retry_chatml = format_chatml_prompt(SPLIT_SYSTEM_PROMPT, &retry_user_prompt);
-        debug!(
-            "Retrying split inference for {} omitted non-scratch file(s)",
-            missing_after_pass1.len()
-        );
-        if let Ok((retry_raw, _)) = query_local_1_5b_with_messages(
-            &retry_chatml,
-            Some(("tsugi_split.gbnf", TSUGI_SPLIT_GBNF)),
-            budgets.split_generation_tokens,
-            config,
-        )
-            && let Ok(mut retry_plan) = parse_split_json(&retry_raw) {
-                normalize_split_plan(&mut retry_plan, &missing_after_pass1);
-                plan.commits.extend(retry_plan.commits);
-                normalize_split_plan(&mut plan, files);
-            }
-    }
-
-    reconcile_unassigned_non_scratch(&mut plan, files);
-
-    info!(
-        "Split inference complete: {} commits produced, {} unassigned files",
+        "{label} inference complete: {} commits produced, {} unassigned files",
         plan.commits.len(),
         plan.unassigned_files.len()
     );
