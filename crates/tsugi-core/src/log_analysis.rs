@@ -20,6 +20,54 @@ pub struct LogAnalysisReport {
     pub recommendations: Vec<String>,
 }
 
+const CONVENTIONAL_PREFIXES: &[&str] = &[
+    "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
+];
+
+/// Return `true` when a commit subject (message only, never SHA or author) indicates a
+/// work-in-progress or temporary commit, using word boundaries to avoid false positives on
+/// words like `"attempt"`, `"template"`, `"wiped"`, or `"swipe"`.
+pub fn is_wip_commit_message(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower == "wip"
+        || lower == "temp"
+        || lower.starts_with("fixup!")
+        || lower.starts_with("squash!")
+        || lower.starts_with("[wip]")
+        || lower.starts_with("(wip)")
+        || lower.contains("temp commit")
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("wip")
+        && rest.starts_with([':', ' ', '-', '(', '[', '/', '_', '.', ','])
+    {
+        return true;
+    }
+    false
+}
+
+/// Return `true` when a commit subject conforms to Conventional Commits
+/// (`<type>[optional (scope)][optional !]: <description>`), case-insensitively.
+pub fn is_conventional_commit_message(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    let Some(colon_idx) = trimmed.find(':') else {
+        return false;
+    };
+    let prefix_part = trimmed[..colon_idx].trim().trim_end_matches('!');
+    let type_part = if let Some(paren_idx) = prefix_part.find('(') {
+        &prefix_part[..paren_idx]
+    } else {
+        prefix_part
+    };
+    CONVENTIONAL_PREFIXES
+        .iter()
+        .any(|&p| p.eq_ignore_ascii_case(type_part))
+}
+
 /// Analyze recent commit history and produce a health report.
 pub fn analyze_commits(commits: &[CommitEntry]) -> LogAnalysisReport {
     if commits.is_empty() {
@@ -39,10 +87,6 @@ pub fn analyze_commits(commits: &[CommitEntry]) -> LogAnalysisReport {
     let mut merge_count = 0;
     let mut authors: HashMap<String, usize> = HashMap::new();
 
-    let conventional_prefixes = [
-        "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert",
-    ];
-
     for c in commits {
         *authors.entry(c.author.clone()).or_insert(0) += 1;
 
@@ -54,29 +98,12 @@ pub fn analyze_commits(commits: &[CommitEntry]) -> LogAnalysisReport {
             merge_count += 1;
         }
 
-        // Check WIP
-        if lower.starts_with("wip")
-            || lower.starts_with("fixup!")
-            || lower.starts_with("squash!")
-            || lower.contains("temp commit")
-            || lower == "wip"
-            || lower == "temp"
-        {
+        if is_wip_commit_message(msg) {
             wip_count += 1;
         }
 
-        // Check Conventional Commits: <type>[optional scope]: <description>
-        if let Some(colon_idx) = msg.find(':') {
-            let prefix_part = &msg[..colon_idx].trim();
-            // strip optional (scope)
-            let type_part = if let Some(paren_idx) = prefix_part.find('(') {
-                &prefix_part[..paren_idx]
-            } else {
-                prefix_part
-            };
-            if conventional_prefixes.iter().any(|&p| p.eq_ignore_ascii_case(type_part)) {
-                conventional_count += 1;
-            }
+        if is_conventional_commit_message(msg) {
+            conventional_count += 1;
         }
     }
 
@@ -160,5 +187,31 @@ mod tests {
         assert_eq!(report.wip_commits_count, 1);
         assert_eq!(report.conventional_commits_count, 2);
         assert_eq!(report.author_distribution[0], ("Alice".to_string(), 2));
+    }
+
+    #[test]
+    fn test_is_wip_commit_message_avoids_false_positives() {
+        for benign in [
+            "feat: attempt template migration",
+            "fix: wiped stale cache",
+            "chore: swipe gesture support",
+            "docs: temporary workaround note",
+            "refactor(template): simplify layout",
+        ] {
+            assert!(!is_wip_commit_message(benign), "false positive on {benign:?}");
+        }
+        for wip in [
+            "WIP: partial work",
+            "wip",
+            "[WIP] draft",
+            "(wip) savepoint",
+            "wip-branch save",
+            "fixup! feat: init",
+            "squash! fix: bug",
+            "temp commit",
+            "temp",
+        ] {
+            assert!(is_wip_commit_message(wip), "missed WIP on {wip:?}");
+        }
     }
 }
