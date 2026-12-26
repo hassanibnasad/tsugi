@@ -4,7 +4,6 @@
 //! of `git reflog` archaeology and `git fsck --unreachable`.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::Result;
 use colored::Colorize;
@@ -26,14 +25,16 @@ pub fn find_lost_commits(repo_path: &Path, limit: usize) -> Result<Vec<LostCommi
     let mut seen_shas = std::collections::HashSet::new();
 
     // 1. Reflog archaeology: examine commits in reflog that are no longer HEAD or branches
-    let reflog_out = Command::new("git")
-        .args(["reflog", "-n", "60", "--pretty=format:%h|%H|%an|%cr|%s"])
-        .current_dir(repo_path)
-        .output();
+    let reflog_out = tsugi_core::executor::run_git_args(
+        repo_path,
+        &["reflog", "-n", "60", "--pretty=format:%h|%H|%an|%cr|%s"],
+        30,
+    );
 
-    if let Ok(out) = reflog_out {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
+    if let Ok(out) = reflog_out
+        && out.success
+    {
+        for line in out.stdout.lines() {
             let parts: Vec<&str> = line.split('|').collect();
             if parts.len() >= 5 {
                 let sha_short = parts[0].to_string();
@@ -42,9 +43,7 @@ pub fn find_lost_commits(repo_path: &Path, limit: usize) -> Result<Vec<LostCommi
                 let date = parts[3].to_string();
                 let message = parts[4..].join("|");
 
-                // Filter out standard checkout switches, keep resets/commits
-                if !seen_shas.contains(&sha_short) {
-                    seen_shas.insert(sha_short.clone());
+                if seen_shas.insert(sha_short.clone()) {
                     commits.push(LostCommit {
                         sha_short,
                         sha_full,
@@ -58,41 +57,49 @@ pub fn find_lost_commits(repo_path: &Path, limit: usize) -> Result<Vec<LostCommi
         }
     }
 
-    // 2. Fsck unreachable search
-    let fsck_out = Command::new("git")
-        .args(["fsck", "--unreachable", "--no-reflogs"])
-        .current_dir(repo_path)
-        .output();
+    // 2. Fsck unreachable search (batched metadata query instead of N+1 git log subprocesses)
+    let fsck_out = tsugi_core::executor::run_git_args(
+        repo_path,
+        &["fsck", "--unreachable", "--no-reflogs"],
+        60,
+    );
 
-    if let Ok(out) = fsck_out {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            if line.starts_with("unreachable commit ") {
-                let sha = line.trim_start_matches("unreachable commit ").trim();
+    if let Ok(out) = fsck_out
+        && out.success
+    {
+        let mut unreachable_oids = Vec::new();
+        for line in out.stdout.lines() {
+            if let Some(rest) = line.strip_prefix("unreachable commit ") {
+                let sha = rest.trim();
                 let sha_short = if sha.len() >= 7 { &sha[..7] } else { sha };
+                if seen_shas.insert(sha_short.to_string()) {
+                    unreachable_oids.push(sha.to_string());
+                }
+            }
+        }
 
-                if !seen_shas.contains(sha_short) {
-                    seen_shas.insert(sha_short.to_string());
-
-                    // Inspect commit info
-                    let show_out = Command::new("git")
-                        .args(["log", "-1", "--pretty=format:%an|%cr|%s", sha])
-                        .current_dir(repo_path)
-                        .output();
-
-                    if let Ok(s_out) = show_out {
-                        let text = String::from_utf8_lossy(&s_out.stdout);
-                        let p: Vec<&str> = text.split('|').collect();
-                        let author = p.first().copied().unwrap_or("Unknown").to_string();
-                        let date = p.get(1).copied().unwrap_or("Unknown").to_string();
-                        let message = p.get(2..).map(|s| s.join("|")).unwrap_or_else(|| "No message".into());
-
+        let remaining = limit.saturating_sub(commits.len());
+        if remaining > 0 && !unreachable_oids.is_empty() {
+            unreachable_oids.truncate(remaining);
+            let mut log_args = vec![
+                "log".to_string(),
+                "--no-walk".to_string(),
+                "--pretty=format:%h|%H|%an|%cr|%s".to_string(),
+            ];
+            log_args.extend(unreachable_oids);
+            let arg_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+            if let Ok(log_out) = tsugi_core::executor::run_git_args(repo_path, &arg_refs, 30)
+                && log_out.success
+            {
+                for line in log_out.stdout.lines() {
+                    let p: Vec<&str> = line.split('|').collect();
+                    if p.len() >= 5 {
                         commits.push(LostCommit {
-                            sha_short: sha_short.to_string(),
-                            sha_full: sha.to_string(),
-                            message,
-                            author,
-                            date,
+                            sha_short: p[0].to_string(),
+                            sha_full: p[1].to_string(),
+                            author: p[2].to_string(),
+                            date: p[3].to_string(),
+                            message: p[4..].join("|"),
                             source: "dangling object",
                         });
                     }
