@@ -246,6 +246,447 @@ pub fn execute_plan(
 
 const GIT_COMMAND_TIMEOUT_SECS: u64 = 120;
 
+/// Structured outcome from running a bounded Git subprocess.
+#[derive(Debug, Clone)]
+pub struct GitCommandOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// Policy controlling how `&&`-chained command strings are split into segments.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainSplitPolicy {
+    pub forbid_shell_ops: bool,
+    pub allow_literal_backslash: bool,
+}
+
+/// Split a command string on unquoted `&&` into trimmed segment strings.
+pub fn split_chain_segments(cmd: &str, policy: ChainSplitPolicy) -> Result<Vec<String>, TsugiError> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err(if policy.forbid_shell_ops {
+            TsugiError::PolicyViolation("Empty command step encountered".to_string())
+        } else {
+            TsugiError::ExecutionFailed {
+                cmd: cmd.to_string(),
+                reason: "Empty verification command".to_string(),
+            }
+        });
+    }
+
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = trimmed.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+            continue;
+        }
+
+        if policy.allow_literal_backslash {
+            if c == '\\' && in_double && chars.peek() == Some(&'"') {
+                current.push(c);
+                if let Some(next_q) = chars.next() {
+                    current.push(next_q);
+                }
+                continue;
+            }
+        } else if c == '\\' && !in_single {
+            current.push(c);
+            escaped = true;
+            continue;
+        }
+
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(c);
+            continue;
+        }
+
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            current.push(c);
+            continue;
+        }
+
+        if policy.forbid_shell_ops
+            && !in_single
+            && (c == '`' || (c == '$' && chars.peek() == Some(&'(')))
+        {
+            return Err(TsugiError::PolicyViolation(format!(
+                "Command '{}' contains forbidden shell substitution syntax",
+                cmd
+            )));
+        }
+
+        if !in_single && !in_double {
+            if policy.forbid_shell_ops && matches!(c, ';' | '|' | '\n' | '\r' | '>' | '<') {
+                return Err(TsugiError::PolicyViolation(format!(
+                    "Command '{}' contains forbidden shell operator '{}'",
+                    cmd, c
+                )));
+            }
+            if c == '&' {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                    let seg = current.trim().to_string();
+                    if seg.is_empty() && !policy.forbid_shell_ops {
+                        return Err(TsugiError::ExecutionFailed {
+                            cmd: cmd.to_string(),
+                            reason: "Invalid '&&' with empty command segment".to_string(),
+                        });
+                    }
+                    segments.push(seg);
+                    current.clear();
+                    continue;
+                } else if policy.forbid_shell_ops {
+                    return Err(TsugiError::PolicyViolation(format!(
+                        "Command '{}' contains unsupported background operator '&'",
+                        cmd
+                    )));
+                }
+            }
+        }
+
+        current.push(c);
+    }
+
+    if !policy.forbid_shell_ops && (in_single || in_double) {
+        return Err(TsugiError::ExecutionFailed {
+            cmd: cmd.to_string(),
+            reason: "Unclosed quote in verification command".to_string(),
+        });
+    }
+
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    } else if !segments.is_empty() {
+        return Err(if policy.forbid_shell_ops {
+            TsugiError::PolicyViolation(format!(
+                "Command '{}' has trailing '&&' with no following git command",
+                cmd
+            ))
+        } else {
+            TsugiError::ExecutionFailed {
+                cmd: cmd.to_string(),
+                reason: "Trailing '&&' in verification command".to_string(),
+            }
+        });
+    }
+
+    Ok(segments)
+}
+
+/// Execution specification for the unified bounded subprocess runner.
+pub(crate) struct ProcessSpec<'a> {
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub timeout: Duration,
+    pub env: &'a [(&'a str, &'a str)],
+    pub non_interactive_git: bool,
+    pub max_stdout_bytes: Option<usize>,
+    pub max_stderr_bytes: Option<usize>,
+    pub windows_cmd_fallback: bool,
+    pub stdin_bytes: Option<&'a [u8]>,
+}
+
+pub(crate) enum CaptureMode<'a> {
+    /// Split on `\n`/`\r`, trim/skip empty lines, emit live to observer.
+    ObservedLines(Option<&'a dyn ExecutionObserver>),
+    /// Preserve raw chunk bytes up to optional byte caps (drains pipes to avoid deadlocks).
+    RawBytes,
+}
+
+pub(crate) struct RawProcessOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+}
+
+/// Normalize Windows wrapper scripts (`.cmd` / `.bat`) with fallback to the bare name.
+pub(crate) fn normalize_windows_program_candidates(prog: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return vec![prog.to_string()];
+    }
+    match prog.to_ascii_lowercase().as_str() {
+        "npm" => vec!["npm.cmd".to_string(), "npm".to_string()],
+        "pnpm" => vec!["pnpm.cmd".to_string(), "pnpm".to_string()],
+        "yarn" => vec!["yarn.cmd".to_string(), "yarn".to_string()],
+        "npx" => vec!["npx.cmd".to_string(), "npx".to_string()],
+        "bundle" => vec![
+            "bundle.cmd".to_string(),
+            "bundle.bat".to_string(),
+            "bundle".to_string(),
+        ],
+        _ => vec![prog.to_string()],
+    }
+}
+
+pub(crate) fn apply_non_interactive_git_env(cmd: &mut Command) {
+    cmd.env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+}
+
+/// Spawn a subprocess with bounded wall-clock timeout, optional stdin payload,
+/// dual pipe pump threads, and either live line-observer streaming or raw byte capture.
+pub(crate) fn run_process(
+    spec: &ProcessSpec<'_>,
+    mode: CaptureMode<'_>,
+) -> Result<RawProcessOutput, TsugiError> {
+    let candidates = if spec.windows_cmd_fallback {
+        normalize_windows_program_candidates(spec.program)
+    } else {
+        vec![spec.program.to_string()]
+    };
+
+    let mut spawned = None;
+    let mut last_not_found = String::new();
+    let display_cmd = if spec.args.is_empty() {
+        spec.program.to_string()
+    } else {
+        format!("{} {}", spec.program, spec.args.join(" "))
+    };
+
+    for cand in candidates {
+        let mut command = Command::new(&cand);
+        command
+            .args(spec.args)
+            .current_dir(spec.cwd)
+            .stdin(if spec.stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if spec.non_interactive_git {
+            apply_non_interactive_git_env(&mut command);
+        }
+        for &(k, v) in spec.env {
+            command.env(k, v);
+        }
+
+        match command.spawn() {
+            Ok(c) => {
+                spawned = Some(c);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && spec.windows_cmd_fallback => {
+                last_not_found = format!("{cand}: {e}");
+            }
+            Err(e) => {
+                return Err(TsugiError::ExecutionFailed {
+                    cmd: display_cmd,
+                    reason: format!("Failed to spawn process '{}': {e}", cand),
+                });
+            }
+        }
+    }
+
+    let mut child = spawned.ok_or_else(|| TsugiError::ExecutionFailed {
+        cmd: display_cmd.clone(),
+        reason: if last_not_found.is_empty() {
+            format!("tool '{}' not found", spec.program)
+        } else {
+            format!("tool '{}' not found ({last_not_found})", spec.program)
+        },
+    })?;
+
+    let is_line_mode = matches!(mode, CaptureMode::ObservedLines(_));
+    let observer = match mode {
+        CaptureMode::ObservedLines(obs) => obs,
+        CaptureMode::RawBytes => None,
+    };
+
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    let stdout_handle = child.stdout.take().map(|out| {
+        let tx_out = tx.clone();
+        std::thread::spawn(move || {
+            if is_line_mode {
+                pump_lines(out, false, tx_out);
+            } else {
+                pump_raw_bytes(out, false, tx_out);
+            }
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|err| {
+        let tx_err = tx.clone();
+        std::thread::spawn(move || {
+            if is_line_mode {
+                pump_lines(err, true, tx_err);
+            } else {
+                pump_raw_bytes(err, true, tx_err);
+            }
+        })
+    });
+    drop(tx);
+
+    // Write stdin on a dedicated thread so large payloads cannot deadlock with full stdout/stderr pipes.
+    let stdin_handle = if let Some(bytes) = spec.stdin_bytes {
+        let owned = bytes.to_vec();
+        child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            })
+        })
+    } else {
+        None
+    };
+
+    let started = Instant::now();
+    let mut stdout_buf: Vec<u8> = Vec::new();
+    let mut stderr_buf: Vec<u8> = Vec::new();
+    let mut stdout_lines: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
+    let mut status_opt = None;
+    let mut timed_out = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok((is_stderr, chunk)) => {
+                if is_line_mode {
+                    let line = String::from_utf8_lossy(&chunk).into_owned();
+                    if is_stderr {
+                        stderr_lines.push(line.clone());
+                    } else {
+                        stdout_lines.push(line.clone());
+                    }
+                    if let Some(obs) = observer {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            obs.on_step_output(trimmed);
+                        }
+                    }
+                } else if is_stderr {
+                    append_capped(&mut stderr_buf, &chunk, spec.max_stderr_bytes);
+                } else {
+                    append_capped(&mut stdout_buf, &chunk, spec.max_stdout_bytes);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if status_opt.is_none() {
+                    status_opt = child.wait().ok();
+                }
+                break;
+            }
+        }
+
+        if status_opt.is_none()
+            && let Ok(Some(st)) = child.try_wait()
+        {
+            status_opt = Some(st);
+        }
+
+        if status_opt.is_none() && started.elapsed() >= spec.timeout {
+            timed_out = true;
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+    }
+
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+
+    if is_line_mode {
+        stdout_buf = stdout_lines.join("\n").into_bytes();
+        stderr_buf = stderr_lines.join("\n").into_bytes();
+    }
+
+    Ok(RawProcessOutput {
+        status: status_opt,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        timed_out,
+    })
+}
+
+fn append_capped(dst: &mut Vec<u8>, chunk: &[u8], cap: Option<usize>) {
+    match cap {
+        Some(limit) => {
+            if dst.len() < limit {
+                let remaining = limit - dst.len();
+                let take = remaining.min(chunk.len());
+                dst.extend_from_slice(&chunk[..take]);
+            }
+        }
+        None => dst.extend_from_slice(chunk),
+    }
+}
+
+/// Execute `git <args...>` with non-interactive env hardening and wall-clock timeout.
+pub fn run_git_args(
+    repo_path: &Path,
+    args: &[&str],
+    timeout_secs: u64,
+) -> Result<GitCommandOutput, TsugiError> {
+    run_git_args_with_env(repo_path, args, &[], None, timeout_secs)
+}
+
+/// Execute `git <args...>` with custom env overrides, optional stdin payload,
+/// non-interactive env hardening, and wall-clock timeout.
+pub fn run_git_args_with_env(
+    repo_path: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+) -> Result<GitCommandOutput, TsugiError> {
+    let raw = run_git_args_raw(repo_path, args, env, stdin_bytes, timeout_secs)?;
+    Ok(GitCommandOutput {
+        success: !raw.timed_out && raw.status.is_some_and(|s| s.success()),
+        exit_code: raw.status.and_then(|s| s.code()),
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+        timed_out: raw.timed_out,
+    })
+}
+
+pub(crate) fn run_git_args_raw(
+    repo_path: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+    timeout_secs: u64,
+) -> Result<RawProcessOutput, TsugiError> {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let spec = ProcessSpec {
+        program: "git",
+        args: &owned_args,
+        cwd: repo_path,
+        timeout: Duration::from_secs(timeout_secs),
+        env,
+        non_interactive_git: true,
+        max_stdout_bytes: None,
+        max_stderr_bytes: None,
+        windows_cmd_fallback: false,
+        stdin_bytes,
+    };
+    run_process(&spec, CaptureMode::RawBytes)
+}
+
 /// Execute a single Git command (or an `&&`-chained sequence of Git commands) and return stdout.
 pub fn execute_git_command(cmd: &str, repo_path: &Path) -> Result<String, TsugiError> {
     execute_git_command_with_observer(cmd, repo_path, None)
@@ -271,101 +712,45 @@ pub fn execute_git_command_with_observer(
     let timeout = Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS);
 
     for parts in segments {
-        let mut child = Command::new(&parts[0])
-            .args(&parts[1..])
-            .current_dir(repo_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("GIT_EDITOR", "true")
-            .env("GIT_SEQUENCE_EDITOR", "true")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .spawn()
-            .map_err(|e| TsugiError::ExecutionFailed {
+        let spec = ProcessSpec {
+            program: &parts[0],
+            args: &parts[1..],
+            cwd: repo_path,
+            timeout,
+            env: &[],
+            non_interactive_git: true,
+            max_stdout_bytes: None,
+            max_stderr_bytes: None,
+            windows_cmd_fallback: false,
+            stdin_bytes: None,
+        };
+        let raw = run_process(&spec, CaptureMode::ObservedLines(observer)).map_err(|e| {
+            TsugiError::ExecutionFailed {
                 cmd: cmd.to_string(),
-                reason: format!("Failed to spawn process: {e}"),
-            })?;
-
-        let (tx, rx) = mpsc::channel::<(bool, String)>();
-        let stdout_handle = child.stdout.take().map(|out| {
-            let tx_out = tx.clone();
-            std::thread::spawn(move || pump_stream(out, false, tx_out))
-        });
-        let stderr_handle = child.stderr.take().map(|err| {
-            let tx_err = tx.clone();
-            std::thread::spawn(move || pump_stream(err, true, tx_err))
-        });
-        drop(tx);
-
-        let started = Instant::now();
-        let mut stdout_lines = Vec::new();
-        let mut stderr_lines = Vec::new();
-        let mut status_opt = None;
-
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((is_stderr, line)) => {
-                    if is_stderr {
-                        stderr_lines.push(line.clone());
-                    } else {
-                        stdout_lines.push(line.clone());
-                    }
-                    if let Some(obs) = observer {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            obs.on_step_output(trimmed);
-                        }
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if status_opt.is_none() {
-                        status_opt = child.wait().ok();
-                    }
-                    break;
-                }
+                reason: match e {
+                    TsugiError::ExecutionFailed { reason, .. } => reason,
+                    other => other.to_string(),
+                },
             }
+        })?;
 
-            if status_opt.is_none()
-                && let Ok(Some(st)) = child.try_wait() {
-                    status_opt = Some(st);
-                }
-
-            if status_opt.is_none() && started.elapsed() >= timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err(TsugiError::ExecutionFailed {
-                    cmd: cmd.to_string(),
-                    reason: format!(
-                        "Timed out after {}s (check network, SSH passphrase, or credential helper)",
-                        timeout.as_secs()
-                    ),
-                });
-            }
+        if raw.timed_out {
+            return Err(TsugiError::ExecutionFailed {
+                cmd: cmd.to_string(),
+                reason: format!(
+                    "Timed out after {}s (check network, SSH passphrase, or credential helper)",
+                    timeout.as_secs()
+                ),
+            });
         }
 
-        if let Some(h) = stdout_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = stderr_handle {
-            let _ = h.join();
-        }
-
-        let status = status_opt.ok_or_else(|| TsugiError::ExecutionFailed {
+        let status = raw.status.ok_or_else(|| TsugiError::ExecutionFailed {
             cmd: cmd.to_string(),
             reason: "Failed to collect git process exit status".to_string(),
         })?;
 
-        let stdout = stdout_lines.join("\n");
-        let stderr = stderr_lines.join("\n");
+        let stdout = String::from_utf8_lossy(&raw.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&raw.stderr).into_owned();
 
         if !status.success() {
             let error_msg = if !stderr.trim().is_empty() {
@@ -394,7 +779,7 @@ pub fn execute_git_command_with_observer(
     Ok(combined_stdout.join("\n"))
 }
 
-fn pump_stream<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, String)>) {
+fn pump_lines<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, Vec<u8>)>) {
     let mut buf_reader = BufReader::new(reader);
     let mut byte_buf = Vec::new();
     let mut chunk = [0u8; 512];
@@ -405,11 +790,12 @@ fn pump_stream<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, Stri
             Ok(n) => {
                 for &b in &chunk[..n] {
                     if b == b'\n' || b == b'\r' {
-                        let line = String::from_utf8_lossy(&byte_buf).to_string();
-                        byte_buf.clear();
-                        if !line.trim().is_empty() && tx.send((is_stderr, line)).is_err() {
+                        let line = String::from_utf8_lossy(&byte_buf);
+                        let keep = !line.trim().is_empty();
+                        if keep && tx.send((is_stderr, std::mem::take(&mut byte_buf))).is_err() {
                             return;
                         }
+                        byte_buf.clear();
                     } else {
                         byte_buf.push(b);
                     }
@@ -419,9 +805,25 @@ fn pump_stream<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, Stri
     }
 
     if !byte_buf.is_empty() {
-        let line = String::from_utf8_lossy(&byte_buf).to_string();
+        let line = String::from_utf8_lossy(&byte_buf);
         if !line.trim().is_empty() {
-            let _ = tx.send((is_stderr, line));
+            let _ = tx.send((is_stderr, byte_buf));
+        }
+    }
+}
+
+fn pump_raw_bytes<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, Vec<u8>)>) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut chunk = [0u8; 2048];
+
+    loop {
+        match buf_reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send((is_stderr, chunk[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -602,5 +1004,98 @@ mod tests {
         assert!(out.contains("Initial"));
         let captured = observer.output_lines.lock().unwrap();
         assert!(captured.iter().any(|l| l.contains("Initial")));
+    }
+
+    #[test]
+    fn test_run_process_raw_bytes_preserves_newlines_and_caps_output() {
+        let tmp = TempDir::new().unwrap();
+        let (prog, args) = if cfg!(windows) {
+            ("cmd", vec!["/C".to_string(), "echo line1&echo.&echo line2".to_string()])
+        } else {
+            ("sh", vec!["-c".to_string(), "printf 'line1\\n\\nline2\\n'".to_string()])
+        };
+        let spec = ProcessSpec {
+            program: prog,
+            args: &args,
+            cwd: tmp.path(),
+            timeout: Duration::from_secs(10),
+            env: &[],
+            non_interactive_git: true,
+            max_stdout_bytes: None,
+            max_stderr_bytes: None,
+            windows_cmd_fallback: false,
+            stdin_bytes: None,
+        };
+        let out = run_process(&spec, CaptureMode::RawBytes).unwrap();
+        assert!(!out.timed_out);
+        assert!(out.status.unwrap().success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("line1") && text.contains("line2"));
+        assert!(text.lines().count() >= 3, "expected blank line preserved, got: {text:?}");
+
+        let capped_spec = ProcessSpec {
+            max_stdout_bytes: Some(5),
+            ..spec
+        };
+        let capped = run_process(&capped_spec, CaptureMode::RawBytes).unwrap();
+        assert_eq!(capped.stdout.len(), 5);
+    }
+
+    #[test]
+    fn test_run_process_timeout_kills_hanging_child() {
+        let tmp = TempDir::new().unwrap();
+        let (prog, args) = if cfg!(windows) {
+            (
+                "powershell",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    "Start-Sleep -Seconds 10".to_string(),
+                ],
+            )
+        } else {
+            ("sh", vec!["-c".to_string(), "sleep 10".to_string()])
+        };
+        let spec = ProcessSpec {
+            program: prog,
+            args: &args,
+            cwd: tmp.path(),
+            timeout: Duration::from_millis(300),
+            env: &[],
+            non_interactive_git: false,
+            max_stdout_bytes: None,
+            max_stderr_bytes: None,
+            windows_cmd_fallback: false,
+            stdin_bytes: None,
+        };
+        let out = run_process(&spec, CaptureMode::RawBytes).unwrap();
+        assert!(out.timed_out, "expected child process to time out and be killed");
+    }
+
+    #[test]
+    fn test_normalize_windows_program_candidates_and_git_stdin() {
+        let npm = normalize_windows_program_candidates("npm");
+        if cfg!(windows) {
+            assert_eq!(npm, vec!["npm.cmd", "npm"]);
+            assert_eq!(
+                normalize_windows_program_candidates("bundle"),
+                vec!["bundle.cmd", "bundle.bat", "bundle"]
+            );
+        } else {
+            assert_eq!(npm, vec!["npm"]);
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let _repo = git2::Repository::init(tmp.path()).unwrap();
+        let out = run_git_args_with_env(
+            tmp.path(),
+            &["hash-object", "--stdin"],
+            &[],
+            Some(b"hello executor"),
+            10,
+        )
+        .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout.trim().len(), 40);
     }
 }
