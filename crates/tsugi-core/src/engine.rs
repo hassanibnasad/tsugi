@@ -33,7 +33,7 @@ use sysinfo::System;
 use tracing::{debug, info, warn};
 
 use crate::types::{
-    AgentDecision, AgentObservation, BackendProtocol, ChangedFile, ClarificationContext,
+    AgentDecision, AgentObservation, ChangedFile, ClarificationContext,
     EscalatedEndpoint, EscalationTaskKind, ExecutionStep, InferenceRoute, ModelTier, PlanSource,
     ProposedCommit, RepoState, ResolutionPlan, RiskTier, SessionTurn, SplitCommitPlan,
     TsugiConfig, TsugiError, resolve_inference_budgets,
@@ -56,6 +56,27 @@ pub trait InferenceBackend: Send + Sync {
         self.is_ready(config)
     }
 
+    /// Resolve routing and runtime budgets for a task behind the `InferenceBackend` seam.
+    fn budgets_for_task(
+        &self,
+        task: EscalationTaskKind,
+        state: &RepoState,
+        config: &TsugiConfig,
+    ) -> crate::types::InferenceBudgets {
+        let route = crate::backend_client::select_inference_route(task, state, config);
+        resolve_inference_budgets(&route, config)
+    }
+
+    /// Explain a Git command behind the `InferenceBackend` seam.
+    fn explain(
+        &self,
+        cmd: &str,
+        state: Option<&RepoState>,
+        config: &TsugiConfig,
+    ) -> Result<String, TsugiError> {
+        crate::explain::explain_command(cmd, state, config)
+    }
+
     /// Generate a resolution plan given the fact sheet and user intent.
     fn generate_plan(
         &self,
@@ -65,6 +86,7 @@ pub trait InferenceBackend: Send + Sync {
     ) -> Result<ResolutionPlan, TsugiError>;
 
     /// Generate a resolution plan given state, intent, and previous conversation turns.
+    #[deprecated(note = "Implement or call `next_agent_step_for_task` instead")]
     fn generate_plan_with_history(
         &self,
         state: &RepoState,
@@ -76,6 +98,8 @@ pub trait InferenceBackend: Send + Sync {
     }
 
     /// Generate a resolution plan given state, intent, gathered inspection observations, and history.
+    #[deprecated(note = "Implement or call `next_agent_step_for_task` instead")]
+    #[allow(deprecated)]
     fn generate_plan_with_context(
         &self,
         state: &RepoState,
@@ -88,6 +112,8 @@ pub trait InferenceBackend: Send + Sync {
     }
 
     /// Generate a resolution plan with observations, history, and resolved clarification context.
+    #[deprecated(note = "Implement or call `next_agent_step_for_task` instead")]
+    #[allow(deprecated)]
     fn generate_plan_with_context_and_clarification(
         &self,
         state: &RepoState,
@@ -102,6 +128,8 @@ pub trait InferenceBackend: Send + Sync {
 
     /// Perform one bounded agentic reasoning step (`INSPECT`, `RESOLVE_CONFLICT`,
     /// `ASK_CLARIFICATION`, `REPLY`, or final `PLAN`), given accumulated read-only observations.
+    #[deprecated(note = "Implement or call `next_agent_step_for_task` instead")]
+    #[allow(deprecated)]
     fn next_agent_step(
         &self,
         state: &RepoState,
@@ -116,7 +144,8 @@ pub trait InferenceBackend: Send + Sync {
 
     /// Perform one bounded agentic reasoning step with optional clarification Q&A context
     /// and explicit control over whether `ASK_CLARIFICATION` is permitted.
-    #[allow(clippy::too_many_arguments)]
+    #[deprecated(note = "Implement or call `next_agent_step_for_task` instead")]
+    #[allow(clippy::too_many_arguments, deprecated)]
     fn next_agent_step_with_options(
         &self,
         state: &RepoState,
@@ -131,7 +160,7 @@ pub trait InferenceBackend: Send + Sync {
     }
 
     /// Perform one bounded agentic reasoning step for a specific [`EscalationTaskKind`].
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, deprecated)]
     fn next_agent_step_for_task(
         &self,
         state: &RepoState,
@@ -169,17 +198,10 @@ pub trait InferenceBackend: Send + Sync {
 #[derive(Debug, Default, Clone)]
 pub struct LlamaCliBackend;
 
+#[allow(deprecated)]
 impl InferenceBackend for LlamaCliBackend {
     fn is_ready(&self, config: &TsugiConfig) -> bool {
-        let has_openai = config
-            .openai_api_base
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        has_openai
-            || crate::config::is_llama_server_running(config.llama_server_url.as_deref())
-            || crate::daemon::daemon_status(config).healthy
-            || matches!(crate::config::check_setup(), crate::config::SetupStatus::Ready { .. })
+        crate::inference_router::is_backend_ready(config)
     }
 
     fn is_ready_for_task(&self, task: EscalationTaskKind, config: &TsugiConfig) -> bool {
@@ -307,10 +329,13 @@ impl InferenceBackend for LlamaCliBackend {
         task: EscalationTaskKind,
         config: &TsugiConfig,
     ) -> Result<AgentDecision, TsugiError> {
-        match crate::backend_client::select_inference_route(task, state, config) {
-            InferenceRoute::Escalated(endpoint) => {
-                match crate::backend_client::query_agent_step_native(
-                    &endpoint,
+        crate::inference_router::execute_with_escalation_fallback(
+            task,
+            state,
+            config,
+            |endpoint| {
+                crate::backend_client::query_agent_step_native(
+                    endpoint,
                     state,
                     user_intent,
                     observations,
@@ -318,33 +343,19 @@ impl InferenceBackend for LlamaCliBackend {
                     clarification,
                     allow_clarification,
                     config,
-                ) {
-                    Ok(decision) => return Ok(decision),
-                    Err(e) => {
-                        if config.escalation_fallback_to_local
-                            && task != EscalationTaskKind::FailedVerificationRepair
-                            && is_local_1_5b_ready(config)
-                        {
-                            warn!(
-                                "Escalated agent step failed ({e}); falling back to local 1.5B"
-                            );
-                        } else {
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            InferenceRoute::Local1_5B => {}
-        }
-
-        run_local_agent_step(
-            state,
-            user_intent,
-            observations,
-            history,
-            clarification,
-            allow_clarification,
-            config,
+                )
+            },
+            || {
+                run_local_agent_step(
+                    state,
+                    user_intent,
+                    observations,
+                    history,
+                    clarification,
+                    allow_clarification,
+                    config,
+                )
+            },
         )
     }
 
@@ -424,6 +435,7 @@ impl MockInferenceBackend {
     }
 }
 
+#[allow(deprecated)]
 impl InferenceBackend for MockInferenceBackend {
     fn is_ready(&self, _config: &TsugiConfig) -> bool {
         self.ready
@@ -481,6 +493,7 @@ impl InferenceBackend for MockInferenceBackend {
 }
 
 /// Resolve a Git issue by invoking the local LLM with grammar-constrained generation.
+#[allow(deprecated)]
 pub fn resolve_with_llm(
     state: &RepoState,
     user_intent: &str,
@@ -529,6 +542,8 @@ Safety rules:
 - Put a single git command per execution step (never use `;`, `|`, or newlines in `cmd`), and fulfill only the current USER_INTENT against the current [REPO_STATE]."#;
 
 /// Resolve a Git issue with previous conversation turns included in context.
+#[deprecated(note = "Use `resolve_with_llm_full_context` instead")]
+#[allow(deprecated)]
 pub fn resolve_with_llm_with_history(
     state: &RepoState,
     user_intent: &str,
@@ -539,6 +554,7 @@ pub fn resolve_with_llm_with_history(
 }
 
 /// Resolve a Git issue with accumulated inspection observations and session history.
+#[deprecated(note = "Use `resolve_with_llm_full_context` instead")]
 pub fn resolve_with_llm_with_history_and_observations(
     state: &RepoState,
     user_intent: &str,
@@ -565,58 +581,50 @@ pub fn resolve_with_llm_full_context(
     clarification: Option<&ClarificationContext>,
     config: &TsugiConfig,
 ) -> Result<ResolutionPlan, TsugiError> {
-    if let InferenceRoute::Escalated(endpoint) = crate::backend_client::select_inference_route(
+    crate::inference_router::execute_with_escalation_fallback(
         EscalationTaskKind::AgentPlanning,
         state,
         config,
-    ) {
-        let route = InferenceRoute::Escalated(endpoint.clone());
-        let budgets = resolve_inference_budgets(&route, config);
-        let fact_sheet = if budgets.use_expanded_fact_sheet {
-            state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit)
-        } else {
-            state.to_fact_sheet_bounded(budgets.fact_sheet_char_limit)
-        };
-        let (system_prompt, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
-            &fact_sheet,
-            user_intent,
-            observations,
-            session_history,
-            clarification,
-            config.use_few_shot_examples,
-            budgets.history_limit,
-            budgets.observation_limit,
-        );
-        match crate::backend_client::query_plain_completion(
-            &endpoint,
-            &system_prompt,
-            &user_prompt,
-            budgets.plan_generation_tokens,
-            config,
-        ) {
-            Ok(raw_output) => {
-                debug!("Raw escalated LLM output: {}", raw_output);
-                let mut plan = parse_llm_output(&raw_output)?;
-                plan.source = PlanSource::LlmPrimary;
-                return Ok(plan);
-            }
-            Err(e) => {
-                if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
-                    warn!("Escalated plan generation failed ({e}); falling back to local 1.5B");
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    resolve_with_llm_full_context_local(
-        state,
-        user_intent,
-        observations,
-        session_history,
-        clarification,
-        config,
+        |endpoint| {
+            let route = InferenceRoute::Escalated(endpoint.clone());
+            let budgets = resolve_inference_budgets(&route, config);
+            let fact_sheet = if budgets.use_expanded_fact_sheet {
+                state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit)
+            } else {
+                state.to_fact_sheet_bounded(budgets.fact_sheet_char_limit)
+            };
+            let (system_prompt, user_prompt) = crate::formatter::build_prompt_parts_with_limits(
+                &fact_sheet,
+                user_intent,
+                observations,
+                session_history,
+                clarification,
+                config.use_few_shot_examples,
+                budgets.history_limit,
+                budgets.observation_limit,
+            );
+            let raw_output = crate::backend_client::query_plain_completion(
+                endpoint,
+                &system_prompt,
+                &user_prompt,
+                budgets.plan_generation_tokens,
+                config,
+            )?;
+            debug!("Raw escalated LLM output: {}", raw_output);
+            let mut plan = parse_llm_output(&raw_output)?;
+            plan.source = PlanSource::LlmPrimary;
+            Ok(plan)
+        },
+        || {
+            resolve_with_llm_full_context_local(
+                state,
+                user_intent,
+                observations,
+                session_history,
+                clarification,
+                config,
+            )
+        },
     )
 }
 
@@ -669,6 +677,7 @@ fn resolve_with_llm_full_context_local(
 }
 
 /// Perform one agentic step (`INSPECT`, `RESOLVE_CONFLICT`, `ASK_CLARIFICATION`, `REPLY`, or `PLAN`).
+#[deprecated(note = "Use `resolve_agent_step_with_options` instead")]
 pub fn resolve_agent_step(
     state: &RepoState,
     user_intent: &str,
@@ -697,40 +706,33 @@ pub fn resolve_agent_step_with_options(
     allow_clarification: bool,
     config: &TsugiConfig,
 ) -> Result<AgentDecision, TsugiError> {
-    if let InferenceRoute::Escalated(endpoint) = crate::backend_client::select_inference_route(
+    crate::inference_router::execute_with_escalation_fallback(
         EscalationTaskKind::AgentPlanning,
         state,
         config,
-    ) {
-        match crate::backend_client::query_agent_step_native(
-            &endpoint,
-            state,
-            user_intent,
-            observations,
-            session_history,
-            clarification,
-            allow_clarification,
-            config,
-        ) {
-            Ok(decision) => return Ok(decision),
-            Err(e) => {
-                if config.escalation_fallback_to_local && is_local_1_5b_ready(config) {
-                    warn!("Escalated agent step failed ({e}); falling back to local 1.5B");
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    }
-
-    resolve_agent_step_local(
-        state,
-        user_intent,
-        observations,
-        session_history,
-        clarification,
-        allow_clarification,
-        config,
+        |endpoint| {
+            crate::backend_client::query_agent_step_native(
+                endpoint,
+                state,
+                user_intent,
+                observations,
+                session_history,
+                clarification,
+                allow_clarification,
+                config,
+            )
+        },
+        || {
+            resolve_agent_step_local(
+                state,
+                user_intent,
+                observations,
+                session_history,
+                clarification,
+                allow_clarification,
+                config,
+            )
+        },
     )
 }
 
@@ -879,53 +881,10 @@ pub(crate) fn empty_probe_state() -> RepoState {
     }
 }
 
-pub(crate) fn is_local_1_5b_ready(config: &TsugiConfig) -> bool {
-    if crate::config::is_llama_server_running(config.llama_server_url.as_deref()) {
-        return true;
-    }
-    if crate::daemon::daemon_status(config).healthy {
-        return true;
-    }
-    let has_local_model = config
-        .primary_model_path
-        .as_ref()
-        .is_some_and(|p| p.exists())
-        || config
-            .fallback_model_path
-            .as_ref()
-            .is_some_and(|p| p.exists());
-    has_local_model
-        && (find_llama_server_with_config(Some(config)).is_ok()
-            || find_llama_cli_with_config(Some(config)).is_ok())
-}
+pub(crate) use crate::inference_router::is_local_1_5b_ready;
 
 fn build_openai_plain_endpoint(base_url: &str, config: &TsugiConfig) -> EscalatedEndpoint {
-    let base = base_url.trim().to_string();
-    let protocol = crate::backend_client::infer_protocol(&base, config.openai_protocol);
-    let default_model = match protocol {
-        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b",
-        BackendProtocol::Anthropic => "claude-sonnet-4-20250514",
-        BackendProtocol::Gemini => "gemini-2.5-pro",
-    };
-    let model = config
-        .openai_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_model)
-        .to_string();
-
-    EscalatedEndpoint {
-        base_url: base,
-        model,
-        protocol,
-        api_key_env: config.openai_api_key_env.clone(),
-        inline_api_key: None,
-        context_tokens: config.escalated_context_tokens,
-        generation_tokens: config.escalated_generation_tokens,
-        max_agent_steps: config.escalated_max_agent_steps,
-        source_is_merge_config: false,
-    }
+    crate::backend_client::build_openai_endpoint_for_url(base_url, config)
 }
 
 /// Execute LLM inference across configured vehicles (explicit llama-server, OpenAI/Anthropic/Gemini
@@ -996,10 +955,8 @@ pub fn query_llm_with_messages(
                 return Ok((resp, ModelTier::Primary));
             }
             Err(e) => {
-                let can_fallback_local = config.escalation_fallback_to_local
-                    && (config.primary_model_path.as_ref().is_some_and(|p| p.exists())
-                        || config.fallback_model_path.as_ref().is_some_and(|p| p.exists())
-                        || crate::daemon::daemon_status(config).healthy);
+                let can_fallback_local =
+                    config.escalation_fallback_to_local && is_local_1_5b_ready(config);
                 if !can_fallback_local {
                     return Err(e);
                 }
@@ -1396,32 +1353,23 @@ struct CliCapabilities {
 static CLI_CAPS_CACHE: OnceLock<Mutex<Option<(PathBuf, CliCapabilities)>>> = OnceLock::new();
 
 fn detect_cli_capabilities(cli_bin: &Path) -> CliCapabilities {
-    let cache = CLI_CAPS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((ref cached_path, caps)) = *guard
-            && cached_path == cli_bin {
-                return caps;
-            }
-
-    let mut caps = CliCapabilities::default();
-    if let Ok(out) = Command::new(cli_bin)
-        .arg("--help")
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        let help_text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        caps.single_turn = help_text.contains("--single-turn");
-        caps.lookup_ngram_min = help_text.contains("--lookup-ngram-min");
-    }
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((cli_bin.to_path_buf(), caps));
-    }
-    caps
+    crate::inference_router::cache_binary_probe(&CLI_CAPS_CACHE, cli_bin, || {
+        let mut caps = CliCapabilities::default();
+        if let Ok(out) = Command::new(cli_bin)
+            .arg("--help")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            let help_text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            caps.single_turn = help_text.contains("--single-turn");
+            caps.lookup_ngram_min = help_text.contains("--lookup-ngram-min");
+        }
+        caps
+    })
 }
 
 fn strip_cli_prompt_echo(stdout: &str) -> String {
@@ -1512,11 +1460,11 @@ fn streaming_http_client() -> Option<&'static reqwest::blocking::Client> {
     static STREAM_CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
     STREAM_CLIENT
         .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .connect_timeout(std::time::Duration::from_millis(500))
-                .timeout(std::time::Duration::from_secs(240))
-                .build()
-                .ok()
+            crate::inference_router::build_http_client(
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(240),
+            )
+            .ok()
         })
         .as_ref()
 }
@@ -1860,6 +1808,7 @@ pub const TSUGI_PLAN_GBNF: &str = include_str!("../../../grammars/tsugi_plan.gbn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::BackendProtocol;
 
     #[test]
     fn test_extract_json_clean() {
