@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::debug;
 
-use crate::config::resolve_api_key;
+use crate::config::{non_empty_trimmed, resolve_api_key};
 use crate::engine::parse_agent_step_output;
 use crate::formatter::build_user_prompt_with_limits;
+use crate::inference_router::{
+    build_http_client, default_model_for_protocol, redact_secret_text,
+};
 use crate::types::{
     AgentDecision, AgentObservation, BackendProtocol, ClarificationContext, EscalatedEndpoint,
     EscalationTaskKind, ExecutionStep, InferenceRoute, PlanSource, ReadOnlyToolCall, RepoState,
@@ -151,20 +154,6 @@ pub fn infer_protocol(base_url: &str, explicit: Option<BackendProtocol>) -> Back
     }
 }
 
-fn default_model_for_protocol(protocol: BackendProtocol) -> &'static str {
-    match protocol {
-        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b",
-        BackendProtocol::Anthropic => "claude-sonnet-4-20250514",
-        BackendProtocol::Gemini => "gemini-2.5-pro",
-    }
-}
-
-fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
-    val.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
 fn build_merge_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
     let base_url = non_empty_trimmed(config.merge_api_base.as_deref())?;
     let protocol = infer_protocol(&base_url, config.merge_protocol);
@@ -184,14 +173,14 @@ fn build_merge_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
     })
 }
 
-fn build_openai_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
-    let base_url = non_empty_trimmed(config.openai_api_base.as_deref())?;
-    let protocol = infer_protocol(&base_url, config.openai_protocol);
+pub(crate) fn build_openai_endpoint_for_url(base_url: &str, config: &TsugiConfig) -> EscalatedEndpoint {
+    let base = base_url.trim().to_string();
+    let protocol = infer_protocol(&base, config.openai_protocol);
     let model = non_empty_trimmed(config.openai_model.as_deref())
         .unwrap_or_else(|| default_model_for_protocol(protocol).to_string());
 
-    Some(EscalatedEndpoint {
-        base_url,
+    EscalatedEndpoint {
+        base_url: base,
         model,
         protocol,
         api_key_env: config.openai_api_key_env.clone(),
@@ -200,7 +189,12 @@ fn build_openai_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
         generation_tokens: config.escalated_generation_tokens,
         max_agent_steps: config.escalated_max_agent_steps,
         source_is_merge_config: false,
-    })
+    }
+}
+
+fn build_openai_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
+    let base_url = non_empty_trimmed(config.openai_api_base.as_deref())?;
+    Some(build_openai_endpoint_for_url(&base_url, config))
 }
 
 fn select_escalation_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
@@ -301,10 +295,7 @@ pub fn select_inference_route(
 fn escalated_http_client() -> Result<&'static reqwest::blocking::Client, TsugiError> {
     static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
     let res = CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(180))
-            .build()
+        build_http_client(Duration::from_secs(5), Duration::from_secs(180))
             .map_err(|e| format!("Failed to initialize escalated HTTP client: {e}"))
     });
     match res {
@@ -434,14 +425,6 @@ fn check_model_in_list_json(body: &str, model: &str) -> Option<bool> {
     None
 }
 
-fn redact_secret_text(text: &str, secret: Option<&str>) -> String {
-    let clipped: String = text.trim().chars().take(240).collect();
-    match secret.filter(|s| !s.is_empty()) {
-        Some(key) => clipped.replace(key, "[REDACTED]"),
-        None => clipped,
-    }
-}
-
 /// Probe connectivity and authentication for the configured escalated endpoint.
 pub fn probe_escalated_endpoint(config: &TsugiConfig) -> Result<EndpointProbeResult, TsugiError> {
     let endpoint = select_escalation_endpoint(config).ok_or_else(|| {
@@ -453,11 +436,7 @@ pub fn probe_escalated_endpoint(config: &TsugiConfig) -> Result<EndpointProbeRes
     let api_key = resolve_api_key(config, &endpoint);
     let auth_configured = api_key.is_some();
 
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| TsugiError::InferenceError(format!("Failed to build HTTP client: {e}")))?;
+    let client = build_http_client(Duration::from_secs(5), Duration::from_secs(10))?;
 
     let req = apply_protocol_auth_headers(client.get(&probe_url), endpoint.protocol, api_key.as_deref());
     let started = std::time::Instant::now();
@@ -549,15 +528,20 @@ fn send_protocol_json(
 
     debug!("Sending {:?} request to {}", endpoint.protocol, url);
 
+    let sanitized_url = redact_secret_text(&url, api_key.as_deref());
     let resp = req.send().map_err(|e| {
-        TsugiError::InferenceError(format!("HTTP request to {url} failed: {e}"))
+        TsugiError::InferenceError(format!(
+            "HTTP request to {sanitized_url} failed: {}",
+            redact_secret_text(&e.to_string(), api_key.as_deref())
+        ))
     })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().unwrap_or_default();
         return Err(TsugiError::InferenceError(format!(
-            "Endpoint {url} returned HTTP {status}: {body}"
+            "Endpoint {sanitized_url} returned HTTP {status}: {}",
+            redact_secret_text(&body, api_key.as_deref())
         )));
     }
 
@@ -1857,6 +1841,14 @@ pub fn parse_repair_tool_call(call: &ToolCallInvocation) -> Result<RepairToolAct
     }
 }
 
+fn parse_submit_merge_call(call: &ToolCallInvocation) -> Result<StructuredMergeResult, TsugiError> {
+    serde_json::from_value::<StructuredMergeResult>(call.arguments.clone()).map_err(|e| {
+        TsugiError::InferenceError(format!(
+            "Invalid `submit_merge_resolution` arguments: {e}"
+        ))
+    })
+}
+
 /// Dispatch a single-turn escalated merge synthesis request using native structured tool calling,
 /// falling back cleanly to JSON or fenced-code extraction if the backend emits plain text.
 pub fn query_structured_merge_synthesis(
@@ -1886,13 +1878,7 @@ pub fn query_structured_merge_synthesis(
         .find(|c| c.name == "submit_merge_resolution")
         .or_else(|| resp.tool_calls.first())
     {
-        return serde_json::from_value::<StructuredMergeResult>(call.arguments.clone()).map_err(
-            |e| {
-                TsugiError::InferenceError(format!(
-                    "Invalid `submit_merge_resolution` arguments: {e}"
-                ))
-            },
-        );
+        return parse_submit_merge_call(call);
     }
 
     if let Some(ref text) = resp.text {
@@ -3321,5 +3307,51 @@ mod tests {
             build_probe_url(&ep_gem),
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=20"
         );
+    }
+
+    #[test]
+    fn test_send_protocol_json_redacts_api_key_in_http_error_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let secret = "sk-test-leak-guard-9876543210abcdef";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = format!("{{\"error\":\"bad key {secret}\"}}");
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let endpoint = EscalatedEndpoint {
+            base_url: format!("http://{addr}/v1"),
+            model: "test-model".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: Some(secret.to_string()),
+            context_tokens: 4096,
+            generation_tokens: 512,
+            max_agent_steps: 4,
+            source_is_merge_config: true,
+        };
+        let cfg = TsugiConfig {
+            merge_api_key: Some(secret.to_string()),
+            ..Default::default()
+        };
+
+        let err = send_protocol_json(&endpoint, &json!({"ping": true}), &cfg)
+            .expect_err("401 response should return error")
+            .to_string();
+        handle.join().unwrap();
+
+        assert!(!err.contains(secret), "API key leaked in error: {err}");
+        assert!(err.contains("[REDACTED]"), "expected [REDACTED] marker in error: {err}");
     }
 }
