@@ -22,7 +22,7 @@ use tracing::error;
 
 use tsugi_core::{
     config::load_config,
-    types::{ExecutionStep, PlanSource, ResolutionPlan, RiskTier},
+    types::RiskTier,
     TsugiEngine,
 };
 
@@ -75,20 +75,11 @@ pub fn cmd_checkpoint(repo_path: &Path, quiet: bool) -> Result<()> {
         let config = load_config().unwrap_or_default();
         let engine = TsugiEngine::new(config)?;
 
-        let plan = ResolutionPlan {
-            root_cause: "Automatic Git guard checkpoint".to_string(),
-            risk_tier: RiskTier::ReadOnly,
-            execution_steps: vec![ExecutionStep {
-                cmd: "git status".to_string(),
-                explanation: "Guard snapshot".to_string(),
-                requires_confirmation: false,
-            }],
-            rollback_cmd: "git status".to_string(),
-            source: PlanSource::Tier0,
-            confidence: 1.0,
-        };
-
-        let snapshot = engine.vault().checkpoint(repo_path, &plan)?;
+        let snapshot = engine.create_checkpoint(
+            repo_path,
+            "Automatic Git guard checkpoint",
+            RiskTier::ReadOnly,
+        )?;
         if !quiet {
             println!(
                 "  🛡 Guard checkpoint created: {}",
