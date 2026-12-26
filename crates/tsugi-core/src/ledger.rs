@@ -465,10 +465,7 @@ pub struct OperationRecord {
 
 /// Returns the default ledger database path.
 pub fn default_ledger_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".tsugi")
-        .join("ledger.sqlite")
+    crate::config::config_dir().join("ledger.sqlite")
 }
 
 #[cfg(test)]
