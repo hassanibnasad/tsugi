@@ -5,14 +5,12 @@
 //! enforce strict path/ref guardrails, file-size and output-size bounds, and timeouts.
 
 use std::collections::HashSet;
-use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::conflict_facts::is_generated_lockfile;
+use crate::executor::{self, CaptureMode, ProcessSpec};
 use crate::guardrail;
-use crate::merge_resolver::is_generated_lockfile;
 use crate::probe::probe_repo_state;
 use crate::types::ReadOnlyToolCall;
 
@@ -389,104 +387,51 @@ pub fn execute_git_show_commit(
         _ => None,
     };
 
-    let mut cmd = Command::new("git");
-    cmd.args([
-        "--no-pager",
-        "show",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--stat",
-        "-p",
-        &pinned_oid,
-    ]);
+    let mut args = vec![
+        "--no-pager".to_string(),
+        "show".to_string(),
+        "--no-ext-diff".to_string(),
+        "--no-textconv".to_string(),
+        "--stat".to_string(),
+        "-p".to_string(),
+        pinned_oid.clone(),
+    ];
     if let Some(ref rel) = rel_filter {
-        cmd.arg("--").arg(rel);
+        args.push("--".to_string());
+        args.push(rel.clone());
     }
 
-    cmd.current_dir(repo_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env("SSH_ASKPASS_REQUIRE", "never");
+    let spec = ProcessSpec {
+        program: "git",
+        args: &args,
+        cwd: repo_root,
+        timeout: Duration::from_secs(GIT_SHOW_TIMEOUT_SECS),
+        env: &[],
+        non_interactive_git: true,
+        max_stdout_bytes: Some(GIT_SHOW_OUTPUT_MAX_BYTES * 4),
+        max_stderr_bytes: Some(GIT_SHOW_OUTPUT_MAX_BYTES * 2),
+        windows_cmd_fallback: false,
+        stdin_bytes: None,
+    };
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let raw = match executor::run_process(&spec, CaptureMode::RawBytes) {
+        Ok(r) => r,
         Err(e) => return (format!("Failed to spawn git show: {e}"), true),
     };
 
-    let (tx, rx) = mpsc::channel::<(bool, String)>();
-    let stdout_handle = child.stdout.take().map(|out| {
-        let tx_out = tx.clone();
-        std::thread::spawn(move || pump_stream(out, false, tx_out))
-    });
-    let stderr_handle = child.stderr.take().map(|err| {
-        let tx_err = tx.clone();
-        std::thread::spawn(move || pump_stream(err, true, tx_err))
-    });
-    drop(tx);
-
-    let timeout = Duration::from_secs(GIT_SHOW_TIMEOUT_SECS);
-    let started = Instant::now();
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-    let mut status_opt = None;
-
-    loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((is_stderr, text)) => {
-                if is_stderr {
-                    if stderr_buf.len() < GIT_SHOW_OUTPUT_MAX_BYTES * 2 {
-                        stderr_buf.push_str(&text);
-                    }
-                } else if stdout_buf.len() < GIT_SHOW_OUTPUT_MAX_BYTES * 4 {
-                    stdout_buf.push_str(&text);
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if status_opt.is_none() {
-                    status_opt = child.wait().ok();
-                }
-                break;
-            }
-        }
-
-        if status_opt.is_none()
-            && let Ok(Some(st)) = child.try_wait()
-        {
-            status_opt = Some(st);
-        }
-
-        if status_opt.is_none() && started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            return (
-                format!(
-                    "git show {pinned_oid} timed out after {GIT_SHOW_TIMEOUT_SECS}s"
-                ),
-                true,
-            );
-        }
+    if raw.timed_out {
+        return (
+            format!("git show {pinned_oid} timed out after {GIT_SHOW_TIMEOUT_SECS}s"),
+            true,
+        );
     }
 
-    if let Some(h) = stdout_handle {
-        let _ = h.join();
-    }
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
-
-    let Some(status) = status_opt else {
+    let Some(status) = raw.status else {
         return ("git show failed to return exit status".to_string(), true);
     };
+
+    let stdout_buf = String::from_utf8_lossy(&raw.stdout);
+    let stderr_buf = String::from_utf8_lossy(&raw.stderr);
 
     if !status.success() {
         let err_msg = stderr_buf.trim();
@@ -899,20 +844,6 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-fn pump_stream<R: Read>(reader: R, is_stderr: bool, tx: mpsc::Sender<(bool, String)>) {
-    let mut buf_reader = BufReader::new(reader);
-    let mut chunk = [0u8; 2048];
-    while let Ok(n) = buf_reader.read(&mut chunk) {
-        if n == 0 {
-            break;
-        }
-        let text = String::from_utf8_lossy(&chunk[..n]).to_string();
-        if tx.send((is_stderr, text)).is_err() {
-            break;
-        }
-    }
-}
-
 fn clip_line_chars(line: &str, max_chars: usize) -> String {
     let count = line.chars().count();
     if count <= max_chars {
@@ -984,6 +915,7 @@ fn cap_chars_utf8(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn init_git_repo_with_commits(dir: &Path) -> (String, String) {
         let repo = git2::Repository::init(dir).unwrap();
