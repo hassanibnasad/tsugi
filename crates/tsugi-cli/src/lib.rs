@@ -39,15 +39,14 @@ mod setup;
 mod shell;
 mod spinner;
 mod split_ui;
+mod workflow;
 
 use tsugi_core::{
     backend_client::{infer_protocol, probe_escalated_endpoint},
     config::{check_setup, load_config, save_config, SetupStatus},
     formatter,
-    probe,
-    tier0,
     types::{BackendProtocol, RiskTier, TsugiConfig},
-    AgentPlanOutcome, ClarificationContext, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
+    TsugiEngine,
 };
 
 #[derive(Parser)]
@@ -393,308 +392,43 @@ fn cmd_fix(
 
     let config = load_config().context("Failed to load configuration")?;
     let engine = TsugiEngine::new(config)?;
+    let mut adapter = workflow::TerminalAdapter::new(!json_output);
 
-    // Layer 1: Probe repository state
-    let mut state = engine.probe(repo_path)
-        .context("Failed to probe repository state")?;
-
-    if !json_output {
-        formatter::print_diagnosis(&state);
-    }
-
-    // Interactive conflict resolution loop covering ALL conflicted files (including tree conflicts)
-    let mut resolved_conflicts_first = false;
-    if !auto_confirm && !json_output && !state.conflicts.is_empty() {
-        let initial_conflicts = state.conflicts.clone();
-        let mut resolved_count = 0usize;
-        for conflict in &initial_conflicts {
-            let is_tree_only = matches!(
-                conflict.conflict_type,
-                tsugi_core::types::ConflictType::DeletedByUs
-                    | tsugi_core::types::ConflictType::DeletedByThem
-            ) && conflict.primary_hunk.is_none();
-
-            match conflict_ui::prompt_conflict_resolution(conflict)? {
-                conflict_ui::ConflictChoice::KeepOurs => {
-                    if is_tree_only {
-                        conflict_ui::resolve_tree_conflict(repo_path, &conflict.path, false)?;
-                    } else {
-                        conflict_ui::resolve_with_checkout(repo_path, &conflict.path, true)?;
-                    }
-                    resolved_count += 1;
-                }
-                conflict_ui::ConflictChoice::KeepTheirs => {
-                    conflict_ui::resolve_with_checkout(repo_path, &conflict.path, false)?;
-                    resolved_count += 1;
-                }
-                conflict_ui::ConflictChoice::AcceptDeletion => {
-                    conflict_ui::resolve_tree_conflict(repo_path, &conflict.path, true)?;
-                    resolved_count += 1;
-                }
-                conflict_ui::ConflictChoice::LetAiResolve => {
-                    state = engine.probe(repo_path)?;
-                    let resolved = conflict_ui::resolve_all_conflicts_with_ai(
-                        &engine,
-                        repo_path,
-                        &state,
-                        None,
-                        auto_confirm,
-                    )?;
-                    resolved_count += resolved;
-                    break;
-                }
-                conflict_ui::ConflictChoice::Cancel => {
-                    println!("  {} Conflict resolution cancelled.", "✖".red());
-                    return Ok(());
-                }
-            }
-        }
-
-        state = engine.probe(repo_path)?;
-        if !state.conflicts.is_empty() {
-            println!(
-                "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
-                "ℹ".cyan(),
-                resolved_count,
-                state.conflicts.len()
-            );
-            return Ok(());
-        }
-        resolved_conflicts_first = resolved_count > 0;
-    } else if auto_confirm
-        && !json_output
-        && !state.conflicts.is_empty()
-        && user_intent.trim().is_empty()
-    {
-        let resolved = conflict_ui::resolve_all_conflicts_with_ai(
-            &engine,
-            repo_path,
-            &state,
-            None,
-            true,
-        )?;
-        state = engine.probe(repo_path)?;
-        if !state.conflicts.is_empty() {
-            println!(
-                "  {} Resolved {} file(s); {} conflicted file(s) still remain.",
-                "ℹ".cyan(),
-                resolved,
-                state.conflicts.len()
-            );
-            return Ok(());
-        }
-        if state.ongoing_operation.is_none() {
-            println!(
-                "  {} Resolved and staged {} conflicted file(s).",
-                "✔".green().bold(),
-                resolved
-            );
-            return Ok(());
-        }
-        resolved_conflicts_first = resolved > 0;
-    }
-
-    let effective_intent = if resolved_conflicts_first && user_intent.trim().is_empty() {
-        "All conflicts resolved and staged, continue operation"
-    } else {
-        user_intent
-    };
-
-    // Layer 2 & 3: Bounded agentic loop (Observe -> Inspect -> Plan)
-    let plan = match spinner::with_spinner(!json_output, "Analyzing repository & planning...", || {
-        engine.plan_agentic(repo_path, effective_intent, &[])
-    })? {
-        AgentPlanOutcome::Ready { plan, observations } => {
-            if !json_output && !observations.is_empty() {
-                println!(
-                    "  {} Agent gathered {} read-only inspection observation(s).",
-                    "🔎".cyan(),
-                    observations.len()
-                );
-            }
-            plan
-        }
-        AgentPlanOutcome::ResolveConflicts { files, .. } => {
-            if json_output {
-                anyhow::bail!("Active conflicts require interactive or AI 3-way resolution in: {:?}", files);
-            }
-            let target_opt = if files.is_empty() { None } else { Some(files.as_slice()) };
-            let resolved = conflict_ui::resolve_all_conflicts_with_ai(
-                &engine,
-                repo_path,
-                &state,
-                target_opt,
-                auto_confirm,
-            )?;
-            if resolved > 0 {
-                println!(
-                    "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
-                    "✔".green().bold(),
-                    resolved
-                );
-            } else {
-                println!("  {} No conflicts resolved (skipped or cancelled).", "·".dimmed());
-            }
-            return Ok(());
-        }
-        AgentPlanOutcome::Reply {
-            thought,
-            reply,
-            observations,
+    match workflow::run_fix_turn(
+        &engine,
+        repo_path,
+        user_intent,
+        &[],
+        workflow::FixTurnOptions {
+            auto_confirm,
+            force_dangerous,
+            json_output,
+            offer_conflict_menu: true,
+            offer_lazy_setup: true,
+            allow_explain_choice: false,
+            is_repl: false,
+        },
+        &mut adapter,
+    )? {
+        workflow::TurnOutcome::Failed {
+            failed_cmd: Some(cmd),
+            error,
+            ..
         } => {
-            if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "action": "REPLY",
-                        "thought": thought,
-                        "reply": reply,
-                    }))?
-                );
-            } else {
-                if !observations.is_empty() {
-                    println!(
-                        "  {} Agent gathered {} read-only inspection observation(s).",
-                        "🔎".cyan(),
-                        observations.len()
-                    );
-                }
-                println!("\n  {} {}\n", "💬".cyan(), reply);
-            }
-            return Ok(());
+            anyhow::bail!("Step `{cmd}` failed: {error} (run `tsugi undo` to restore pre-fix state)");
         }
-        AgentPlanOutcome::ClarificationNeeded { question, .. } => {
-            println!("\n  {} {}", "❓ Clarification needed:".yellow().bold(), question);
-            if auto_confirm || json_output {
-                return Ok(());
-            }
-            print!("  {} ", "Your answer:".cyan().bold());
-            std::io::Write::flush(&mut std::io::stdout()).ok();
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            let clar = ClarificationContext {
-                question,
-                answer: answer.trim().to_string(),
-            };
-            match spinner::with_spinner(!json_output, "Planning...", || {
-                engine.plan_agentic_after_clarification(repo_path, effective_intent, &clar, &[])
-            })? {
-                AgentPlanOutcome::Ready { plan, .. } => plan,
-                AgentPlanOutcome::Reply { reply, .. } => {
-                    println!("\n  {} {}\n", "💬".cyan(), reply);
-                    return Ok(());
-                }
-                AgentPlanOutcome::ResolveConflicts { files, .. } => {
-                    let target_opt = if files.is_empty() { None } else { Some(files.as_slice()) };
-                    let resolved = conflict_ui::resolve_all_conflicts_with_ai(
-                        &engine,
-                        repo_path,
-                        &state,
-                        target_opt,
-                        auto_confirm,
-                    )?;
-                    if resolved > 0 {
-                        println!(
-                            "  {} AI conflict synthesis resolved {} file(s). Run `tsugi fix` to continue ongoing operation.",
-                            "✔".green().bold(),
-                            resolved
-                        );
-                    } else {
-                        println!("  {} No conflicts resolved (skipped or cancelled).", "·".dimmed());
-                    }
-                    return Ok(());
-                }
-                _ => {
-                    println!("  {} Could not finalize plan after clarification.", "✖".red());
-                    return Ok(());
-                }
-            }
+        workflow::TurnOutcome::Failed { error, .. } => {
+            anyhow::bail!("{error}");
         }
-        AgentPlanOutcome::SetupNeeded => {
-            if !json_output && setup::ensure_model_lazy()? {
-                let reloaded_config = load_config().context("Failed to reload configuration")?;
-                let reloaded_engine = TsugiEngine::new(reloaded_config)?;
-                match reloaded_engine.plan_agentic(repo_path, effective_intent, &[])? {
-                    AgentPlanOutcome::Ready { plan, .. } => plan,
-                    _ => {
-                        formatter::print_setup_needed();
-                        return Ok(());
-                    }
-                }
-            } else {
-                if !json_output {
-                    formatter::print_setup_needed();
-                    println!(
-                        "\n  {} Tier-0 fast-path couldn't match this issue. A local AI model is needed.",
-                        "Hint:".cyan().bold()
-                    );
-                    println!(
-                        "  Run {} to set up the AI engine.",
-                        "tsugi setup".white().bold()
-                    );
-                }
-                return Ok(());
-            }
-        }
-    };
-
-    if json_output {
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-        return Ok(());
+        _ => Ok(()),
     }
-
-    // Print the plan
-    formatter::print_plan(&plan);
-
-    // For dangerous plans or plans containing dangerous steps, require explicit go-ahead
-    let requires_plan_confirm = matches!(plan.risk_tier, RiskTier::MutatingDangerous | RiskTier::HistoryRewrite)
-        || plan.execution_steps.iter().any(|s| s.requires_confirmation);
-    validate_auto_confirm_policy(plan.risk_tier, requires_plan_confirm, auto_confirm, force_dangerous)?;
-    if requires_plan_confirm && !auto_confirm {
-        println!(
-            "\n  {} {}",
-            "⚠".yellow(),
-            "This operation is classified as dangerous. Review the plan above carefully.".yellow()
-        );
-        print!(
-            "  {} ",
-            "Proceed with execution? [y/N]:".yellow().bold()
-        );
-        std::io::Write::flush(&mut std::io::stdout()).ok();
-
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-        if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
-            println!("  {} Aborted", "✖".red().bold());
-            return Ok(());
-        }
-    }
-
-    // Execute the plan through the observer seam with automatic recovery support
-    println!("\n{}", "─── Executing ─────────────────────────────".dimmed());
-
-    let observer = TerminalObserver::new(auto_confirm);
-    match engine.execute_with_recovery(repo_path, &plan, effective_intent, &observer)? {
-        RecoveryExecutionOutcome::Completed { .. } => {
-            println!("\n  {} {}", "✔".green().bold(), "Resolution complete!".green().bold());
-        }
-        RecoveryExecutionOutcome::Recovered { recovery_plan, .. } => {
-            println!(
-                "\n  {} Recovered from mid-plan error using: {}",
-                "✔".green().bold(),
-                recovery_plan.root_cause.cyan()
-            );
-        }
-        RecoveryExecutionOutcome::FailedWithSnapshot { failed_cmd, error, .. } => {
-            anyhow::bail!("Step `{failed_cmd}` failed: {error} (run `tsugi undo` to restore pre-fix state)");
-        }
-    }
-
-    Ok(())
 }
 
 fn cmd_diagnose(repo_path: &Path, json_output: bool) -> Result<()> {
-    let state = probe::probe_repo_state(repo_path)
+    let config = load_config().unwrap_or_default();
+    let engine = TsugiEngine::new(config)?;
+    let (state, tier0_plan) = engine
+        .diagnose(repo_path)
         .context("Failed to probe repository state")?;
 
     if json_output {
@@ -703,8 +437,8 @@ fn cmd_diagnose(repo_path: &Path, json_output: bool) -> Result<()> {
         formatter::print_banner();
         formatter::print_diagnosis(&state);
 
-        // Also show what Tier-0 would do (without user intent)
-        if let Some(plan) = tier0::try_resolve(&state, "") {
+        // Guardrail-verified Tier-0 detection
+        if let Some(plan) = tier0_plan {
             println!(
                 "\n  💡 {}",
                 "Tier-0 auto-detected a known issue:".cyan().bold()
@@ -740,46 +474,8 @@ fn cmd_undo(repo_path: &Path) -> Result<()> {
 
     let config = load_config().unwrap_or_default();
     let engine = TsugiEngine::new(config)?;
-
-    let snapshot = engine.vault().get_latest_snapshot_for_repo(repo_path)
-        .context("Failed to query snapshots")?;
-
-    match snapshot {
-        Some(snap) => {
-            println!(
-                "\n  {} Restoring to: {} ({})",
-                "↩".yellow(),
-                snap.head_sha[..7.min(snap.head_sha.len())].white().bold(),
-                snap.plan_summary.dimmed()
-            );
-
-            print!(
-                "  {} ",
-                "Confirm undo? [y/N]:".yellow().bold()
-            );
-            std::io::Write::flush(&mut std::io::stdout()).ok();
-
-            let mut input = String::new();
-            std::io::stdin().read_line(&mut input)?;
-            if !matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
-                println!("  {} Cancelled", "✖".red().bold());
-                return Ok(());
-            }
-
-            engine.undo(repo_path)
-                .context("Snapshot restore failed")?;
-
-            formatter::print_undo_result(true, &snap.plan_summary);
-        }
-        None => {
-            println!(
-                "\n  {} No snapshots available for undo.",
-                "ℹ".cyan()
-            );
-            println!("  tsugi only stores snapshots for mutating operations.");
-        }
-    }
-
+    let mut adapter = workflow::TerminalAdapter::new(false);
+    workflow::run_undo_flow(&engine, repo_path, false, &mut adapter)?;
     Ok(())
 }
 
@@ -798,70 +494,46 @@ fn cmd_history(repo_path: &Path, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn default_model_label(protocol: BackendProtocol) -> &'static str {
-    match protocol {
-        BackendProtocol::OpenAiCompatible => "qwen2.5-coder:7b (default)",
-        BackendProtocol::Anthropic => "claude-sonnet-4-20250514 (default)",
-        BackendProtocol::Gemini => "gemini-2.5-pro (default)",
-    }
-}
-
 /// Format hybrid escalation and verification configuration status without ever exposing raw secrets.
 pub fn format_hybrid_escalation_status(cfg: &TsugiConfig) -> String {
+    let summary = tsugi_core::inference_router::describe_escalation_status(cfg);
     let mut lines = Vec::new();
-    let merge_base = cfg
-        .merge_api_base
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
 
-    if let Some(base) = merge_base {
-        let protocol = infer_protocol(base, cfg.merge_protocol);
-        let proto_source = if cfg.merge_protocol.is_some() {
-            "configured"
-        } else {
+    if summary.configured {
+        let base = summary.base_url.as_deref().unwrap_or_default();
+        let protocol = summary.protocol.unwrap_or(BackendProtocol::OpenAiCompatible);
+        let proto_source = if summary.protocol_inferred {
             "inferred"
+        } else {
+            "configured"
         };
-        let model = cfg
-            .merge_model
+        let model = summary
+            .model
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_model_label(protocol));
+            .unwrap_or_else(|| tsugi_core::inference_router::default_model_for_protocol(protocol));
 
         lines.push(format!("merge_api_base: {base}"));
         lines.push(format!("merge_model: {model}"));
         lines.push(format!("merge_protocol: {:?} ({proto_source})", protocol));
     } else {
         lines.push("merge_api_base: not configured (local 1.5B offline mode)".to_string());
-        let model_display = cfg
-            .merge_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("not set");
+        let model_display = summary.model.as_deref().unwrap_or("not set");
         lines.push(format!("merge_model: {model_display}"));
-        let proto_display = cfg
-            .merge_protocol
+        let proto_display = summary
+            .protocol
             .map(|p| format!("{p:?} (configured)"))
             .unwrap_or_else(|| "auto (inferred from URL)".to_string());
         lines.push(format!("merge_protocol: {proto_display}"));
     }
 
-    let key_status = if cfg
-        .merge_api_key
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
+    let key_status = if summary.api_key_set {
         "[set]"
     } else {
         "not set"
     };
-    let key_env_note = cfg
-        .merge_api_key_env
+    let key_env_note = summary
+        .api_key_env
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .map(|env_name| format!(" (env var: {env_name})"))
         .unwrap_or_default();
     lines.push(format!("merge_api_key: {key_status}{key_env_note}"));
@@ -965,19 +637,22 @@ fn apply_escalation_options(cfg: &mut TsugiConfig, opts: EscalationCliOptions) -
                 cfg.merge_api_base = Some("https://api.openai.com/v1".to_string());
                 cfg.merge_protocol = Some(BackendProtocol::OpenAiCompatible);
                 cfg.merge_model = Some("gpt-4o".to_string());
-                cfg.merge_api_key_env = Some("OPENAI_API_KEY".to_string());
+                cfg.merge_api_key_env =
+                    Some(tsugi_core::config::default_api_key_env(BackendProtocol::OpenAiCompatible).to_string());
             }
             "anthropic" => {
                 cfg.merge_api_base = Some("https://api.anthropic.com".to_string());
                 cfg.merge_protocol = Some(BackendProtocol::Anthropic);
                 cfg.merge_model = Some("claude-sonnet-4-20250514".to_string());
-                cfg.merge_api_key_env = Some("ANTHROPIC_API_KEY".to_string());
+                cfg.merge_api_key_env =
+                    Some(tsugi_core::config::default_api_key_env(BackendProtocol::Anthropic).to_string());
             }
             "gemini" => {
                 cfg.merge_api_base = Some("https://generativelanguage.googleapis.com".to_string());
                 cfg.merge_protocol = Some(BackendProtocol::Gemini);
                 cfg.merge_model = Some("gemini-2.5-pro".to_string());
-                cfg.merge_api_key_env = Some("GEMINI_API_KEY".to_string());
+                cfg.merge_api_key_env =
+                    Some(tsugi_core::config::default_api_key_env(BackendProtocol::Gemini).to_string());
             }
             other => anyhow::bail!(
                 "Unknown preset '{other}'. Expected one of: ollama, openai, anthropic, gemini"
@@ -1326,9 +1001,10 @@ fn cmd_chat(repo_path: &Path) -> Result<()> {
 fn cmd_explain(repo_path: &Path, cmd_str: &str) -> Result<()> {
     formatter::print_banner();
     let config = load_config().unwrap_or_default();
-    let state = probe::probe_repo_state(repo_path).ok();
+    let engine = TsugiEngine::new(config)?;
+    let state = engine.probe(repo_path).ok();
     let explanation = spinner::with_spinner(true, "Explaining command...", || {
-        tsugi_core::explain::explain_command(cmd_str, state.as_ref(), &config)
+        engine.explain_command(cmd_str, state.as_ref())
     })?;
     println!("\n  {} Command Explanation:\n", "💡".cyan().bold());
     println!("  {}\n", explanation.white());
@@ -1351,7 +1027,9 @@ fn cmd_recover(repo_path: &Path, limit: usize) -> Result<()> {
 
 fn cmd_log(repo_path: &Path, limit: usize, analyze: bool) -> Result<()> {
     formatter::print_banner();
-    let state = probe::probe_repo_state(repo_path)?;
+    let config = load_config().unwrap_or_default();
+    let engine = TsugiEngine::new(config)?;
+    let state = engine.probe(repo_path)?;
     println!("\n  {} Recent Commits (last {}):", "📜".cyan().bold(), state.recent_commits.len().min(limit));
     for c in state.recent_commits.iter().take(limit) {
         println!("    {} {} - {}", c.sha_short.yellow().bold(), c.message_oneline.white(), c.author.dimmed());
