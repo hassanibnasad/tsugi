@@ -18,12 +18,12 @@
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use git2::Repository;
 use tracing::{debug, info, warn};
 
+use crate::executor;
 pub use crate::ledger::{
     ConflictSnapshotMetadata, Ledger, OngoingOpFileEntry, OperationRecord, UnmergedIndexEntry,
 };
@@ -241,44 +241,79 @@ impl SafetyVault {
 
         // 1b. Restore all pre-operation local branch tips (e.g., if plan switched to main and merged)
         for (ref_name, sha) in &snapshot.branch_refs {
-            let _ = Command::new("git")
-                .args(["update-ref", ref_name, sha])
-                .current_dir(repo_root)
-                .output();
+            match executor::run_git_args(repo_root, &["update-ref", ref_name, sha], 30) {
+                Ok(out) if !out.success => {
+                    warn!(
+                        "SafetyVault: failed to restore branch ref {ref_name} -> {sha}: {}",
+                        out.stderr.trim()
+                    );
+                }
+                Err(e) => {
+                    warn!("SafetyVault: error restoring branch ref {ref_name} -> {sha}: {e}");
+                }
+                _ => {}
+            }
         }
 
         // 2. Restore original branch ref or detached HEAD before resetting
         if snapshot.head_sha != "unborn" {
             if let Some(ref sym_ref) = snapshot.head_symbolic_ref {
-                let _ = Command::new("git")
-                    .args(["update-ref", sym_ref, &snapshot.head_sha])
-                    .current_dir(repo_root)
-                    .output();
-                let _ = Command::new("git")
-                    .args(["symbolic-ref", "HEAD", sym_ref])
-                    .current_dir(repo_root)
-                    .output();
+                match executor::run_git_args(
+                    repo_root,
+                    &["update-ref", sym_ref, &snapshot.head_sha],
+                    30,
+                ) {
+                    Ok(out) if !out.success => {
+                        warn!(
+                            "SafetyVault: failed to restore symbolic ref target {sym_ref}: {}",
+                            out.stderr.trim()
+                        );
+                    }
+                    Err(e) => warn!("SafetyVault: error updating {sym_ref}: {e}"),
+                    _ => {}
+                }
+                match executor::run_git_args(repo_root, &["symbolic-ref", "HEAD", sym_ref], 30) {
+                    Ok(out) if !out.success => {
+                        warn!(
+                            "SafetyVault: failed to restore HEAD symbolic ref to {sym_ref}: {}",
+                            out.stderr.trim()
+                        );
+                    }
+                    Err(e) => warn!("SafetyVault: error setting HEAD symbolic ref: {e}"),
+                    _ => {}
+                }
             } else {
-                let _ = Command::new("git")
-                    .args(["checkout", "--detach", &snapshot.head_sha])
-                    .current_dir(repo_root)
-                    .output();
+                match executor::run_git_args(
+                    repo_root,
+                    &["checkout", "--detach", &snapshot.head_sha],
+                    60,
+                ) {
+                    Ok(out) if !out.success => {
+                        warn!(
+                            "SafetyVault: failed to detach HEAD at {}: {}",
+                            snapshot.head_sha,
+                            out.stderr.trim()
+                        );
+                    }
+                    Err(e) => warn!("SafetyVault: error detaching HEAD: {e}"),
+                    _ => {}
+                }
             }
 
-            let output = Command::new("git")
-                .args(["reset", "--hard", &snapshot.head_sha])
-                .current_dir(repo_root)
-                .output()
-                .map_err(|e| TsugiError::ExecutionFailed {
-                    cmd: "git reset --hard".to_string(),
-                    reason: e.to_string(),
-                })?;
+            let output = executor::run_git_args(
+                repo_root,
+                &["reset", "--hard", &snapshot.head_sha],
+                60,
+            )
+            .map_err(|e| TsugiError::ExecutionFailed {
+                cmd: "git reset --hard".to_string(),
+                reason: e.to_string(),
+            })?;
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.success {
                 return Err(TsugiError::ExecutionFailed {
                     cmd: "git reset --hard".to_string(),
-                    reason: stderr.to_string(),
+                    reason: output.stderr,
                 });
             }
         }
@@ -288,49 +323,53 @@ impl SafetyVault {
             // Restore untracked files from stash parent 3 if present
             if let Ok(u_parent) = rev_parse(repo_root, &format!("{stash_sha}^3")) {
                 debug!("SafetyVault: restoring untracked files from stash parent 3: {u_parent}");
-                let u_out = Command::new("git")
-                    .args(["checkout", &u_parent, "--", "."])
-                    .current_dir(repo_root)
-                    .output();
-                if let Ok(out) = u_out
-                    && !out.status.success() {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        warn!("SafetyVault: checkout untracked files warning: {stderr}");
-                    }
+                if let Ok(out) = executor::run_git_args(
+                    repo_root,
+                    &["checkout", &u_parent, "--", "."],
+                    60,
+                ) && !out.success
+                {
+                    warn!(
+                        "SafetyVault: checkout untracked files warning: {}",
+                        out.stderr.trim()
+                    );
+                }
             }
 
             // Check if this is a standard stash (has at least 2 parents)
             let is_standard_stash = rev_parse(repo_root, &format!("{stash_sha}^2")).is_ok();
 
             if is_standard_stash {
-                let output = Command::new("git")
-                    .args(["stash", "apply", stash_sha])
-                    .current_dir(repo_root)
-                    .output()
+                let output = executor::run_git_args(repo_root, &["stash", "apply", stash_sha], 60)
                     .map_err(|e| TsugiError::ExecutionFailed {
                         cmd: "git stash apply".to_string(),
                         reason: e.to_string(),
                     })?;
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("SafetyVault: stash apply had issues (expected if tree was clean): {stderr}");
+                if !output.success {
+                    warn!(
+                        "SafetyVault: stash apply had issues (expected if tree was clean): {}",
+                        output.stderr.trim()
+                    );
                 }
             } else {
                 // For conflict snapshots, checkout the commit tree directly to restore working tree
                 debug!("SafetyVault: restoring working tree directly from conflict commit: {stash_sha}");
-                let output = Command::new("git")
-                    .args(["checkout", stash_sha, "--", "."])
-                    .current_dir(repo_root)
-                    .output()
-                    .map_err(|e| TsugiError::ExecutionFailed {
-                        cmd: format!("git checkout {stash_sha} -- ."),
-                        reason: e.to_string(),
-                    })?;
+                let output = executor::run_git_args(
+                    repo_root,
+                    &["checkout", stash_sha, "--", "."],
+                    60,
+                )
+                .map_err(|e| TsugiError::ExecutionFailed {
+                    cmd: format!("git checkout {stash_sha} -- ."),
+                    reason: e.to_string(),
+                })?;
 
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("SafetyVault: checkout tree warning: {stderr}");
+                if !output.success {
+                    warn!(
+                        "SafetyVault: checkout tree warning: {}",
+                        output.stderr.trim()
+                    );
                 }
             }
         }
@@ -462,41 +501,38 @@ impl SafetyVault {
     }
 }
 
-/// Build a `git` command for internal `SafetyVault` shadow snapshot commits (`git stash create`
-/// and `git commit-tree`), injecting a fallback identity when neither git config nor env sets one.
-fn snapshot_git_command(repo_path: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(repo_path);
+/// Compute fallback Git author/committer environment overrides when neither repo config
+/// (read via `libgit2`, avoiding extra `git config` subprocesses) nor env sets identity.
+fn snapshot_git_env(repo_path: &Path) -> Vec<(&'static str, &'static str)> {
+    let has_user_identity = Repository::discover(repo_path)
+        .and_then(|repo| repo.config())
+        .map(|cfg| {
+            let has_name = cfg
+                .get_string("user.name")
+                .is_ok_and(|v| !v.trim().is_empty());
+            let has_email = cfg
+                .get_string("user.email")
+                .is_ok_and(|v| !v.trim().is_empty());
+            has_name && has_email
+        })
+        .unwrap_or(false);
 
-    let has_user_identity = Command::new("git")
-        .args(["config", "user.name"])
-        .current_dir(repo_path)
-        .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
-        && Command::new("git")
-            .args(["config", "user.email"])
-            .current_dir(repo_path)
-            .output()
-            .map(|o| o.status.success() && !o.stdout.is_empty())
-            .unwrap_or(false);
-
+    let mut env = Vec::new();
     if !has_user_identity {
         if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
-            cmd.env("GIT_AUTHOR_NAME", "tsugi");
+            env.push(("GIT_AUTHOR_NAME", "tsugi"));
         }
         if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
-            cmd.env("GIT_AUTHOR_EMAIL", "tsugi@local");
+            env.push(("GIT_AUTHOR_EMAIL", "tsugi@local"));
         }
         if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
-            cmd.env("GIT_COMMITTER_NAME", "tsugi");
+            env.push(("GIT_COMMITTER_NAME", "tsugi"));
         }
         if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
-            cmd.env("GIT_COMMITTER_EMAIL", "tsugi@local");
+            env.push(("GIT_COMMITTER_EMAIL", "tsugi@local"));
         }
     }
-
-    cmd
+    env
 }
 
 /// Helper to create a stash commit object using `git stash create` and untracked file capture.
@@ -506,22 +542,22 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
         return Ok(None);
     }
 
+    let snap_env = snapshot_git_env(repo_path);
+
     // 1. Run git stash create to capture staged and unstaged tracked changes
-    let output = snapshot_git_command(repo_path)
-        .args(["stash", "create"])
-        .output()
+    let output = executor::run_git_args_with_env(repo_path, &["stash", "create"], &snap_env, None, 60)
         .map_err(|e| {
             TsugiError::SnapshotFailed(format!("Failed to spawn git stash create: {e}"))
         })?;
 
     // If git stash create fails (e.g. unmerged index entries / active conflicts),
     // fallback to snapshotting the conflicted working tree state directly
-    if !output.status.success() {
+    if !output.success {
         debug!("SafetyVault: git stash create returned non-zero, creating conflict working tree snapshot");
         return create_conflict_snapshot_object(repo_path, head_sha);
     }
 
-    let raw_stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let raw_stdout = output.stdout.trim().to_string();
     let tracked_stash_sha = if !raw_stdout.is_empty()
         && raw_stdout.len() == 40
         && raw_stdout.chars().all(|c| c.is_ascii_hexdigit())
@@ -531,27 +567,8 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
         None
     };
 
-    // 2. Query untracked files
-    let untracked_output = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard"])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| {
-            TsugiError::SnapshotFailed(format!("Failed to list untracked files: {e}"))
-        })?;
-
-    if !untracked_output.status.success() {
-        let stderr = String::from_utf8_lossy(&untracked_output.stderr).trim().to_string();
-        return Err(TsugiError::SnapshotFailed(format!(
-            "git ls-files failed: {stderr}"
-        )));
-    }
-
-    let untracked_files: Vec<String> = String::from_utf8_lossy(&untracked_output.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    // 2. Query untracked files (NUL-delimited via shared helper)
+    let untracked_files = list_untracked_files(repo_path)?;
 
     // If there are no untracked files, return the tracked stash object (or None if working tree clean)
     if untracked_files.is_empty() {
@@ -570,81 +587,75 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
     })?;
     let git_dir = repo.path();
     let tmp_index_path = git_dir.join(format!("tsugi_untracked_{}.idx", uuid::Uuid::new_v4().simple()));
+    let tmp_index_str = tmp_index_path.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
 
-    let mut update_cmd = Command::new("git");
-    update_cmd
-        .arg("update-index")
-        .arg("--add")
-        .arg("--stdin")
-        .env("GIT_INDEX_FILE", &tmp_index_path)
-        .current_dir(repo_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = update_cmd.spawn().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_index_path);
-        TsugiError::SnapshotFailed(format!("Failed to spawn git update-index for untracked files: {e}"))
-    })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        for file in &untracked_files {
-            let _ = writeln!(stdin, "{}", file);
-        }
+    let mut stdin_payload = Vec::new();
+    for file in &untracked_files {
+        stdin_payload.extend_from_slice(file.as_bytes());
+        stdin_payload.push(0);
     }
 
-    let update_res = child.wait_with_output().map_err(|e| {
+    let update_res = executor::run_git_args_with_env(
+        repo_path,
+        &["update-index", "--add", "-z", "--stdin"],
+        &idx_env,
+        Some(&stdin_payload),
+        60,
+    )
+    .map_err(|e| {
         let _ = std::fs::remove_file(&tmp_index_path);
-        TsugiError::SnapshotFailed(format!("Failed to wait for git update-index: {e}"))
+        TsugiError::SnapshotFailed(format!("Failed to run git update-index for untracked files: {e}"))
     })?;
 
-    if !update_res.status.success() {
+    if !update_res.success {
         let _ = std::fs::remove_file(&tmp_index_path);
-        let stderr = String::from_utf8_lossy(&update_res.stderr);
         return Err(TsugiError::SnapshotFailed(format!(
-            "Failed to index untracked files: {stderr}"
+            "Failed to index untracked files: {}",
+            update_res.stderr
         )));
     }
 
     // Write tree for untracked files
-    let write_tree_output = Command::new("git")
-        .arg("write-tree")
-        .env("GIT_INDEX_FILE", &tmp_index_path)
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_index_path);
-            TsugiError::SnapshotFailed(format!("Failed to write tree for untracked files: {e}"))
-        })?;
+    let write_tree_output =
+        executor::run_git_args_with_env(repo_path, &["write-tree"], &idx_env, None, 60).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_index_path);
+                TsugiError::SnapshotFailed(format!("Failed to write tree for untracked files: {e}"))
+            },
+        )?;
 
     let _ = std::fs::remove_file(&tmp_index_path);
 
-    if !write_tree_output.status.success() {
-        let stderr = String::from_utf8_lossy(&write_tree_output.stderr);
+    if !write_tree_output.success {
         return Err(TsugiError::SnapshotFailed(format!(
-            "git write-tree for untracked files failed: {stderr}"
+            "git write-tree for untracked files failed: {}",
+            write_tree_output.stderr
         )));
     }
 
-    let u_tree = String::from_utf8_lossy(&write_tree_output.stdout).trim().to_string();
+    let u_tree = write_tree_output.stdout.trim().to_string();
 
     // Commit tree for untracked files
-    let u_commit_output = snapshot_git_command(repo_path)
-        .args(["commit-tree", "-m", "untracked files on tsugi snapshot", &u_tree])
-        .output()
-        .map_err(|e| {
-            TsugiError::SnapshotFailed(format!("Failed to commit tree for untracked files: {e}"))
-        })?;
+    let u_commit_output = executor::run_git_args_with_env(
+        repo_path,
+        &["commit-tree", "-m", "untracked files on tsugi snapshot", &u_tree],
+        &snap_env,
+        None,
+        60,
+    )
+    .map_err(|e| {
+        TsugiError::SnapshotFailed(format!("Failed to commit tree for untracked files: {e}"))
+    })?;
 
-    if !u_commit_output.status.success() {
-        let stderr = String::from_utf8_lossy(&u_commit_output.stderr);
+    if !u_commit_output.success {
         return Err(TsugiError::SnapshotFailed(format!(
-            "git commit-tree for untracked files failed: {stderr}"
+            "git commit-tree for untracked files failed: {}",
+            u_commit_output.stderr
         )));
     }
 
-    let u_commit = String::from_utf8_lossy(&u_commit_output.stdout).trim().to_string();
+    let u_commit = u_commit_output.stdout.trim().to_string();
 
     // 4. Assemble standard 3-parent stash commit object:
     // Parent 1: HEAD
@@ -658,16 +669,21 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
     } else {
         let head_commit = rev_parse(repo_path, "HEAD")?;
         let head_tree = rev_parse(repo_path, "HEAD^{tree}")?;
-        let i_commit_output = snapshot_git_command(repo_path)
-            .args(["commit-tree", "-m", "index on tsugi snapshot", "-p", &head_commit, &head_tree])
-            .output()
-            .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create index commit: {e}")))?;
-        let i_commit = String::from_utf8_lossy(&i_commit_output.stdout).trim().to_string();
+        let i_commit_output = executor::run_git_args_with_env(
+            repo_path,
+            &["commit-tree", "-m", "index on tsugi snapshot", "-p", &head_commit, &head_tree],
+            &snap_env,
+            None,
+            60,
+        )
+        .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create index commit: {e}")))?;
+        let i_commit = i_commit_output.stdout.trim().to_string();
         (head_tree, head_commit, i_commit)
     };
 
-    let stash_commit_output = snapshot_git_command(repo_path)
-        .args([
+    let stash_commit_output = executor::run_git_args_with_env(
+        repo_path,
+        &[
             "commit-tree",
             "-m",
             "WIP on tsugi snapshot (with untracked files)",
@@ -678,33 +694,35 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
             "-p",
             &u_commit,
             &tree_sha,
-        ])
-        .output()
-        .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create 3-parent stash commit: {e}")))?;
+        ],
+        &snap_env,
+        None,
+        60,
+    )
+    .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create 3-parent stash commit: {e}")))?;
 
-    if !stash_commit_output.status.success() {
-        let stderr = String::from_utf8_lossy(&stash_commit_output.stderr);
+    if !stash_commit_output.success {
         return Err(TsugiError::SnapshotFailed(format!(
-            "git commit-tree for stash failed: {stderr}"
+            "git commit-tree for stash failed: {}",
+            stash_commit_output.stderr
         )));
     }
 
-    let final_stash_sha = String::from_utf8_lossy(&stash_commit_output.stdout).trim().to_string();
+    let final_stash_sha = stash_commit_output.stdout.trim().to_string();
     debug!("SafetyVault: created 3-parent stash object with untracked files: {final_stash_sha}");
     Ok(Some(final_stash_sha))
 }
 
 fn rev_parse(repo_path: &Path, rev: &str) -> Result<String, TsugiError> {
-    let output = Command::new("git")
-        .args(["rev-parse", rev])
-        .current_dir(repo_path)
-        .output()
+    let output = executor::run_git_args(repo_path, &["rev-parse", rev], 30)
         .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to rev-parse {rev}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(TsugiError::SnapshotFailed(format!("git rev-parse {rev} failed: {stderr}")));
+    if !output.success {
+        return Err(TsugiError::SnapshotFailed(format!(
+            "git rev-parse {rev} failed: {}",
+            output.stderr.trim()
+        )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(output.stdout.trim().to_string())
 }
 
 /// Helper to create a conflict working-tree snapshot when unmerged index entries prevent `git stash create`.
@@ -714,47 +732,48 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
     })?;
     let git_dir = repo.path();
     let tmp_index_path = git_dir.join(format!("tsugi_conflict_{}.idx", uuid::Uuid::new_v4().simple()));
+    let tmp_index_str = tmp_index_path.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+    let snap_env = snapshot_git_env(repo_path);
 
     // Populate temporary index with current working tree state (including conflict markers)
-    let add_output = Command::new("git")
-        .args(["add", "-A"])
-        .env("GIT_INDEX_FILE", &tmp_index_path)
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_index_path);
-            TsugiError::SnapshotFailed(format!("Failed to add files for conflict snapshot: {e}"))
-        })?;
+    let add_output =
+        executor::run_git_args_with_env(repo_path, &["add", "-A"], &idx_env, None, 60).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_index_path);
+                TsugiError::SnapshotFailed(format!("Failed to add files for conflict snapshot: {e}"))
+            },
+        )?;
 
-    if !add_output.status.success() {
+    if !add_output.success {
         let _ = std::fs::remove_file(&tmp_index_path);
-        let stderr = String::from_utf8_lossy(&add_output.stderr);
         return Err(TsugiError::SnapshotFailed(format!(
-            "git add -A for conflict snapshot failed: {stderr}"
+            "git add -A for conflict snapshot failed: {}",
+            add_output.stderr
         )));
     }
 
     // Write tree for the temporary conflict index
-    let write_tree_output = Command::new("git")
-        .arg("write-tree")
-        .env("GIT_INDEX_FILE", &tmp_index_path)
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_index_path);
-            TsugiError::SnapshotFailed(format!("Failed to write tree for conflict snapshot: {e}"))
-        })?;
+    let write_tree_output =
+        executor::run_git_args_with_env(repo_path, &["write-tree"], &idx_env, None, 60).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_index_path);
+                TsugiError::SnapshotFailed(format!(
+                    "Failed to write tree for conflict snapshot: {e}"
+                ))
+            },
+        )?;
 
     let _ = std::fs::remove_file(&tmp_index_path);
 
-    if !write_tree_output.status.success() {
-        let stderr = String::from_utf8_lossy(&write_tree_output.stderr);
+    if !write_tree_output.success {
         return Err(TsugiError::SnapshotFailed(format!(
-            "git write-tree for conflict snapshot failed: {stderr}"
+            "git write-tree for conflict snapshot failed: {}",
+            write_tree_output.stderr
         )));
     }
 
-    let tree_sha = String::from_utf8_lossy(&write_tree_output.stdout).trim().to_string();
+    let tree_sha = write_tree_output.stdout.trim().to_string();
 
     // If working tree matches HEAD tree, no snapshot is needed
     if let Ok(head_tree) = rev_parse(repo_path, "HEAD^{tree}")
@@ -764,26 +783,30 @@ fn create_conflict_snapshot_object(repo_path: &Path, head_sha: &str) -> Result<O
         }
 
     // Create a commit object for the conflict state pointing to HEAD
-    let commit_output = snapshot_git_command(repo_path)
-        .args([
+    let commit_output = executor::run_git_args_with_env(
+        repo_path,
+        &[
             "commit-tree",
             "-m",
             "tsugi snapshot: unmerged conflict working tree",
             "-p",
             head_sha,
             &tree_sha,
-        ])
-        .output()
-        .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to commit conflict snapshot: {e}")))?;
+        ],
+        &snap_env,
+        None,
+        60,
+    )
+    .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to commit conflict snapshot: {e}")))?;
 
-    if !commit_output.status.success() {
-        let stderr = String::from_utf8_lossy(&commit_output.stderr);
+    if !commit_output.success {
         return Err(TsugiError::SnapshotFailed(format!(
-            "git commit-tree for conflict snapshot failed: {stderr}"
+            "git commit-tree for conflict snapshot failed: {}",
+            commit_output.stderr
         )));
     }
 
-    let commit_sha = String::from_utf8_lossy(&commit_output.stdout).trim().to_string();
+    let commit_sha = commit_output.stdout.trim().to_string();
     info!("SafetyVault: created conflict working tree snapshot commit: {commit_sha}");
     Ok(Some(commit_sha))
 }
@@ -827,23 +850,24 @@ fn capture_unmerged_index_entries(repo: &Repository) -> Result<Vec<UnmergedIndex
 
 /// List untracked non-ignored files relative to `repo_path` with `/` separators.
 fn list_untracked_files(repo_path: &Path) -> Result<Vec<String>, TsugiError> {
-    let output = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| {
-            TsugiError::SnapshotFailed(format!("Failed to run git ls-files --others: {e}"))
-        })?;
+    let raw = executor::run_git_args_raw(
+        repo_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        &[],
+        None,
+        30,
+    )
+    .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to run git ls-files --others: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if raw.timed_out || !raw.status.is_some_and(|s| s.success()) {
+        let stderr = String::from_utf8_lossy(&raw.stderr).trim().to_string();
         return Err(TsugiError::SnapshotFailed(format!(
             "git ls-files --others failed: {stderr}"
         )));
     }
 
     let mut files = Vec::new();
-    for chunk in output.stdout.split(|&b| b == 0) {
+    for chunk in raw.stdout.split(|&b| b == 0) {
         if chunk.is_empty() {
             continue;
         }
@@ -936,8 +960,6 @@ fn restore_unmerged_index_entries(
     entries: &[UnmergedIndexEntry],
     unstage_paths: &[String],
 ) -> Result<(), TsugiError> {
-    use std::io::Write;
-
     let mut clear_paths = BTreeSet::new();
     for p in unstage_paths {
         clear_paths.insert(p.replace('\\', "/"));
@@ -964,39 +986,22 @@ fn restore_unmerged_index_entries(
         ));
     }
 
-    let mut child = Command::new("git")
-        .args(["update-index", "--index-info"])
-        .current_dir(repo_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| TsugiError::ExecutionFailed {
-            cmd: "git update-index --index-info".to_string(),
-            reason: format!("Failed to spawn git update-index: {e}"),
-        })?;
+    let out = executor::run_git_args_with_env(
+        repo_path,
+        &["update-index", "--index-info"],
+        &[],
+        Some(payload.as_bytes()),
+        60,
+    )
+    .map_err(|e| TsugiError::ExecutionFailed {
+        cmd: "git update-index --index-info".to_string(),
+        reason: e.to_string(),
+    })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| TsugiError::ExecutionFailed {
-                cmd: "git update-index --index-info".to_string(),
-                reason: format!("Failed writing index info to stdin: {e}"),
-            })?;
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| TsugiError::ExecutionFailed {
-            cmd: "git update-index --index-info".to_string(),
-            reason: format!("Failed waiting on git update-index: {e}"),
-        })?;
-
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.success {
         return Err(TsugiError::ExecutionFailed {
             cmd: "git update-index --index-info".to_string(),
-            reason: stderr,
+            reason: out.stderr.trim().to_string(),
         });
     }
 
@@ -1089,6 +1094,7 @@ fn restore_ongoing_op_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use crate::types::{ExecutionStep, PlanSource, RiskTier};
     use tempfile::TempDir;
 
