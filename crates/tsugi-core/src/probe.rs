@@ -366,87 +366,41 @@ pub fn extract_all_conflict_hunks(workdir: Option<&Path>, rel_path: &str) -> Vec
         return Vec::new();
     };
 
-    #[derive(PartialEq, Eq)]
-    enum Section {
-        None,
-        Ours,
-        Base,
-        Theirs,
-    }
+    let lines: Vec<&str> = content.lines().collect();
+    let spans = crate::conflict_facts::parse_conflict_spans(&lines);
+    let mut hunks = Vec::with_capacity(spans.len());
 
-    let mut hunks = Vec::new();
-    let mut section = Section::None;
-    let mut ours_branch = "HEAD".to_string();
-    let mut ours_content = Vec::new();
-    let mut theirs_content = Vec::new();
-    let mut raw_lines = Vec::new();
-    let mut total_lines = 0;
-
-    for line in content.lines() {
-        if line.starts_with("<<<<<<< ") {
-            section = Section::Ours;
-            ours_branch = line.trim_start_matches("<<<<<<< ").trim().to_string();
-            ours_content.clear();
-            theirs_content.clear();
-            raw_lines.clear();
-            total_lines = 0;
-            raw_lines.push(line.to_string());
-            continue;
-        }
-
-        if section == Section::Ours && line.starts_with("|||||||") {
-            section = Section::Base;
-            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
-                raw_lines.push(line.to_string());
-            }
-            continue;
-        }
-
-        if (section == Section::Ours || section == Section::Base) && line.starts_with("=======") {
-            section = Section::Theirs;
-            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
-                raw_lines.push(line.to_string());
-            }
-            continue;
-        }
-
-        if section == Section::Theirs && line.starts_with(">>>>>>> ") {
-            let theirs_branch = line.trim_start_matches(">>>>>>> ").trim().to_string();
-            if raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
-                raw_lines.push(line.to_string());
-            }
-            hunks.push(ConflictHunk {
-                file_path: rel_path.to_string(),
-                ours_branch: ours_branch.clone(),
-                theirs_branch,
-                ours_content: std::mem::take(&mut ours_content),
-                theirs_content: std::mem::take(&mut theirs_content),
-                raw_lines: std::mem::take(&mut raw_lines),
-                total_lines,
-            });
-            section = Section::None;
-            continue;
-        }
-
-        if section != Section::None && raw_lines.len() < MAX_HUNK_CAPTURE_LINES {
-            raw_lines.push(line.to_string());
-        }
-
-        match section {
-            Section::Ours => {
-                if ours_content.len() < MAX_HUNK_CAPTURE_LINES {
-                    ours_content.push(line.to_string());
-                }
-                total_lines += 1;
-            }
-            Section::Theirs => {
-                if theirs_content.len() < MAX_HUNK_CAPTURE_LINES {
-                    theirs_content.push(line.to_string());
-                }
-                total_lines += 1;
-            }
-            Section::Base | Section::None => {}
-        }
+    for span in spans {
+        let end = span.end_line.min(lines.len());
+        let raw_lines: Vec<String> = lines[span.start_line..end]
+            .iter()
+            .take(MAX_HUNK_CAPTURE_LINES)
+            .map(|l| (*l).to_string())
+            .collect();
+        let total_lines = span.ours_lines.len() + span.theirs_lines.len();
+        let ours_content: Vec<String> = span
+            .ours_lines
+            .into_iter()
+            .take(MAX_HUNK_CAPTURE_LINES)
+            .collect();
+        let theirs_content: Vec<String> = span
+            .theirs_lines
+            .into_iter()
+            .take(MAX_HUNK_CAPTURE_LINES)
+            .collect();
+        hunks.push(ConflictHunk {
+            file_path: rel_path.to_string(),
+            ours_branch: if span.ours_label.is_empty() {
+                "HEAD".to_string()
+            } else {
+                span.ours_label
+            },
+            theirs_branch: span.theirs_label,
+            ours_content,
+            theirs_content,
+            raw_lines,
+            total_lines,
+        });
     }
 
     hunks
@@ -918,7 +872,7 @@ fn probe_graph_metrics(repo: &Repository, recent_commits: &[CommitEntry]) -> Opt
         if lower.starts_with("merge ") {
             merge_count += 1;
         }
-        if lower.starts_with("wip") || lower.starts_with("fixup!") || lower.starts_with("squash!") || lower.contains("temp commit") {
+        if crate::log_analysis::is_wip_commit_message(&c.message_oneline) {
             has_wip = true;
         }
     }
@@ -1061,13 +1015,16 @@ fn extract_file_diff_preview(
     }
 
     // For modified or deleted files, query git diff against HEAD
-    let output = std::process::Command::new("git")
-        .args(["diff", "HEAD", "-U1", "--", rel_path])
-        .current_dir(repo_root)
-        .output();
+    let output = crate::executor::run_git_args(
+        repo_root,
+        &["diff", "HEAD", "-U1", "--", rel_path],
+        30,
+    );
 
-    if let Ok(out) = output {
-        let diff_str = String::from_utf8_lossy(&out.stdout);
+    if let Ok(out) = output
+        && out.success
+    {
+        let diff_str = out.stdout;
         let mut adds = 0;
         let mut dels = 0;
         let mut preview_lines = Vec::new();
