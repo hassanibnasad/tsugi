@@ -63,10 +63,22 @@ impl ReplSession {
         ) {
             println!("  {} Warm KV-cached daemon ready at {}", "⚡".cyan(), endpoint.dimmed());
         }
+        let restored_turns = engine
+            .recent_session_turns(&repo_path, MAX_SESSION_TURNS)
+            .unwrap_or_default();
+        if !restored_turns.is_empty() {
+            println!(
+                "  {} Resumed {} previous turn(s) for this repo (type 'clear' to reset).",
+                "🕘".dimmed(),
+                restored_turns.len()
+            );
+        }
+        let mut turns = VecDeque::with_capacity(MAX_SESSION_TURNS);
+        turns.extend(restored_turns);
         Self {
             repo_path,
             engine,
-            turns: VecDeque::with_capacity(MAX_SESSION_TURNS),
+            turns,
         }
     }
 
@@ -122,6 +134,17 @@ impl ReplSession {
                 }
                 "help" | "?" => {
                     self.print_help();
+                    continue;
+                }
+                "clear" | "reset-chat" => {
+                    self.turns.clear();
+                    match self.engine.clear_session_turns(&self.repo_path) {
+                        Ok(n) => println!(
+                            "  {} Cleared {n} persisted chat turn(s) for this repo.",
+                            "✔".green().bold()
+                        ),
+                        Err(e) => eprintln!("  {} Failed to clear chat history: {e}", "✖".red()),
+                    }
                     continue;
                 }
                 "status" | "diagnose" => {
@@ -282,13 +305,17 @@ impl ReplSession {
         if self.turns.len() >= MAX_SESSION_TURNS {
             self.turns.pop_front();
         }
-        self.turns.push_back(SessionTurn {
+        let turn = SessionTurn {
             user_prompt: query.to_string(),
             assistant_response: response_summary.to_string(),
             executed,
             commands_executed,
             outcome_note,
-        });
+        };
+        if let Err(e) = self.engine.save_session_turn(&self.repo_path, &turn) {
+            tracing::warn!("Failed to persist REPL turn to ledger: {e}");
+        }
+        self.turns.push_back(turn);
     }
 
     fn print_help(&self) {
@@ -300,6 +327,7 @@ impl ReplSession {
         println!("    {} Hunt for lost or dangling commits", "• recover:         ".bold());
         println!("    {} Show repository health status", "• status:          ".bold());
         println!("    {} Undo last mutating tsugi action", "• undo:            ".bold());
+        println!("    {} Clear persisted chat history for this repo", "• clear:           ".bold());
         println!("    {} Exit the interactive session\n", "• exit / quit:     ".bold());
     }
 }

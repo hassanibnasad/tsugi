@@ -1134,6 +1134,29 @@ impl TsugiEngine {
         self.vault.rollback_snapshot(repo_path, snapshot)
     }
 
+    /// Persist a conversational REPL turn scoped to `repo_path`.
+    pub fn save_session_turn(
+        &self,
+        repo_path: &Path,
+        turn: &SessionTurn,
+    ) -> Result<(), TsugiError> {
+        self.vault.save_session_turn(repo_path, turn)
+    }
+
+    /// Load up to `limit` most recent persisted REPL turns for `repo_path` (oldest-first).
+    pub fn recent_session_turns(
+        &self,
+        repo_path: &Path,
+        limit: usize,
+    ) -> Result<Vec<SessionTurn>, TsugiError> {
+        self.vault.recent_session_turns(repo_path, limit)
+    }
+
+    /// Clear persisted REPL conversation history for `repo_path`.
+    pub fn clear_session_turns(&self, repo_path: &Path) -> Result<usize, TsugiError> {
+        self.vault.clear_session_turns(repo_path)
+    }
+
     /// Execute the transactional batch conflict resolution workflow without exposing `SafetyVault`.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_conflicts_batch<FTree, FFallback, FConfirm, E>(

@@ -437,6 +437,7 @@ pub(super) fn synthesize_escalated_conflict(
         .map(|o| o.to_string())
         .unwrap_or_else(|| "NONE".to_string());
     let incoming = format_incoming_commits_for_merge(state, 15);
+    let rules_section = read_tools::format_repo_rules_section(repo_path, 4_000);
 
     if working.chars().count() <= budgets.whole_file_escalation_max_chars {
         let base_text = blobs
@@ -472,7 +473,7 @@ pub(super) fn synthesize_escalated_conflict(
             .join("\n");
 
         let user_prompt = format!(
-            "FILE: {}\nCONFLICT_TYPE: {}\nONGOING_OP: {}\nHUNK_COUNT: {}\n\n\
+            "{}FILE: {}\nCONFLICT_TYPE: {}\nONGOING_OP: {}\nHUNK_COUNT: {}\n\n\
 INCOMING_COMMITS:\n{}\n\n\
 SIBLING_CONFLICTED_FILES:\n{}\n\n\
 HUNKS_OVERVIEW:\n{}\n\n\
@@ -481,6 +482,7 @@ STAGE_2_OURS (:2:):\n```\n{}\n```\n\n\
 STAGE_3_THEIRS (:3:):\n```\n{}\n```\n\n\
 CURRENT_WORKING_FILE:\n```\n{}\n```\n\n\
 Call `submit_merge_resolution` with the complete conflict-free file content in `resolved_code`.",
+            rules_section,
             conflict.path,
             conflict.conflict_type,
             op_desc,
@@ -577,7 +579,7 @@ Call `submit_merge_resolution` with the complete conflict-free file content in `
         let theirs_block = clip_chars(&span.theirs_lines.join("\n"), budgets.hunk_snippet_char_limit);
 
         let user_prompt = format!(
-            "FILE: {}\nCONFLICT_TYPE: {}\nHUNK: {}/{}\nONGOING_OP: {}\n\n\
+            "{}FILE: {}\nCONFLICT_TYPE: {}\nHUNK: {}/{}\nONGOING_OP: {}\n\n\
 INCOMING_COMMITS:\n{}\n\n\
 SIBLING_CONFLICTED_FILES:\n{}\n\n\
 CONTEXT_BEFORE:\n```\n{}\n```\n\n\
@@ -586,6 +588,7 @@ OURS ({}):\n```\n{}\n```\n\n\
 THEIRS ({}):\n```\n{}\n```\n\n\
 CONTEXT_AFTER:\n```\n{}\n```\n\n\
 Call `submit_merge_resolution` with the merged replacement lines for this hunk only.",
+            rules_section,
             conflict.path,
             conflict.conflict_type,
             hunk_idx + 1,

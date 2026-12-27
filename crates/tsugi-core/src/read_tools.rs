@@ -31,6 +31,52 @@ const LIST_FILES_MAX_ENTRIES: usize = 200;
 const LIST_FILES_OUTPUT_MAX_BYTES: usize = 16 * 1024;
 const GIT_GREP_TIMEOUT_SECS: u64 = 15;
 
+/// Candidate repo-level instruction files checked in priority order for escalated context.
+pub const REPO_RULE_CANDIDATES: &[&str] = &["TSUGI.md", "AGENTS.md", "CLAUDE.md"];
+
+const REPO_RULES_MAX_FILE_BYTES: u64 = 256 * 1024;
+
+/// Load the highest-priority repository-level instruction file (`TSUGI.md`, `AGENTS.md`,
+/// or `CLAUDE.md`), validating against symlink escapes and capping to `max_chars`.
+pub fn load_repo_rules(repo_root: &Path, max_chars: usize) -> Option<(String, String)> {
+    for &candidate in REPO_RULE_CANDIDATES {
+        let Ok(target) = guardrail::validate_repo_relative_read_path(repo_root, candidate) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > REPO_RULES_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&target) else {
+            continue;
+        };
+        let probe_len = bytes.len().min(8 * 1024);
+        if bytes[..probe_len].contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return Some((candidate.to_string(), cap_chars_utf8(trimmed, max_chars)));
+    }
+    None
+}
+
+/// Format loaded repository instructions as an optional prompt section, returning an empty
+/// string when no rule file is present.
+pub fn format_repo_rules_section(repo_root: &Path, max_chars: usize) -> String {
+    match load_repo_rules(repo_root, max_chars) {
+        Some((name, body)) => format!("[REPO_RULES ({name})]\n{body}\n\n"),
+        None => String::new(),
+    }
+}
+
 const GIT_SHOW_TIMEOUT_SECS: u64 = 30;
 const GIT_SHOW_MAX_LINES: usize = 400;
 const GIT_SHOW_OUTPUT_MAX_BYTES: usize = 16 * 1024;
@@ -1632,5 +1678,31 @@ mod tests {
 
         // Traversal blocked
         assert!(execute_search_regex(root, "fn", Some("../"), false).1);
+    }
+
+    #[test]
+    fn test_load_repo_rules_priority_and_bounds() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        assert!(load_repo_rules(root, 200).is_none());
+        assert!(format_repo_rules_section(root, 200).is_empty());
+
+        std::fs::write(root.join("CLAUDE.md"), "claude rule").unwrap();
+        assert_eq!(
+            load_repo_rules(root, 200).map(|(n, _)| n),
+            Some("CLAUDE.md".to_string())
+        );
+
+        std::fs::write(root.join("AGENTS.md"), "agents rule").unwrap();
+        assert_eq!(
+            load_repo_rules(root, 200).map(|(n, _)| n),
+            Some("AGENTS.md".to_string())
+        );
+
+        std::fs::write(root.join("TSUGI.md"), "a".repeat(300)).unwrap();
+        let (name, body) = load_repo_rules(root, 120).unwrap();
+        assert_eq!(name, "TSUGI.md");
+        assert!(body.chars().count() <= 120);
+        assert!(format_repo_rules_section(root, 120).starts_with("[REPO_RULES (TSUGI.md)]\n"));
     }
 }

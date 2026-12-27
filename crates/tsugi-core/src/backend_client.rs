@@ -1429,7 +1429,7 @@ pub fn query_agent_step_native(
 ) -> Result<AgentDecision, TsugiError> {
     let budgets = resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), config);
     let fact_sheet = state.to_fact_sheet_expanded(budgets.fact_sheet_char_limit);
-    let user_prompt = build_user_prompt_with_limits(
+    let base_prompt = build_user_prompt_with_limits(
         &fact_sheet,
         user_intent,
         observations,
@@ -1438,6 +1438,12 @@ pub fn query_agent_step_native(
         budgets.history_limit,
         budgets.observation_limit,
     );
+    let rules_section = crate::read_tools::format_repo_rules_section(&state.repo_root, 4_000);
+    let user_prompt = if rules_section.is_empty() {
+        base_prompt
+    } else {
+        format!("{rules_section}{base_prompt}")
+    };
     let tools = agent_planning_tools(allow_clarification);
     let conversation = [ToolTurnMessage::User(user_prompt)];
     let payload = build_tool_request_payload(

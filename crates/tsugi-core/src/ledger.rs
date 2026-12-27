@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection};
 use tracing::debug;
 
-use crate::types::{SnapshotRecord, TsugiError};
+use crate::types::{SessionTurn, SnapshotRecord, TsugiError};
 
 /// A single unmerged Git index stage entry (`:1:`, `:2:`, or `:3:`) captured at checkpoint time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,9 +100,21 @@ impl Ledger {
                 ongoing_op_files_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS session_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                user_prompt TEXT NOT NULL,
+                assistant_response TEXT NOT NULL,
+                executed INTEGER NOT NULL,
+                commands_json TEXT NOT NULL,
+                outcome_note TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp ON snapshots(timestamp);
             CREATE INDEX IF NOT EXISTS idx_operations_timestamp ON operations(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_operations_repo ON operations(repo_path);",
+            CREATE INDEX IF NOT EXISTS idx_operations_repo ON operations(repo_path);
+            CREATE INDEX IF NOT EXISTS idx_session_turns_repo ON session_turns(repo_path, id);",
         )
         .map_err(|e| {
             TsugiError::LedgerError(format!("Failed to create ledger tables: {e}"))
@@ -448,6 +460,86 @@ impl Ledger {
 
         Ok(ops)
     }
+
+    /// Persist one conversational REPL turn scoped to `repo_path`.
+    pub fn insert_session_turn(
+        &self,
+        repo_path: &str,
+        turn: &SessionTurn,
+    ) -> Result<(), TsugiError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let commands_json =
+            serde_json::to_string(&turn.commands_executed).unwrap_or_else(|_| "[]".to_string());
+        self.conn
+            .execute(
+                "INSERT INTO session_turns (timestamp, repo_path, user_prompt, assistant_response, executed, commands_json, outcome_note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    now,
+                    repo_path,
+                    turn.user_prompt,
+                    turn.assistant_response,
+                    turn.executed as i32,
+                    commands_json,
+                    turn.outcome_note,
+                ],
+            )
+            .map_err(|e| TsugiError::LedgerError(format!("Failed to persist session turn: {e}")))?;
+        Ok(())
+    }
+
+    /// Fetch up to `limit` most recent REPL turns for `repo_path`, ordered oldest-first.
+    pub fn recent_session_turns(
+        &self,
+        repo_path: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionTurn>, TsugiError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT user_prompt, assistant_response, executed, commands_json, outcome_note
+                 FROM session_turns
+                 WHERE repo_path = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| {
+                TsugiError::LedgerError(format!("Failed to prepare session turn query: {e}"))
+            })?;
+        let rows = stmt
+            .query_map(params![repo_path, limit as i64], |row| {
+                let cmd_json: String = row.get(3)?;
+                let commands_executed: Vec<String> =
+                    serde_json::from_str(&cmd_json).unwrap_or_default();
+                Ok(SessionTurn {
+                    user_prompt: row.get(0)?,
+                    assistant_response: row.get(1)?,
+                    executed: row.get::<_, i32>(2)? != 0,
+                    commands_executed,
+                    outcome_note: row.get(4)?,
+                })
+            })
+            .map_err(|e| TsugiError::LedgerError(format!("Failed to query session turns: {e}")))?;
+        let mut turns = Vec::new();
+        for row in rows {
+            turns.push(row.map_err(|e| TsugiError::LedgerError(format!("Row read error: {e}")))?);
+        }
+        turns.reverse();
+        Ok(turns)
+    }
+
+    /// Delete all persisted REPL turns for `repo_path`.
+    pub fn clear_session_turns(&self, repo_path: &str) -> Result<usize, TsugiError> {
+        self.conn
+            .execute(
+                "DELETE FROM session_turns WHERE repo_path = ?1",
+                params![repo_path],
+            )
+            .map_err(|e| TsugiError::LedgerError(format!("Failed to clear session turns: {e}")))
+    }
 }
 
 /// A record of a completed tsugi operation.
@@ -615,5 +707,54 @@ mod tests {
 
         let count = ledger.operation_count("/tmp/test-repo").unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_session_turns_roundtrip_isolation_and_clear() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("test_ledger.sqlite");
+        let ledger = Ledger::open(&db_path).unwrap();
+
+        for i in 1..=3 {
+            ledger
+                .insert_session_turn(
+                    "/repos/a",
+                    &SessionTurn {
+                        user_prompt: format!("q{i}"),
+                        assistant_response: format!("a{i}"),
+                        executed: i == 2,
+                        commands_executed: if i == 2 {
+                            vec!["git status".to_string()]
+                        } else {
+                            Vec::new()
+                        },
+                        outcome_note: Some(format!("note{i}")),
+                    },
+                )
+                .unwrap();
+        }
+        ledger
+            .insert_session_turn(
+                "/repos/b",
+                &SessionTurn {
+                    user_prompt: "other".to_string(),
+                    assistant_response: "resp".to_string(),
+                    executed: false,
+                    commands_executed: Vec::new(),
+                    outcome_note: None,
+                },
+            )
+            .unwrap();
+
+        let recent_a = ledger.recent_session_turns("/repos/a", 2).unwrap();
+        assert_eq!(recent_a.len(), 2);
+        assert_eq!(recent_a[0].user_prompt, "q2");
+        assert_eq!(recent_a[1].user_prompt, "q3");
+        assert!(recent_a[0].executed);
+        assert_eq!(recent_a[0].commands_executed, vec!["git status"]);
+
+        assert_eq!(ledger.clear_session_turns("/repos/a").unwrap(), 3);
+        assert!(ledger.recent_session_turns("/repos/a", 5).unwrap().is_empty());
+        assert_eq!(ledger.recent_session_turns("/repos/b", 5).unwrap().len(), 1);
     }
 }

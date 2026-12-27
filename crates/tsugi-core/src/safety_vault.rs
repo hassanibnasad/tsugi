@@ -27,7 +27,7 @@ use crate::executor;
 pub use crate::ledger::{
     ConflictSnapshotMetadata, Ledger, OngoingOpFileEntry, OperationRecord, UnmergedIndexEntry,
 };
-use crate::types::{ResolutionPlan, SnapshotRecord, TsugiError};
+use crate::types::{ResolutionPlan, SessionTurn, SnapshotRecord, TsugiError};
 
 /// Unified safety vault managing shadow git snapshots and operation audit trail.
 pub struct SafetyVault {
@@ -446,6 +446,32 @@ impl SafetyVault {
     ) -> Result<Vec<OperationRecord>, TsugiError> {
         let norm_path = repo_path.map(|p| normalize_repo_path(Path::new(p)));
         self.ledger.recent_operations(norm_path.as_deref(), limit)
+    }
+
+    /// Persist a conversational REPL turn scoped to the normalized repository root.
+    pub fn save_session_turn(
+        &self,
+        repo_path: &Path,
+        turn: &SessionTurn,
+    ) -> Result<(), TsugiError> {
+        let norm_path = normalize_repo_path(repo_path);
+        self.ledger.insert_session_turn(&norm_path, turn)
+    }
+
+    /// Load up to `limit` most recent persisted REPL turns for `repo_path` (oldest-first).
+    pub fn recent_session_turns(
+        &self,
+        repo_path: &Path,
+        limit: usize,
+    ) -> Result<Vec<SessionTurn>, TsugiError> {
+        let norm_path = normalize_repo_path(repo_path);
+        self.ledger.recent_session_turns(&norm_path, limit)
+    }
+
+    /// Clear persisted REPL conversation history for `repo_path`.
+    pub fn clear_session_turns(&self, repo_path: &Path) -> Result<usize, TsugiError> {
+        let norm_path = normalize_repo_path(repo_path);
+        self.ledger.clear_session_turns(&norm_path)
     }
 
     /// Retrieve the latest pending snapshot if available (optionally filtered by repo).
