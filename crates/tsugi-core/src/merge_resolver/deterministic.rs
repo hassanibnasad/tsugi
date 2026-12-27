@@ -298,18 +298,16 @@ pub(super) fn try_resolve_whitespace_span(
     let theirs = &span.theirs_lines;
 
     // Rule A1: Exact / EOL / trailing-WS / blank-line equivalence (safe for all extensions)
-    let ours_a1: Vec<&str> = ours
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.trim_end_matches([' ', '\t']))
-        .collect();
-    let theirs_a1: Vec<&str> = theirs
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.trim_end_matches([' ', '\t']))
-        .collect();
+    fn normalize_a1(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim_end_matches([' ', '\t']))
+            .collect()
+    }
+    let ours_a1 = normalize_a1(ours);
+    let theirs_a1 = normalize_a1(theirs);
 
     if ours_a1 == theirs_a1 {
         let resolved_lines = pick_non_base_side(ours, theirs, extracted_base);
@@ -317,6 +315,23 @@ pub(super) fn try_resolve_whitespace_span(
             resolved_lines,
             rationale: "trailing whitespace / blank-line equivalence".to_string(),
         });
+    }
+
+    // Rule A1b: One-sided trailing-whitespace / blank-line no-op relative to common ancestor
+    if let Some(base) = extracted_base {
+        let base_a1 = normalize_a1(base);
+        if theirs_a1 == base_a1 && ours_a1 != base_a1 {
+            return Some(DeterministicSpanResolution {
+                resolved_lines: ours.to_vec(),
+                rationale: "one-sided change (theirs matches base modulo trailing whitespace/blank lines)".to_string(),
+            });
+        }
+        if ours_a1 == base_a1 && theirs_a1 != base_a1 {
+            return Some(DeterministicSpanResolution {
+                resolved_lines: theirs.to_vec(),
+                rationale: "one-sided change (ours matches base modulo trailing whitespace/blank lines)".to_string(),
+            });
+        }
     }
 
     // Rule A2: Indentation / horizontal whitespace equivalence (non-indentation-sensitive only)

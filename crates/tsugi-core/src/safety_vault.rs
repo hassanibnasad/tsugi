@@ -283,10 +283,12 @@ impl SafetyVault {
                     _ => {}
                 }
             } else {
+                // Use `update-ref --no-deref HEAD` instead of `checkout --detach` so detached
+                // conflict rollbacks don't warn on unmerged index entries before `reset --hard`.
                 match executor::run_git_args(
                     repo_root,
-                    &["checkout", "--detach", &snapshot.head_sha],
-                    60,
+                    &["update-ref", "--no-deref", "HEAD", &snapshot.head_sha],
+                    30,
                 ) {
                     Ok(out) if !out.success => {
                         warn!(

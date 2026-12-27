@@ -1525,3 +1525,46 @@ use crate::alpha;
             .expect("read_repo_file must permit reading generated lockfiles just like read_file");
         assert!(text.contains("version = 4"));
     }
+
+    #[test]
+    fn test_whitespace_one_sided_noop_relative_to_base() {
+        // Real case from rust-lang/log@269d72b8: theirs matches base modulo trailing whitespace
+        let working = "\
+<<<<<<< HEAD
+/// log!(Level::Error, \"msg\");
+=======
+/// log!(LogLevel::Error, \"msg\");
+>>>>>>> theirs
+";
+        let lines: Vec<&str> = working.lines().collect();
+        let spans = parse_conflict_spans(&lines);
+        let base = ["/// log!(LogLevel::Error, \"msg\"); ".to_string()];
+
+        let res = try_resolve_whitespace_span("src/macros.rs", &spans[0], Some(&base)).unwrap();
+        assert_eq!(res.resolved_lines, vec!["/// log!(Level::Error, \"msg\");"]);
+        assert!(res.rationale.contains("theirs matches base"));
+
+        // Symmetric: ours matches base modulo trailing whitespace -> pick theirs
+        let base_sym = ["/// old line   ".to_string()];
+        let res_sym = try_resolve_whitespace_span(
+            "src/macros.rs",
+            &ConflictSpan {
+                ours_lines: vec!["/// old line".to_string()],
+                theirs_lines: vec!["/// new line".to_string()],
+                ..spans[0].clone()
+            },
+            Some(&base_sym),
+        )
+        .unwrap();
+        assert_eq!(res_sym.resolved_lines, vec!["/// new line"]);
+        assert!(res_sym.rationale.contains("ours matches base"));
+
+        // Both sides changed substantively vs base -> must bail out to LLM
+        let base_diff = ["/// completely different base".to_string()];
+        let both_changed = try_resolve_whitespace_span(
+            "src/macros.rs",
+            &spans[0],
+            Some(&base_diff),
+        );
+        assert!(both_changed.is_none());
+    }

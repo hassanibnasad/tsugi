@@ -535,11 +535,11 @@ pub fn run_fix_turn(
         resolved_conflicts_first = resolved > 0;
     }
 
-    let effective_intent = if resolved_conflicts_first && user_intent.trim().is_empty() {
-        "All conflicts resolved and staged, continue operation"
-    } else {
-        user_intent
-    };
+    // Keep empty intent empty after resolving all conflicts so `plan_agentic` routes
+    // straight to deterministic Tier-0 continuation (`git commit --no-edit` / `--continue`)
+    // instead of invoking the local 1.5B LLM unnecessarily.
+    let _ = resolved_conflicts_first;
+    let effective_intent = user_intent;
 
     let progress_label = if opts.is_repl {
         "Thinking..."

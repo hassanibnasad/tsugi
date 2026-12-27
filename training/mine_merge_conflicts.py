@@ -40,6 +40,8 @@ LOCKFILE_NAMES = {
     "bun.lock",
     "bun.lockb",
     "poetry.lock",
+    "Pipfile.lock",
+    "uv.lock",
     "go.sum",
     "Gemfile.lock",
 }

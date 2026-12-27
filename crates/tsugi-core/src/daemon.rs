@@ -359,51 +359,60 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
     let caps = detect_server_capabilities(&server_bin);
     let threads = config.n_threads.max(1);
 
-    let mut cmd = Command::new(&server_bin);
-    cmd.arg("-m")
-        .arg(&model_path)
-        .arg("-c")
-        .arg(ctx_size.to_string())
-        .arg("-t")
-        .arg(threads.to_string())
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--port")
-        .arg(port.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let mut args = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        ctx_size.to_string(),
+        "-t".to_string(),
+        threads.to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
 
     // Dedicate full ctx_size to a single request slot (avoid 4-slot KV splitting)
     if caps.parallel {
-        cmd.arg("--parallel").arg("1");
+        args.push("--parallel".to_string());
+        args.push("1".to_string());
     }
 
     // Keep mmap active (default) on 8 GB laptops; quantize KV cache if supported
     if config.enable_kv_cache_quant && caps.kv_cache_type {
-        cmd.arg("--cache-type-k")
-            .arg("q8_0")
-            .arg("--cache-type-v")
-            .arg("q8_0");
+        args.push("--cache-type-k".to_string());
+        args.push("q8_0".to_string());
+        args.push("--cache-type-v".to_string());
+        args.push("q8_0".to_string());
     }
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
-
-    let mut child = cmd.spawn().map_err(|e| {
+    let pid = spawn_detached_no_inherit(&server_bin, &args).map_err(|e| {
         TsugiError::InferenceError(format!("Failed to spawn llama-server daemon: {e}"))
     })?;
+
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut cmd = Command::new(&server_bin);
+        let work_dir = config_dir();
+        let _ = fs::create_dir_all(&work_dir);
+        cmd.args(&args)
+            .current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map_err(|e| {
+            TsugiError::InferenceError(format!("Failed to spawn llama-server daemon: {e}"))
+        })?
+    };
+    #[cfg(not(windows))]
     let pid = child.id();
 
     let start = Instant::now();
     let max_wait = Duration::from_secs(25);
     let mut ready = false;
     while start.elapsed() < max_wait {
+        #[cfg(not(windows))]
         if let Ok(Some(status)) = child.try_wait() {
             warn!("llama-server exited prematurely during startup: {status}");
             return Ok(None);
@@ -413,12 +422,22 @@ pub fn ensure_daemon_ready(config: &TsugiConfig) -> Result<Option<String>, Tsugi
             ready = true;
             break;
         }
+        #[cfg(windows)]
+        if !is_pid_alive(pid) {
+            warn!("llama-server (pid={pid}) exited prematurely during startup");
+            return Ok(None);
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 
     if !ready {
-        let _ = child.kill();
-        let _ = child.wait();
+        #[cfg(windows)]
+        terminate_pid(pid);
+        #[cfg(not(windows))]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         warn!("Timed out waiting for llama-server /health on port {port}");
         return Ok(None);
     }
@@ -457,27 +476,165 @@ fn spawn_idle_watchdog(server_pid: u32, idle_secs: u64) {
         return;
     }
 
-    let mut cmd = Command::new(exe);
-    cmd.args([
-        "daemon-watchdog",
-        "--pid",
-        &server_pid.to_string(),
-        "--idle-secs",
-        &idle_secs.to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    let args = vec![
+        "daemon-watchdog".to_string(),
+        "--pid".to_string(),
+        server_pid.to_string(),
+        "--idle-secs".to_string(),
+        idle_secs.to_string(),
+    ];
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        let _ = spawn_detached_no_inherit(&exe, &args);
     }
 
-    let _ = cmd.spawn();
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        let work_dir = config_dir();
+        let _ = fs::create_dir_all(&work_dir);
+        cmd.args(&args)
+            .current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = cmd.spawn();
+    }
+}
+
+/// Quote a single argument following Windows `CommandLineToArgvW` rules.
+#[cfg(any(windows, test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Spawn a headless child process on Windows with `bInheritHandles = FALSE` and
+/// `CREATE_NO_WINDOW` (never combined with `DETACHED_PROCESS`), guaranteeing that
+/// parent stdout/stderr pipes are never inherited by background daemon/watchdog processes.
+#[cfg(windows)]
+fn spawn_detached_no_inherit(exe: &Path, args: &[String]) -> std::io::Result<u32> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let mut cmd_parts = Vec::with_capacity(1 + args.len());
+    cmd_parts.push(quote_windows_arg(&exe.to_string_lossy()));
+    for a in args {
+        cmd_parts.push(quote_windows_arg(a));
+    }
+    let mut cmd_line_w: Vec<u16> = std::ffi::OsStr::new(&cmd_parts.join(" "))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    let work_dir = config_dir();
+    let _ = fs::create_dir_all(&work_dir);
+    let work_dir_w: Vec<u16> = std::ffi::OsStr::new(&work_dir)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        CreateProcessW(
+            ptr::null(),
+            cmd_line_w.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            0, // bInheritHandles = FALSE
+            CREATE_NO_WINDOW,
+            ptr::null(),
+            work_dir_w.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        if !pi.h_thread.is_null() {
+            CloseHandle(pi.h_thread);
+        }
+        if !pi.h_process.is_null() {
+            CloseHandle(pi.h_process);
+        }
+    }
+    Ok(pi.dw_process_id)
 }
 
 /// Blocking idle-watchdog loop executed by the hidden `tsugi daemon-watchdog` command.
@@ -616,5 +773,16 @@ mod tests {
     fn test_pick_available_port_returns_valid_port() {
         let port = pick_available_port(8089);
         assert!(port > 0);
+    }
+
+    #[test]
+    fn test_quote_windows_arg_handles_spaces_and_backslashes() {
+        assert_eq!(quote_windows_arg("--port"), "--port");
+        assert_eq!(
+            quote_windows_arg(r"C:\Program Files\tsugi\llama server.exe"),
+            r#""C:\Program Files\tsugi\llama server.exe""#
+        );
+        assert_eq!(quote_windows_arg(r"a b\"), r#""a b\\""#);
+        assert_eq!(quote_windows_arg(r#"x"y"#), r#""x\"y""#);
     }
 }

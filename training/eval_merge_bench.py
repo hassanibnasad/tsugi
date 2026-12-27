@@ -171,7 +171,12 @@ def evaluate_single_merge(
                 if ln.strip()
             ]
             t0 = time.perf_counter()
-            resolver_exit = resolver_fn(wt_path, pre_conflicts)
+            timed_out = False
+            try:
+                resolver_exit = resolver_fn(wt_path, pre_conflicts)
+            except subprocess.TimeoutExpired:
+                resolver_exit = -1
+                timed_out = True
             elapsed = round(time.perf_counter() - t0, 3)
 
             markers_clean = _check_markers_clean(wt_path, pre_conflicts)
@@ -181,11 +186,17 @@ def evaluate_single_merge(
             verify_cmd = verify_cmd_override or _detect_verify_cmd(wt_path, record.get("verify_hint"))
             verify_pass = False
             verify_output = ""
-            if markers_clean and verify_cmd:
+            if timed_out:
+                verify_output = f"(resolver timed out after {timeout}s)"
+            elif markers_clean and verify_cmd:
                 tokens = [tok.strip('"') for tok in shlex.split(verify_cmd, posix=(os.name != "nt"))]
-                v_proc = _run_cmd(tokens, cwd=wt_path, env=env, timeout=timeout)
-                verify_pass = v_proc.returncode == 0
-                verify_output = ((v_proc.stdout or "") + "\n" + (v_proc.stderr or "")).strip()[-600:]
+                try:
+                    v_proc = _run_cmd(tokens, cwd=wt_path, env=env, timeout=timeout)
+                    verify_pass = v_proc.returncode == 0
+                    verify_output = ((v_proc.stdout or "") + "\n" + (v_proc.stderr or "")).strip()[-600:]
+                except subprocess.TimeoutExpired:
+                    verify_pass = False
+                    verify_output = f"(verify command timed out after {timeout}s)"
             elif markers_clean and verify_cmd is None:
                 verify_pass = True
                 verify_output = "(no verification command detected)"
@@ -197,6 +208,7 @@ def evaluate_single_merge(
                 "repo_name": record["repo_name"],
                 "merge_sha": merge_sha,
                 "skipped": False,
+                "timed_out": timed_out,
                 "conflict_files": pre_conflicts,
                 "resolver_exit": resolver_exit,
                 "markers_clean": markers_clean,
@@ -295,6 +307,11 @@ def main() -> None:
     parser.add_argument("--output-json", type=str, default=None)
     parser.add_argument("--gate", action="store_true", help="Fail non-zero if build/test pass or zero-loss gate fails")
     parser.add_argument("--min-verify-pass", type=float, default=80.0, help="Minimum build/test pass %% for --gate")
+    parser.add_argument(
+        "--empty-intent",
+        action="store_true",
+        help="Invoke `tsugi --yes fix` directly instead of passing 'resolve all merge conflicts'",
+    )
     args = parser.parse_args()
 
     dataset_path = Path(args.dataset)
@@ -309,8 +326,11 @@ def main() -> None:
     repos_dir = Path(args.repos_dir) if args.repos_dir else None
 
     def _run_tsugi(wt_path: Path, _conflicts: List[str]) -> int:
+        cmd = [args.tsugi_bin, "-C", str(wt_path), "--yes", "fix"]
+        if not args.empty_intent:
+            cmd.append("resolve all merge conflicts")
         proc = _run_cmd(
-            [args.tsugi_bin, "-C", str(wt_path), "--yes", "fix", "resolve all merge conflicts"],
+            cmd,
             cwd=wt_path,
             timeout=args.timeout,
         )

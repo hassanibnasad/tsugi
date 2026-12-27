@@ -18,7 +18,7 @@ pub struct LockfileSpec {
     pub search_ancestors: bool,
 }
 
-/// Single canonical registry for all 9 supported generated lockfiles.
+/// Single canonical registry for all 11 supported generated lockfiles.
 /// Keep `training/mine_merge_conflicts.py::LOCKFILE_NAMES` aligned with this list.
 pub const LOCKFILE_SPECS: &[LockfileSpec] = &[
     LockfileSpec {
@@ -75,6 +75,22 @@ pub const LOCKFILE_SPECS: &[LockfileSpec] = &[
         prog: "poetry",
         args: &["lock"],
         display_cmd: "poetry lock",
+        search_ancestors: false,
+    },
+    LockfileSpec {
+        file_name_lower: "pipfile.lock",
+        manifest_name: "Pipfile",
+        prog: "pipenv",
+        args: &["lock"],
+        display_cmd: "pipenv lock",
+        search_ancestors: false,
+    },
+    LockfileSpec {
+        file_name_lower: "uv.lock",
+        manifest_name: "pyproject.toml",
+        prog: "uv",
+        args: &["lock"],
+        display_cmd: "uv lock",
         search_ancestors: false,
     },
     LockfileSpec {
@@ -225,8 +241,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lockfile_specs_cover_all_9_canonical_entries_and_advisories() {
-        assert_eq!(LOCKFILE_SPECS.len(), 9);
+    fn test_lockfile_specs_cover_all_11_canonical_entries_and_advisories() {
+        assert_eq!(LOCKFILE_SPECS.len(), 11);
         for spec in LOCKFILE_SPECS {
             assert!(is_generated_lockfile(spec.file_name_lower));
             assert_eq!(
@@ -235,6 +251,8 @@ mod tests {
                 Some(spec.display_cmd)
             );
         }
+        assert!(lockfile_advisory("Pipfile.lock", None).contains("pipenv lock"));
+        assert!(lockfile_advisory("uv.lock", None).contains("uv lock"));
 
         assert!(lockfile_advisory("Cargo.lock", None).contains("cargo generate-lockfile"));
         assert!(
