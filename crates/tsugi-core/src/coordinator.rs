@@ -134,6 +134,20 @@ pub enum ResolutionOutcome {
     SetupNeeded,
 }
 
+/// Perform a read-only diagnosis (probe + Tier-0 + guardrail verification)
+/// without opening the SQLite `SafetyVault` ledger.
+pub fn diagnose_readonly(
+    repo_path: &Path,
+    config: &TsugiConfig,
+) -> Result<(RepoState, Option<ResolutionPlan>), TsugiError> {
+    let state = probe::probe_repo_state(repo_path)?;
+    let plan = match tier0::try_resolve(&state, "") {
+        Some(raw) => Some(guardrail::apply_guardrails(raw, config)?),
+        None => None,
+    };
+    Ok((state, plan))
+}
+
 /// The core Tsugi engine deep module.
 pub struct TsugiEngine {
     config: TsugiConfig,
@@ -1066,16 +1080,13 @@ impl TsugiEngine {
     }
 
     /// Probe repository state and return any guardrail-verified Tier-0 plan.
+    /// Layer 1 + Layer 2 + Layer 4 guardrail check: read-only diagnosis returning
+    /// repo state and any guardrail-verified Tier-0 plan without touching `SafetyVault`.
     pub fn diagnose(
         &self,
         repo_path: &Path,
     ) -> Result<(RepoState, Option<ResolutionPlan>), TsugiError> {
-        let state = self.probe(repo_path)?;
-        let plan = match tier0::try_resolve(&state, "") {
-            Some(raw) => Some(guardrail::apply_guardrails(raw, &self.config)?),
-            None => None,
-        };
-        Ok((state, plan))
+        diagnose_readonly(repo_path, &self.config)
     }
 
     /// Explain a Git command through the `InferenceBackend` seam.

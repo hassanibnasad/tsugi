@@ -426,9 +426,7 @@ fn cmd_fix(
 
 fn cmd_diagnose(repo_path: &Path, json_output: bool) -> Result<()> {
     let config = load_config().unwrap_or_default();
-    let engine = TsugiEngine::new(config)?;
-    let (state, tier0_plan) = engine
-        .diagnose(repo_path)
+    let (state, tier0_plan) = tsugi_core::coordinator::diagnose_readonly(repo_path, &config)
         .context("Failed to probe repository state")?;
 
     if json_output {

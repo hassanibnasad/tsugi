@@ -17,13 +17,13 @@
 
 > **Published Hugging Face Release**:
 > The fine-tuned model is live at https://huggingface.co/hassanibnasad/tsugi-1.5b and passed `--all-tasks --sandbox --gate` (`100.0%` overall, `100.0%` zero data loss).
-> Published GGUF artifact: `tsugi-1.5b-q4_k_m.gguf` (`1,646,570,496` bytes, evaluated from `tsugi-1.5b-q8_0.gguf`, SHA-256 `c00b1f5b78e4e421b417d95a2846caae493aa5fc530ace92043a9b1dac3edc51`, pinned in `crates/tsugi-core/src/config.rs`).
+> Published GGUF artifact: `tsugi-1.5b-q8_0.gguf` (`1,646,570,496` bytes, SHA-256 `e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821`, pinned in `crates/tsugi-core/src/config.rs`).
 >
 > To reproduce training, add Base / Stage 1 SFT / Stage 2 GRPO comparison rows (`--benchmark-all`), or publish an updated release:
 >
 > ```bash
 > python training/synthetic_generator.py
-> python training/train_unsloth.py --mode all --sft-epochs 2 --grpo-steps 300
-> python training/eval_bench.py --all-tasks --eval-ground-truth --benchmark-all --gguf-path ~/.tsugi/models/tsugi-1.5b-q4_k_m.gguf --sandbox --gate
+> python training/train_unsloth.py --mode all --sft-epochs 1 --grpo-steps 200
+> python training/eval_bench.py --all-tasks --ood-eval --eval-ground-truth --benchmark-all --gguf-path ~/.tsugi/models/tsugi-1.5b-q8_0.gguf --sandbox --gate
 > python training/publish_hf.py --pin-sha --push
 > ```
