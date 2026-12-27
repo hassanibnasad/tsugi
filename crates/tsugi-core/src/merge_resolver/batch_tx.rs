@@ -127,6 +127,30 @@ pub(super) fn execute_repair_tool_action(
             );
             (out, is_err, false)
         }
+        RepairToolAction::SearchRegex {
+            query,
+            path,
+            case_insensitive,
+        } => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::SearchRegex {
+                    query,
+                    path,
+                    case_insensitive,
+                },
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
+        RepairToolAction::ListFiles { path, pattern } => {
+            let (out, is_err) = read_tools::execute_read_only_tool(
+                repo_path,
+                &ReadOnlyToolCall::ListFiles { path, pattern },
+                inspect_char_limit,
+            );
+            (out, is_err, false)
+        }
         RepairToolAction::GitShowCommit { sha, path } => {
             let (out, is_err) = read_tools::execute_read_only_tool(
                 repo_path,
@@ -244,7 +268,7 @@ pub(super) fn execute_repair_tool_action(
             if count == 0 {
                 return (
                     format!(
-                        "Error: `search` string matched 0 times in '{path}'. Call `read_repo_file` and retry with an exact substring."
+                        "Error: `search` string matched 0 times in '{path}'. Call `read_file` and retry with an exact substring."
                     ),
                     true,
                     false,

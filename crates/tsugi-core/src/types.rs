@@ -210,6 +210,15 @@ pub enum ReadOnlyToolCall {
         query: String,
         path: Option<String>,
     },
+    SearchRegex {
+        query: String,
+        path: Option<String>,
+        case_insensitive: bool,
+    },
+    ListFiles {
+        path: Option<String>,
+        pattern: Option<String>,
+    },
     GitShowCommit {
         sha: String,
         path: Option<String>,
@@ -230,6 +239,23 @@ impl ReadOnlyToolCall {
             Self::SearchCode { query, path } => match path {
                 Some(p) => format!("search_code(\"{query}\", {p})"),
                 None => format!("search_code(\"{query}\")"),
+            },
+            Self::SearchRegex {
+                query,
+                path,
+                case_insensitive,
+            } => {
+                let flags = if *case_insensitive { ", regex, i" } else { ", regex" };
+                match path {
+                    Some(p) => format!("search_code(\"{query}\", {p}{flags})"),
+                    None => format!("search_code(\"{query}\"{flags})"),
+                }
+            }
+            Self::ListFiles { path, pattern } => match (path, pattern) {
+                (Some(p), Some(pat)) => format!("list_files({p}, \"{pat}\")"),
+                (Some(p), None) => format!("list_files({p})"),
+                (None, Some(pat)) => format!("list_files(\".\", \"{pat}\")"),
+                (None, None) => "list_files()".to_string(),
             },
             Self::GitShowCommit { sha, path } => match path {
                 Some(p) => format!("git_show_commit({sha}, {p})"),

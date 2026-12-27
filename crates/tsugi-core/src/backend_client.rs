@@ -27,7 +27,8 @@ use crate::types::{
 const ESCALATED_AGENT_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous enterprise Git agent. You receive [REPO_STATE], optional PREVIOUS_TURNS, optional OBSERVATIONS from previous read-only Git inspections, optional CLARIFICATION_QA, and USER_INTENT.
 Select tool calls to take the next action:
 - `read_file`: read a bounded line range (up to 400 lines / 32 KiB) from a repository-relative file when you need to inspect code, lockfiles, or config directly.
-- `search_code`: search tracked and working-tree source files in the repository for an exact literal substring (case-sensitive, capped at 50 matches).
+- `list_files`: list tracked and non-ignored untracked repository files (respecting `.gitignore`), optionally filtered by directory prefix and glob pattern (`*.rs`, `src/**/*.ts`).
+- `search_code`: search tracked and non-ignored working-tree files for a literal substring or extended regex (`regex: true`, optional `case_insensitive: true`, capped at 50 matches).
 - `git_show_commit`: inspect a single commit's metadata and diff (`git show`), optionally scoped to one repository-relative path.
 - `list_all_conflicts`: list all active merge/rebase conflicts in the repository with conflict types, lockfile flags, and hunk summaries.
 - `git_inspect`: run 1-3 strictly read-only git commands (e.g. `git log --oneline -n 10`, `git rev-list --left-right --count main...develop`, `git merge-base HEAD origin/main`, `git show :1:<file>`, `git reflog -n 10`) when you need more repository context before deciding.
@@ -94,6 +95,15 @@ pub enum RepairToolAction {
     SearchCode {
         query: String,
         path: Option<String>,
+    },
+    SearchRegex {
+        query: String,
+        path: Option<String>,
+        case_insensitive: bool,
+    },
+    ListFiles {
+        path: Option<String>,
+        pattern: Option<String>,
     },
     GitShowCommit {
         sha: String,
@@ -1161,14 +1171,28 @@ fn read_only_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_code",
-            description: "Search tracked and working-tree source files in the repository for an exact literal substring (case-sensitive, capped at 50 matches).",
+            description: "Search repository files for a literal substring or extended regex (respecting .gitignore when regex or case_insensitive is true; capped at 50 matches).",
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Non-empty literal substring to search for (1..=256 chars)" },
-                    "path": { "type": "string", "description": "Optional repository-relative file or directory prefix to scope search" }
+                    "query": { "type": "string", "description": "Non-empty literal substring or extended regex to search for (1..=256 chars)" },
+                    "path": { "type": "string", "description": "Optional repository-relative file or directory prefix to scope search" },
+                    "regex": { "type": "boolean", "description": "If true, treat query as an extended regular expression via .gitignore-aware git grep" },
+                    "case_insensitive": { "type": "boolean", "description": "If true, match case-insensitively via .gitignore-aware git grep" }
                 },
                 "required": ["query"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "list_files",
+            description: "List tracked and non-ignored untracked repository files (respects .gitignore), optionally scoped to a directory and filtered by a glob pattern (e.g. '*.rs', 'src/**/*.ts').",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional repository-relative directory prefix" },
+                    "pattern": { "type": "string", "description": "Optional glob pattern ('*', '?', '**')" }
+                },
                 "additionalProperties": false
             }),
         },
@@ -1200,7 +1224,7 @@ fn read_only_tool_specs() -> Vec<ToolSpec> {
 fn is_read_only_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "search_code" | "git_show_commit" | "list_all_conflicts"
+        "read_file" | "search_code" | "list_files" | "git_show_commit" | "list_all_conflicts"
     )
 }
 
@@ -1244,7 +1268,25 @@ fn tool_call_to_read_only_tool(call: &ToolCallInvocation) -> Result<ReadOnlyTool
                 .ok_or_else(|| TsugiError::InferenceError("`search_code` missing `query`".into()))?
                 .to_string();
             let path = parse_optional_non_empty_string(args.get("path"));
-            Ok(ReadOnlyToolCall::SearchCode { query, path })
+            let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+            let case_insensitive = args
+                .get("case_insensitive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_regex || case_insensitive {
+                Ok(ReadOnlyToolCall::SearchRegex {
+                    query,
+                    path,
+                    case_insensitive,
+                })
+            } else {
+                Ok(ReadOnlyToolCall::SearchCode { query, path })
+            }
+        }
+        "list_files" => {
+            let path = parse_optional_non_empty_string(args.get("path"));
+            let pattern = parse_optional_non_empty_string(args.get("pattern"));
+            Ok(ReadOnlyToolCall::ListFiles { path, pattern })
         }
         "git_show_commit" => {
             let sha = args
@@ -1589,21 +1631,8 @@ fn tool_call_to_agent_decision(call: &ToolCallInvocation) -> Result<AgentDecisio
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn repair_tool_specs() -> Vec<ToolSpec> {
-    let mut specs = vec![
-        ToolSpec {
-            name: "read_repo_file",
-            description: "Read lines from a repository-relative file (bounded up to 400 lines per call).",
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Repository-relative file path" },
-                    "start_line": { "type": "integer", "description": "Optional 1-based start line" },
-                    "end_line": { "type": "integer", "description": "Optional 1-based inclusive end line" }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }),
-        },
+    let mut specs = read_only_tool_specs();
+    specs.extend(vec![
         ToolSpec {
             name: "git_inspect",
             description: "Execute a strictly read-only git inspection command.",
@@ -1657,8 +1686,7 @@ fn repair_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
-    ];
-    specs.extend(read_only_tool_specs());
+    ]);
     specs
 }
 
@@ -1755,13 +1783,25 @@ pub fn parse_repair_tool_call(call: &ToolCallInvocation) -> Result<RepairToolAct
                 end_line,
             })
         }
-        "read_file" | "search_code" | "git_show_commit" | "list_all_conflicts" => {
+        "read_file" | "search_code" | "list_files" | "git_show_commit" | "list_all_conflicts" => {
             match tool_call_to_read_only_tool(call)? {
                 ReadOnlyToolCall::ReadFile { path, start, end } => {
                     Ok(RepairToolAction::ReadFile { path, start, end })
                 }
                 ReadOnlyToolCall::SearchCode { query, path } => {
                     Ok(RepairToolAction::SearchCode { query, path })
+                }
+                ReadOnlyToolCall::SearchRegex {
+                    query,
+                    path,
+                    case_insensitive,
+                } => Ok(RepairToolAction::SearchRegex {
+                    query,
+                    path,
+                    case_insensitive,
+                }),
+                ReadOnlyToolCall::ListFiles { path, pattern } => {
+                    Ok(RepairToolAction::ListFiles { path, pattern })
                 }
                 ReadOnlyToolCall::GitShowCommit { sha, path } => {
                     Ok(RepairToolAction::GitShowCommit { sha, path })
@@ -2761,6 +2801,7 @@ mod tests {
             vec![
                 "read_file",
                 "search_code",
+                "list_files",
                 "git_show_commit",
                 "list_all_conflicts"
             ]
@@ -3075,11 +3116,40 @@ mod tests {
             RepairToolAction::ListAllConflicts
         );
 
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "6".into(),
+                name: "search_code".into(),
+                arguments: json!({"query": "fn foo", "regex": true, "case_insensitive": true, "path": "src"}),
+            })
+            .unwrap(),
+            RepairToolAction::SearchRegex {
+                query: "fn foo".into(),
+                path: Some("src".into()),
+                case_insensitive: true,
+            }
+        );
+
+        assert_eq!(
+            parse_repair_tool_call(&ToolCallInvocation {
+                id: "7".into(),
+                name: "list_files".into(),
+                arguments: json!({"path": "src", "pattern": "*.rs"}),
+            })
+            .unwrap(),
+            RepairToolAction::ListFiles {
+                path: Some("src".into()),
+                pattern: Some("*.rs".into()),
+            }
+        );
+
         let repair_names: Vec<&str> = repair_tool_specs().iter().map(|s| s.name).collect();
+        // Legacy `read_repo_file` is kept for parser compatibility, not re-advertised alongside `read_file`.
+        assert!(!repair_names.contains(&"read_repo_file"));
         for expected in [
-            "read_repo_file",
             "read_file",
             "search_code",
+            "list_files",
             "git_show_commit",
             "list_all_conflicts",
             "git_inspect",

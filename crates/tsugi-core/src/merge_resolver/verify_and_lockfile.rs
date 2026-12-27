@@ -33,8 +33,9 @@ Rules:
 pub(super) const REPAIR_SYSTEM_PROMPT: &str = r#"You are tsugi, an autonomous repository verification repair agent.
 A batch 3-way merge resolution was applied across conflicted files, and repo-wide verification failed.
 Diagnose compiler, typecheck, import, signature, or test errors from the verification output and fix them using tools:
-- `read_file` / `read_repo_file`: read lines from repository files
-- `search_code`: search repository files for an exact literal substring
+- `read_file`: read lines from repository files (up to 400 lines / 32 KiB)
+- `list_files`: list tracked and non-ignored untracked files (respects `.gitignore`), with optional directory and glob filter
+- `search_code`: search repository files for a literal substring or extended regex (`regex: true`, `case_insensitive: true`)
 - `git_show_commit`: inspect a single commit's metadata and diff
 - `list_all_conflicts`: list active repository conflicts
 - `git_inspect`: run a strictly read-only git command

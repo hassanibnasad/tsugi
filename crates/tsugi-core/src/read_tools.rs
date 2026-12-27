@@ -1,7 +1,7 @@
 //! Bounded read-only codebase inspection tools for escalated agent, merge synthesis,
 //! and verification repair loops.
 //!
-//! All 4 tools (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`)
+//! All 5 tools (`read_file`, `search_code`, `list_files`, `git_show_commit`, `list_all_conflicts`)
 //! enforce strict path/ref guardrails, file-size and output-size bounds, and timeouts.
 
 use std::collections::HashSet;
@@ -25,6 +25,11 @@ const SEARCH_MAX_FILE_BYTES: u64 = 512 * 1024;
 const SEARCH_MAX_MATCHES: usize = 50;
 const SEARCH_MAX_LINE_CHARS: usize = 240;
 const SEARCH_OUTPUT_MAX_BYTES: usize = 16 * 1024;
+
+const LIST_FILES_TIMEOUT_SECS: u64 = 15;
+const LIST_FILES_MAX_ENTRIES: usize = 200;
+const LIST_FILES_OUTPUT_MAX_BYTES: usize = 16 * 1024;
+const GIT_GREP_TIMEOUT_SECS: u64 = 15;
 
 const GIT_SHOW_TIMEOUT_SECS: u64 = 30;
 const GIT_SHOW_MAX_LINES: usize = 400;
@@ -57,6 +62,14 @@ pub fn execute_read_only_tool(
         }
         ReadOnlyToolCall::SearchCode { query, path } => {
             execute_search_code(repo_root, query, path.as_deref())
+        }
+        ReadOnlyToolCall::SearchRegex {
+            query,
+            path,
+            case_insensitive,
+        } => execute_search_regex(repo_root, query, path.as_deref(), *case_insensitive),
+        ReadOnlyToolCall::ListFiles { path, pattern } => {
+            execute_list_files(repo_root, path.as_deref(), pattern.as_deref())
         }
         ReadOnlyToolCall::GitShowCommit { sha, path } => {
             execute_git_show_commit(repo_root, sha, path.as_deref())
@@ -484,6 +497,360 @@ pub fn execute_git_show_commit(
     }
 
     (out, false)
+}
+
+/// List tracked and non-ignored untracked repository files using `git ls-files`,
+/// respecting `.gitignore` and optionally filtering by directory prefix and glob pattern.
+pub fn execute_list_files(
+    repo_root: &Path,
+    path: Option<&str>,
+    pattern: Option<&str>,
+) -> (String, bool) {
+    let canon_root_raw = match std::fs::canonicalize(repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                format!(
+                    "Failed to canonicalize repository root '{}': {e}",
+                    repo_root.display()
+                ),
+                true,
+            );
+        }
+    };
+    let canon_root = strip_windows_verbatim_prefix(&canon_root_raw);
+    let target = match resolve_search_target(repo_root, &canon_root, path) {
+        Ok(p) => p,
+        Err(msg) => return (msg, true),
+    };
+    if !target.exists() {
+        return (
+            format!("Path '{}' does not exist", path.unwrap_or(".")),
+            true,
+        );
+    }
+
+    let rel_filter: Option<String> = {
+        let canon_target = std::fs::canonicalize(&target)
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .unwrap_or(target);
+        canon_target
+            .strip_prefix(&canon_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut args = vec![
+        "--no-pager".to_string(),
+        "ls-files".to_string(),
+        "--cached".to_string(),
+        "--others".to_string(),
+        "--exclude-standard".to_string(),
+        "-z".to_string(),
+    ];
+    if let Some(ref rel) = rel_filter {
+        args.push("--".to_string());
+        args.push(rel.clone());
+    }
+
+    let spec = ProcessSpec {
+        program: "git",
+        args: &args,
+        cwd: repo_root,
+        timeout: Duration::from_secs(LIST_FILES_TIMEOUT_SECS),
+        env: &[],
+        non_interactive_git: true,
+        max_stdout_bytes: Some(512 * 1024),
+        max_stderr_bytes: Some(8 * 1024),
+        windows_cmd_fallback: false,
+        stdin_bytes: None,
+    };
+
+    let raw = match executor::run_process(&spec, CaptureMode::RawBytes) {
+        Ok(r) => r,
+        Err(e) => return (format!("Failed to spawn git ls-files: {e}"), true),
+    };
+    if raw.timed_out {
+        return (
+            format!("git ls-files timed out after {LIST_FILES_TIMEOUT_SECS}s"),
+            true,
+        );
+    }
+    if !raw.status.is_some_and(|s| s.success()) {
+        let detail = String::from_utf8_lossy(&raw.stderr).trim().to_string();
+        return (
+            format!(
+                "git ls-files failed: {}",
+                if detail.is_empty() { "unknown error" } else { &detail }
+            ),
+            true,
+        );
+    }
+
+    let pat_trimmed = pattern.map(str::trim).filter(|s| !s.is_empty());
+    let mut files = std::collections::BTreeSet::new();
+    for entry in raw.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(entry).replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some(pat) = pat_trimmed
+            && !matches_simple_glob(pat, &rel)
+        {
+            continue;
+        }
+        files.insert(rel);
+    }
+
+    if files.is_empty() {
+        return (
+            match pat_trimmed {
+                Some(pat) => format!("No files matched pattern '{pat}'."),
+                None => "No files found.".to_string(),
+            },
+            false,
+        );
+    }
+
+    let total = files.len();
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    let mut byte_truncated = false;
+    for rel in files.iter().take(LIST_FILES_MAX_ENTRIES) {
+        let line = format!("{rel}\n");
+        if out.len() + line.len() > LIST_FILES_OUTPUT_MAX_BYTES {
+            byte_truncated = true;
+            break;
+        }
+        out.push_str(&line);
+        emitted += 1;
+    }
+
+    if byte_truncated || total > emitted {
+        let reason = if byte_truncated {
+            format!("output capped at 16 KiB; showing {emitted} of {total} files")
+        } else {
+            format!("capped at {LIST_FILES_MAX_ENTRIES} files; showing {emitted} of {total}")
+        };
+        append_within_byte_cap(&mut out, &format!("... ({reason})\n"), LIST_FILES_OUTPUT_MAX_BYTES);
+    }
+
+    (out, false)
+}
+
+/// Search tracked and non-ignored untracked repository files using `.gitignore`-aware
+/// `git grep -E` (extended regex), with optional case-insensitive matching.
+pub fn execute_search_regex(
+    repo_root: &Path,
+    query: &str,
+    path: Option<&str>,
+    case_insensitive: bool,
+) -> (String, bool) {
+    if query.trim().is_empty() {
+        return ("Search query must not be empty or whitespace-only".to_string(), true);
+    }
+    if query.chars().count() > SEARCH_QUERY_MAX_CHARS {
+        return (
+            format!("Search query exceeds maximum length of {SEARCH_QUERY_MAX_CHARS} characters"),
+            true,
+        );
+    }
+
+    let canon_root_raw = match std::fs::canonicalize(repo_root) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                format!(
+                    "Failed to canonicalize repository root '{}': {e}",
+                    repo_root.display()
+                ),
+                true,
+            );
+        }
+    };
+    let canon_root = strip_windows_verbatim_prefix(&canon_root_raw);
+    let target = match resolve_search_target(repo_root, &canon_root, path) {
+        Ok(p) => p,
+        Err(msg) => return (msg, true),
+    };
+    if !target.exists() {
+        return (
+            format!("Search path '{}' does not exist", path.unwrap_or(".")),
+            true,
+        );
+    }
+
+    let rel_filter: Option<String> = {
+        let canon_target = std::fs::canonicalize(&target)
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .unwrap_or(target);
+        canon_target
+            .strip_prefix(&canon_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut args = vec![
+        "--no-pager".to_string(),
+        "grep".to_string(),
+        "--untracked".to_string(),
+        "-n".to_string(),
+        "--no-color".to_string(),
+        "-I".to_string(),
+        "--max-count".to_string(),
+        "20".to_string(),
+        "-E".to_string(),
+    ];
+    if case_insensitive {
+        args.push("-i".to_string());
+    }
+    args.push("-e".to_string());
+    args.push(query.to_string());
+    if let Some(ref rel) = rel_filter {
+        args.push("--".to_string());
+        args.push(rel.clone());
+    }
+
+    let spec = ProcessSpec {
+        program: "git",
+        args: &args,
+        cwd: repo_root,
+        timeout: Duration::from_secs(GIT_GREP_TIMEOUT_SECS),
+        env: &[],
+        non_interactive_git: true,
+        max_stdout_bytes: Some(SEARCH_OUTPUT_MAX_BYTES * 4),
+        max_stderr_bytes: Some(8 * 1024),
+        windows_cmd_fallback: false,
+        stdin_bytes: None,
+    };
+
+    let raw = match executor::run_process(&spec, CaptureMode::RawBytes) {
+        Ok(r) => r,
+        Err(e) => return (format!("Failed to spawn git grep: {e}"), true),
+    };
+    if raw.timed_out {
+        return (
+            format!("git grep timed out after {GIT_GREP_TIMEOUT_SECS}s"),
+            true,
+        );
+    }
+
+    let Some(status) = raw.status else {
+        return ("git grep failed to return exit status".to_string(), true);
+    };
+
+    if status.code() == Some(1) {
+        return (format!("No regex matches found for '{query}'."), false);
+    }
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&raw.stderr).trim().to_string();
+        return (
+            format!(
+                "git grep failed: {}",
+                if detail.is_empty() { "invalid regex or search error" } else { &detail }
+            ),
+            true,
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&raw.stdout);
+    let mut out = String::new();
+    let mut hit_match_cap = false;
+    let mut hit_byte_cap = false;
+
+    for (count, line) in stdout.lines().enumerate() {
+        if count >= SEARCH_MAX_MATCHES {
+            hit_match_cap = true;
+            break;
+        }
+        let clipped = clip_line_chars(line, SEARCH_MAX_LINE_CHARS);
+        let entry = format!("{clipped}\n");
+        if out.len() + entry.len() > SEARCH_OUTPUT_MAX_BYTES {
+            hit_byte_cap = true;
+            break;
+        }
+        out.push_str(&entry);
+    }
+
+    if hit_match_cap || hit_byte_cap {
+        let mut notes = Vec::new();
+        if hit_match_cap {
+            notes.push(format!("capped at {SEARCH_MAX_MATCHES} matches"));
+        }
+        if hit_byte_cap {
+            notes.push("output capped at 16 KiB".to_string());
+        }
+        append_within_byte_cap(
+            &mut out,
+            &format!("... (search truncated: {})\n", notes.join(", ")),
+            SEARCH_OUTPUT_MAX_BYTES,
+        );
+    }
+
+    (out, false)
+}
+
+/// Match a simple glob pattern (`*`, `?`, `**`) against a forward-slash relative path.
+/// Patterns without `/` match against either the basename or the full relative path.
+fn matches_simple_glob(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern.replace('\\', "/");
+    let target = if !pat.contains('/') {
+        rel_path.rsplit('/').next().unwrap_or(rel_path)
+    } else {
+        rel_path
+    };
+    glob_match_chars(
+        &pat.chars().collect::<Vec<_>>(),
+        &target.chars().collect::<Vec<_>>(),
+    )
+}
+
+fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
+    let (m, n) = (pat.len(), text.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+
+    for i in 1..=m {
+        if pat[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        } else if pat[i - 1] == '/' && i >= 3 && pat[i - 2] == '*' && pat[i - 3] == '*' {
+            // `**/` can match zero directory segments
+            dp[i][0] = dp[i - 3][0];
+        }
+    }
+
+    for i in 1..=m {
+        let p = pat[i - 1];
+        let is_doublestar = p == '*'
+            && ((i >= 2 && pat[i - 2] == '*') || (i < m && pat[i] == '*'));
+        for j in 1..=n {
+            let t = text[j - 1];
+            dp[i][j] = if is_doublestar {
+                dp[i - 1][j] || dp[i][j - 1]
+            } else if p == '*' {
+                dp[i - 1][j] || (t != '/' && dp[i][j - 1])
+            } else if p == '?' {
+                t != '/' && dp[i - 1][j - 1]
+            } else {
+                p == t && dp[i - 1][j - 1]
+            };
+        }
+        if p == '/' && i >= 3 && pat[i - 2] == '*' && pat[i - 3] == '*' {
+            let (head, tail) = dp.split_at_mut(i);
+            for (dst, &src) in tail[0].iter_mut().zip(head[i - 3].iter()) {
+                if src {
+                    *dst = true;
+                }
+            }
+        }
+    }
+
+    dp[m][n]
 }
 
 /// List all active merge/rebase conflicts in the repository with types, lockfile flags,
@@ -1200,5 +1567,70 @@ mod tests {
         assert!(list_out.contains("lockfile=true"));
         assert!(list_out.contains("main.rs"));
         assert!(list_out.contains("lockfile=false"));
+    }
+
+    #[test]
+    fn test_list_files_respects_gitignore_and_glob_and_blocks_traversal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let _repo = git2::Repository::init(root).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n*.log\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("src/nested/util.rs"), "pub fn helper() {}\n").unwrap();
+        std::fs::write(root.join("target/ignored.rs"), "ignored\n").unwrap();
+        std::fs::write(root.join("debug.log"), "ignored\n").unwrap();
+
+        let (all_out, all_err) = execute_list_files(root, None, None);
+        assert!(!all_err, "list_files failed: {all_out}");
+        assert!(all_out.contains("src/main.rs"));
+        assert!(all_out.contains("src/nested/util.rs"));
+        assert!(!all_out.contains("target/ignored.rs"));
+        assert!(!all_out.contains("debug.log"));
+
+        let (glob_out, glob_err) = execute_list_files(root, Some("src"), Some("*.rs"));
+        assert!(!glob_err, "list_files glob failed: {glob_out}");
+        assert!(glob_out.contains("src/main.rs"));
+        assert!(glob_out.contains("src/nested/util.rs"));
+        assert!(!glob_out.contains("Cargo.toml"));
+
+        let (deep_out, deep_err) = execute_list_files(root, None, Some("src/**/*.rs"));
+        assert!(!deep_err, "list_files ** glob failed: {deep_out}");
+        assert!(deep_out.contains("src/main.rs"));
+        assert!(deep_out.contains("src/nested/util.rs"));
+
+        assert!(execute_list_files(root, Some("../outside"), None).1);
+        assert!(execute_list_files(root, Some(".git"), None).1);
+    }
+
+    #[test]
+    fn test_search_regex_uses_git_grep_with_gitignore_and_case_insensitive() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let _repo = git2::Repository::init(root).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(root.join("src/a.rs"), "pub fn ComputeTotal(x: i32) -> i32 { x }\n").unwrap();
+        std::fs::write(root.join("target/gen.rs"), "pub fn compute_total() {}\n").unwrap();
+
+        let (out, err) = execute_search_regex(root, "fn compute[_a-z]*\\(", None, true);
+        assert!(!err, "search_regex failed: {out}");
+        assert!(out.contains("src/a.rs:1:"));
+        assert!(!out.contains("target/gen.rs"));
+
+        // Case-sensitive misses `ComputeTotal`
+        let (miss_out, miss_err) = execute_search_regex(root, "fn compute", None, false);
+        assert!(!miss_err);
+        assert!(miss_out.contains("No regex matches"));
+
+        // Flag-like query handled safely via `-e`
+        let (_flag_out, flag_err) = execute_search_regex(root, "--version", Some("src"), false);
+        assert!(!flag_err);
+
+        // Traversal blocked
+        assert!(execute_search_regex(root, "fn", Some("../"), false).1);
     }
 }
