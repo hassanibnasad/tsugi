@@ -1576,6 +1576,15 @@ mod tests {
                 .status
                 .success()
         );
+        // On Unix (core.filemode=true), also set the working-tree exec bit so the
+        // subsequent `git add script.sh` on `ours` does not reset stage 2 back to 100644.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).unwrap();
+        }
         let mut index = repo.index().unwrap();
         index.read(true).unwrap();
         let tree_id = index.write_tree().unwrap();
