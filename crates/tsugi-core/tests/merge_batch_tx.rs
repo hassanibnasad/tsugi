@@ -8,6 +8,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -20,16 +23,30 @@ use tsugi_core::{SafetyVault, TsugiEngine};
 
 fn spawn_mock_openai_server(
     responses: Vec<serde_json::Value>,
-) -> (String, std::thread::JoinHandle<()>) {
+) -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://127.0.0.1:{}/v1", addr.port());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
 
     let handle = std::thread::spawn(move || {
         for resp_json in responses {
-            let (mut stream, _) = match listener.accept() {
-                Ok(s) => s,
-                Err(_) => break,
+            let mut stream = loop {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        break s;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
             };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut content_length = 0usize;
@@ -61,7 +78,7 @@ fn spawn_mock_openai_server(
         }
     });
 
-    (base_url, handle)
+    (base_url, stop, handle)
 }
 
 fn setup_two_file_merge_conflict(repo_dir: &Path) {
@@ -170,7 +187,7 @@ fn test_batch_transaction_auto_confirm_single_outer_checkpoint() {
     std::fs::create_dir_all(&repo_dir).unwrap();
     setup_two_file_merge_conflict(&repo_dir);
 
-    let (base_url, handle) = spawn_mock_openai_server(vec![
+    let (base_url, stop, handle) = spawn_mock_openai_server(vec![
         make_merge_resp("call_a", "Combined a", "merged a\n"),
         make_merge_resp("call_b", "Combined b", "merged b\n"),
     ]);
@@ -196,9 +213,10 @@ fn test_batch_transaction_auto_confirm_single_outer_checkpoint() {
         |_| Ok::<usize, tsugi_core::types::TsugiError>(0),
         |_, _| Ok(0),
         |_| Ok(true),
-    )
-    .expect("batch transaction should succeed");
+    );
+    stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+    let outcome = outcome.expect("batch transaction should succeed");
 
     match outcome {
         BatchTransactionOutcome::Applied { result, .. } => {
@@ -250,7 +268,7 @@ fn test_batch_transaction_rolls_back_atomically_on_verify_failure() {
         })
     };
 
-    let (base_url, handle) = spawn_mock_openai_server(vec![
+    let (base_url, stop, handle) = spawn_mock_openai_server(vec![
         make_merge_resp("c1", "Merged", "merged a\n"),
         make_merge_resp("c2", "Merged", "merged b\n"),
         make_finish_resp("r1"),
@@ -271,7 +289,7 @@ fn test_batch_transaction_rolls_back_atomically_on_verify_failure() {
     let state = engine.probe(&repo_dir).unwrap();
     let (trees, batch) = split_targets(&state);
 
-    let err = engine.resolve_conflicts_batch(
+    let res = engine.resolve_conflicts_batch(
         &repo_dir,
         &state,
         &trees,
@@ -280,9 +298,10 @@ fn test_batch_transaction_rolls_back_atomically_on_verify_failure() {
         |_| Ok::<usize, tsugi_core::types::TsugiError>(0),
         |_, _| Ok(0),
         |_| Ok(true),
-    )
-    .expect_err("verification failure should return error after rollback");
+    );
+    stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+    let err = res.expect_err("verification failure should return error after rollback");
 
     assert!(err.to_string().contains("SafetyVault") || err.to_string().contains("Verification"));
     let repo = git2::Repository::open(&repo_dir).unwrap();
@@ -313,7 +332,7 @@ fn test_batch_transaction_decline_and_synth_error_leave_prior_snapshot_active() 
     };
     let prior_snapshot = vault.checkpoint(&repo_dir, &prior_plan).unwrap();
 
-    let (base_url, handle) = spawn_mock_openai_server(vec![
+    let (base_url, stop, handle) = spawn_mock_openai_server(vec![
         make_merge_resp("c1", "Merged", "merged a\n"),
         make_merge_resp("c2", "Merged", "merged b\n"),
     ]);
@@ -337,9 +356,10 @@ fn test_batch_transaction_decline_and_synth_error_leave_prior_snapshot_active() 
         |_| Ok::<usize, tsugi_core::types::TsugiError>(0),
         |_, _| Ok(0),
         |_| Ok(false),
-    )
-    .expect("declining batch should succeed");
+    );
+    stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+    let outcome = outcome.expect("declining batch should succeed");
 
     assert!(matches!(
         outcome,

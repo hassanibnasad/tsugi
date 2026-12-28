@@ -355,7 +355,7 @@ let y = 20;
                 .success()
         );
         let merge_out = Command::new("git")
-            .args(["merge", "feature"])
+            .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
@@ -593,7 +593,7 @@ let y = 20;
                 .success()
         );
         assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
-        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+        let _ = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"]).current_dir(tmp.path()).output().unwrap();
 
         let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
         let server_url = spawn_scripted_openai_server(vec![tool_call_response(
@@ -1216,7 +1216,7 @@ use crate::alpha;
         );
 
         assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
-        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+        let _ = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"]).current_dir(tmp.path()).output().unwrap();
 
         // Path traversal rejected in handle_conflicted_lockfile
         assert!(matches!(
@@ -1325,7 +1325,7 @@ use crate::alpha;
         );
 
         assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
-        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+        let _ = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"]).current_dir(tmp.path()).output().unwrap();
 
         let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
         // Config with NO local model and NO escalated API endpoint!
@@ -1424,7 +1424,7 @@ use crate::alpha;
         );
 
         assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
-        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+        let _ = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"]).current_dir(tmp.path()).output().unwrap();
 
         let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
         // Only 2 HTTP responses needed because Hunk 1 (imports) is skipped deterministically!
@@ -2060,7 +2060,7 @@ version = "0.1.0"
         );
 
         assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
-        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+        let _ = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"]).current_dir(tmp.path()).output().unwrap();
 
         let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
         let server_url = spawn_scripted_openai_server(vec![tool_call_response(

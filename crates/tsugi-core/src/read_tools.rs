@@ -1547,6 +1547,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
         let repo = git2::Repository::init(root).unwrap();
+        repo.config().unwrap().set_bool("core.autocrlf", false).unwrap();
         let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
 
         std::fs::write(root.join("main.rs"), "fn a() {}\n").unwrap();
@@ -1592,23 +1593,38 @@ mod tests {
             .unwrap();
 
         // Switch back to main/master and run `git merge theirs` to produce real conflicts
+        drop(idx);
         let default_branch = if repo.find_branch("main", git2::BranchType::Local).is_ok() {
             "main"
         } else {
             "master"
         };
-        repo.set_head(&format!("refs/heads/{default_branch}")).unwrap();
-        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force())).unwrap();
+        let co_out = Command::new("git")
+            .args(["checkout", "-f", default_branch])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            co_out.status.success(),
+            "git checkout failed: {}",
+            String::from_utf8_lossy(&co_out.stderr)
+        );
         let merge_out = Command::new("git")
-            .args(["merge", &theirs_oid.to_string()])
+            .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", &theirs_oid.to_string()])
             .current_dir(root)
             .output()
             .unwrap();
         assert!(!merge_out.status.success());
 
         let (list_out, is_err) = execute_list_all_conflicts(root);
-        assert!(!is_err);
-        assert!(list_out.contains("TOTAL_CONFLICTS: 2"));
+        assert!(!is_err, "list_out={list_out}");
+        assert!(
+            list_out.contains("TOTAL_CONFLICTS: 2"),
+            "merge status={:?}\nstdout={}\nstderr={}\nlist_out={list_out}",
+            merge_out.status.code(),
+            String::from_utf8_lossy(&merge_out.stdout),
+            String::from_utf8_lossy(&merge_out.stderr),
+        );
         assert!(list_out.contains("Cargo.lock"));
         assert!(list_out.contains("lockfile=true"));
         assert!(list_out.contains("main.rs"));

@@ -529,32 +529,50 @@ impl SafetyVault {
     }
 }
 
-/// Compute fallback Git author/committer environment overrides when neither repo config
-/// (read via `libgit2`, avoiding extra `git config` subprocesses) nor env sets identity.
+/// Compute fallback Git author/committer environment overrides using `git config`
+/// (matching the `git` CLI's own config resolution rather than `libgit2`, which can
+/// disagree with `GIT_CONFIG_GLOBAL`/`GIT_CONFIG_NOSYSTEM` and Windows home vars).
 fn snapshot_git_env(repo_path: &Path) -> Vec<(&'static str, &'static str)> {
-    let has_user_identity = Repository::discover(repo_path)
-        .and_then(|repo| repo.config())
-        .map(|cfg| {
-            let has_name = cfg
-                .get_string("user.name")
-                .is_ok_and(|v| !v.trim().is_empty());
-            let has_email = cfg
-                .get_string("user.email")
-                .is_ok_and(|v| !v.trim().is_empty());
-            has_name && has_email
-        })
-        .unwrap_or(false);
+    let config_out = executor::run_git_args(
+        repo_path,
+        &["config", "--get-regexp", r"^user\.(name|email)$"],
+        10,
+    );
+    let stdout = match config_out {
+        Ok(out) if out.success => out.stdout,
+        _ => String::new(),
+    };
+    fallback_git_env_from_config(&stdout)
+}
+
+fn fallback_git_env_from_config(config_stdout: &str) -> Vec<(&'static str, &'static str)> {
+    let mut name_val = "";
+    let mut email_val = "";
+    for line in config_stdout.lines() {
+        let Some((key, val)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("user.name") {
+            name_val = val.trim();
+        } else if key.eq_ignore_ascii_case("user.email") {
+            email_val = val.trim();
+        }
+    }
+    let has_name = !name_val.is_empty();
+    let has_email = !email_val.is_empty();
 
     let mut env = Vec::new();
-    if !has_user_identity {
+    if !has_name {
         if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
             env.push(("GIT_AUTHOR_NAME", "tsugi"));
         }
-        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
-            env.push(("GIT_AUTHOR_EMAIL", "tsugi@local"));
-        }
         if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
             env.push(("GIT_COMMITTER_NAME", "tsugi"));
+        }
+    }
+    if !has_email {
+        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+            env.push(("GIT_AUTHOR_EMAIL", "tsugi@local"));
         }
         if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
             env.push(("GIT_COMMITTER_EMAIL", "tsugi@local"));
@@ -705,6 +723,12 @@ fn create_stash_object(repo_path: &Path, head_sha: &str) -> Result<Option<String
             60,
         )
         .map_err(|e| TsugiError::SnapshotFailed(format!("Failed to create index commit: {e}")))?;
+        if !i_commit_output.success {
+            return Err(TsugiError::SnapshotFailed(format!(
+                "git commit-tree for index snapshot failed: {}",
+                i_commit_output.stderr
+            )));
+        }
         let i_commit = i_commit_output.stdout.trim().to_string();
         (head_tree, head_commit, i_commit)
     };
@@ -1513,7 +1537,7 @@ mod tests {
         );
         assert!(
             Command::new("git")
-                .args(["merge", "develop"])
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "develop"])
                 .current_dir(tmp.path())
                 .output()
                 .unwrap()
@@ -1630,7 +1654,7 @@ mod tests {
                 .success()
         );
         let merge_out = Command::new("git")
-            .args(["merge", "feature"])
+            .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
@@ -1826,7 +1850,7 @@ mod tests {
                 .success()
         );
         let merge_out = Command::new("git")
-            .args(["merge", "feature"])
+            .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "merge", "feature"])
             .current_dir(tmp.path())
             .output()
             .unwrap();
@@ -1885,5 +1909,88 @@ mod tests {
         assert!(!post_created.exists());
         assert!(!tmp.path().join("root_new_dir").exists());
         let _ = sig;
+    }
+
+    #[test]
+    fn test_fallback_git_env_from_config_handles_missing_and_partial_identity() {
+        let missing = fallback_git_env_from_config("");
+        let has_key = |env: &[(&str, &str)], k: &str| env.iter().any(|(ek, _)| *ek == k);
+        if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+            assert!(has_key(&missing, "GIT_AUTHOR_NAME"));
+        }
+        if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+            assert!(has_key(&missing, "GIT_COMMITTER_EMAIL"));
+        }
+
+        let name_only = fallback_git_env_from_config("user.name Alice\n");
+        assert!(!has_key(&name_only, "GIT_AUTHOR_NAME"));
+        assert!(!has_key(&name_only, "GIT_COMMITTER_NAME"));
+        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+            assert!(has_key(&name_only, "GIT_AUTHOR_EMAIL"));
+        }
+
+        let overridden_empty =
+            fallback_git_env_from_config("user.name Global\nuser.email g@example.com\nuser.email \n");
+        assert!(!has_key(&overridden_empty, "GIT_AUTHOR_NAME"));
+        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+            assert!(has_key(&overridden_empty, "GIT_AUTHOR_EMAIL"));
+        }
+
+        let complete = fallback_git_env_from_config("USER.NAME Alice\nUSER.EMAIL alice@example.com\n");
+        assert!(complete.is_empty());
+    }
+
+    #[test]
+    fn test_safety_vault_checkpoint_succeeds_without_git_identity_config() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("tracked.txt"), "base\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "Initial", &tree, &[]).unwrap();
+
+        // Untracked file forces `git commit-tree` during snapshot creation
+        std::fs::write(tmp.path().join("untracked.txt"), "hello\n").unwrap();
+
+        // Verify `git config --get-regexp` sees no identity under isolated CI-like env
+        let empty_cfg = fake_home.path().join(".gitconfig");
+        std::fs::write(&empty_cfg, "").unwrap();
+        let cfg_str = empty_cfg.to_string_lossy().into_owned();
+        let probe = executor::run_git_args_with_env(
+            tmp.path(),
+            &["config", "--get-regexp", r"^user\.(name|email)$"],
+            &[
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", cfg_str.as_str()),
+            ],
+            None,
+            10,
+        )
+        .unwrap();
+        assert!(!probe.success, "expected empty git identity in isolated env");
+
+        // `commit-tree` with fallback env succeeds even with isolated empty config
+        let snap_env = fallback_git_env_from_config(&probe.stdout);
+        let mut combined_env = snap_env;
+        combined_env.push(("GIT_CONFIG_NOSYSTEM", "1"));
+        combined_env.push(("GIT_CONFIG_GLOBAL", cfg_str.as_str()));
+        let head_tree = rev_parse(tmp.path(), "HEAD^{tree}").unwrap();
+        let commit_out = executor::run_git_args_with_env(
+            tmp.path(),
+            &["commit-tree", "-m", "tsugi ci check", &head_tree],
+            &combined_env,
+            None,
+            10,
+        )
+        .unwrap();
+        assert!(
+            commit_out.success,
+            "commit-tree failed under isolated CI env: {}",
+            commit_out.stderr
+        );
     }
 }
