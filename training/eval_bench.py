@@ -1148,17 +1148,38 @@ _BASE_REPO_TEMPLATE: Optional[Path] = None
 _NOOP_EDITOR_CMD: Optional[str] = None
 
 
+def _rmtree_force(path: Path) -> None:
+    """Recursively delete a directory tree, clearing read-only attributes (e.g. .git/objects on Windows)."""
+    import inspect
+    import shutil
+    import stat
+
+    if not path.exists():
+        return
+
+    def _handle_readonly(func, target_path, _exc_info) -> None:
+        try:
+            os.chmod(target_path, stat.S_IWRITE)
+        except OSError:
+            pass
+        func(target_path)
+
+    if "onexc" in inspect.signature(shutil.rmtree).parameters:
+        shutil.rmtree(path, onexc=_handle_readonly)
+    else:
+        shutil.rmtree(path, onerror=_handle_readonly)
+
+
 def _non_interactive_git_env() -> Dict[str, str]:
     """Return non-interactive Git environment using a native Windows batch no-op editor when safe."""
     global _NOOP_EDITOR_CMD
     if _NOOP_EDITOR_CMD is None:
         if os.name == "nt":
             import atexit
-            import shutil
             import tempfile
 
             ed_dir = Path(tempfile.mkdtemp(prefix="tsugi_ed_"))
-            atexit.register(lambda: shutil.rmtree(ed_dir, ignore_errors=True))
+            atexit.register(lambda d=ed_dir: _rmtree_force(d))
             ed_bat = ed_dir / "noop.bat"
             ed_bat.write_text("@exit /b 0\r\n", encoding="ascii")
             ed_str = str(ed_bat).replace("\\", "/")
@@ -1181,12 +1202,11 @@ def _get_base_repo_template() -> Path:
         return _BASE_REPO_TEMPLATE
 
     import atexit
-    import shutil
     import subprocess
     import tempfile
 
     tpl_dir = Path(tempfile.mkdtemp(prefix="tsugi_git_tpl_"))
-    atexit.register(lambda: shutil.rmtree(tpl_dir, ignore_errors=True))
+    atexit.register(lambda d=tpl_dir: _rmtree_force(d))
     env = _non_interactive_git_env()
 
     def run(args: List[str]):
@@ -1368,8 +1388,8 @@ def verify_plan_in_sandbox(plan_data: Dict[str, Any], prompt: str = "") -> Tuple
     if not steps or not isinstance(steps, list):
         return False, False, "No execution steps provided"
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir)
+    tmp_path = Path(tempfile.mkdtemp(prefix="tsugi_sbx_"))
+    try:
         _reconstruct_repo_from_prompt(tmp_path, prompt)
         dirty_file = tmp_path / "untracked_work.txt"
 
@@ -1422,6 +1442,8 @@ def verify_plan_in_sandbox(plan_data: Dict[str, Any], prompt: str = "") -> Tuple
                 zero_data_loss = True
 
         return all_succeeded, zero_data_loss, "Sandbox execution completed"
+    finally:
+        _rmtree_force(tmp_path)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1647,13 +1669,145 @@ def _resolve_llama_server_bin(
     return None
 
 
+def _detect_physical_cores() -> int:
+    """Detect physical CPU cores for CPU inference without hyperthread contention."""
+    import shutil
+    import subprocess
+
+    try:
+        import psutil  # type: ignore
+
+        phys = psutil.cpu_count(logical=False)
+        if isinstance(phys, int) and phys >= 1:
+            return phys
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+        if ps_bin:
+            try:
+                res = subprocess.run(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-Command",
+                        "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    val = int(float(res.stdout.strip()))
+                    if val >= 1:
+                        return val
+            except Exception:
+                pass
+
+        wmic_bin = shutil.which("wmic")
+        if wmic_bin:
+            try:
+                res = subprocess.run(
+                    [wmic_bin, "cpu", "get", "NumberOfCores"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                if res.returncode == 0 and res.stdout:
+                    vals = [
+                        int(line.strip())
+                        for line in res.stdout.splitlines()
+                        if line.strip().isdigit()
+                    ]
+                    total = sum(vals)
+                    if total >= 1:
+                        return total
+            except Exception:
+                pass
+    elif sys.platform.startswith("linux"):
+        try:
+            cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+            pairs = set()
+            for block in cpuinfo.strip().split("\n\n"):
+                phys_id = None
+                core_id = None
+                for line in block.splitlines():
+                    if ":" not in line:
+                        continue
+                    key, _, val = line.partition(":")
+                    k = key.strip().lower()
+                    v = val.strip()
+                    if k == "physical id":
+                        phys_id = v
+                    elif k == "core id":
+                        core_id = v
+                if phys_id is not None and core_id is not None:
+                    pairs.add((phys_id, core_id))
+            if pairs:
+                return len(pairs)
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["sysctl", "-n", "hw.physicalcpu"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0 and res.stdout.strip().isdigit():
+                val = int(res.stdout.strip())
+                if val >= 1:
+                    return val
+        except Exception:
+            pass
+
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def _detect_server_capabilities(server_bin: str) -> Dict[str, bool]:
+    """Probe llama-server --help for KV cache quantization and parallel flags."""
+    import subprocess
+
+    caps = {"kv_cache_type": False, "parallel": False}
+    try:
+        res = subprocess.run(
+            [server_bin, "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        txt = f"{res.stdout or ''}\n{res.stderr or ''}"
+        caps["kv_cache_type"] = "--cache-type-k" in txt and "--cache-type-v" in txt
+        caps["parallel"] = "--parallel" in txt
+    except Exception:
+        pass
+    return caps
+
+
 class _LlamaServerSession:
     """Managed local llama-server HTTP /completion runner to avoid per-sample reload & llama-cli prompt wrapping."""
 
-    def __init__(self, gguf_path: Path, server_bin: str, ctx_size: int = 2048):
+    def __init__(
+        self,
+        gguf_path: Path,
+        server_bin: str,
+        ctx_size: int = 2048,
+        threads: Optional[int] = None,
+        kv_cache_quant: bool = True,
+    ):
         self.gguf_path = gguf_path
         self.server_bin = server_bin
         self.ctx_size = ctx_size
+        self.threads = max(1, int(threads)) if threads is not None else _detect_physical_cores()
+        self.kv_cache_quant = bool(kv_cache_quant)
         self.port = self._pick_free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.proc = None
@@ -1686,6 +1840,23 @@ class _LlamaServerSession:
         except Exception:
             return False
 
+    def _build_server_cmd(self, caps: Dict[str, bool], gpu_available: bool) -> List[str]:
+        cmd = [
+            self.server_bin,
+            "-m", str(self.gguf_path),
+            "-c", str(self.ctx_size),
+            "-t", str(self.threads),
+            "--host", "127.0.0.1",
+            "--port", str(self.port),
+        ]
+        if caps.get("parallel"):
+            cmd.extend(["--parallel", "1"])
+        if self.kv_cache_quant and caps.get("kv_cache_type"):
+            cmd.extend(["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+        if gpu_available:
+            cmd.extend(["-ngl", "99"])
+        return cmd
+
     def __enter__(self) -> "_LlamaServerSession":
         import subprocess
         import tempfile
@@ -1693,16 +1864,8 @@ class _LlamaServerSession:
         import urllib.error
         import urllib.request
 
-        cmd = [
-            self.server_bin,
-            "-m", str(self.gguf_path),
-            "-c", str(self.ctx_size),
-            "--host", "127.0.0.1",
-            "--port", str(self.port),
-            "--parallel", "1",
-        ]
-        if self._gpu_available():
-            cmd.extend(["-ngl", "99"])
+        caps = _detect_server_capabilities(self.server_bin)
+        cmd = self._build_server_cmd(caps, self._gpu_available())
 
         server_dir = str(Path(self.server_bin).resolve().parent)
         env = os.environ.copy()
@@ -1827,10 +1990,13 @@ def run_gguf_inference_on_samples(
     llama_server_bin: Optional[str] = None,
     use_llama_cli: bool = False,
     server_session: Optional[_LlamaServerSession] = None,
+    threads: Optional[int] = None,
+    kv_cache_quant: bool = True,
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
     """Evaluate a local quantized GGUF checkpoint via llama-server /completion (or llama-cli fallback) with GBNF grammar."""
     import subprocess
 
+    resolved_threads = max(1, int(threads)) if threads is not None else _detect_physical_cores()
     grammars_dir = SCRIPT_DIR.parent / "grammars"
     grammar_cache: Dict[Path, str] = {}
 
@@ -1876,7 +2042,12 @@ def run_gguf_inference_on_samples(
         print(f"[*] Running GGUF inference via llama-server ({resolved_server}) /completion on {len(samples)} samples...")
         if server_session is not None:
             return _collect(lambda p, g: server_session.complete(p, grammar_text=_read_grammar_text(g)))
-        with _LlamaServerSession(gguf_path, resolved_server) as sess:
+        with _LlamaServerSession(
+            gguf_path,
+            resolved_server,
+            threads=resolved_threads,
+            kv_cache_quant=kv_cache_quant,
+        ) as sess:
             return _collect(lambda p, g: sess.complete(p, grammar_text=_read_grammar_text(g)))
 
     try:
@@ -1895,6 +2066,7 @@ def run_gguf_inference_on_samples(
             "--prompt", prompt,
             "--n-predict", "384",
             "--ctx-size", "2048",
+            "--threads", str(resolved_threads),
             "--temp", "0.1",
             "--no-display-prompt",
             "--log-disable",
@@ -2040,6 +2212,19 @@ def main():
         help="Force legacy per-sample llama-cli subprocess evaluation instead of llama-server /completion",
     )
     parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="CPU threads for llama-server / llama-cli (default: detected physical cores)",
+    )
+    parser.add_argument(
+        "--no-kv-cache-quant",
+        action="store_false",
+        dest="kv_cache_quant",
+        default=True,
+        help="Disable q8_0 KV-cache quantization flags on llama-server",
+    )
+    parser.add_argument(
         "--output-md",
         type=str,
         default=str(SCRIPT_DIR / "benchmark_results.md"),
@@ -2083,7 +2268,16 @@ def main():
 
         gguf_p = Path(args.gguf_path)
         server_bin = None if args.use_llama_cli else _resolve_llama_server_bin(args.llama_server, args.llama_cli)
-        ctx = _LlamaServerSession(gguf_p, server_bin) if server_bin is not None else contextlib.nullcontext(None)
+        ctx = (
+            _LlamaServerSession(
+                gguf_p,
+                server_bin,
+                threads=args.threads,
+                kv_cache_quant=args.kv_cache_quant,
+            )
+            if server_bin is not None
+            else contextlib.nullcontext(None)
+        )
         with ctx as sess:
             gguf_pairs = run_gguf_inference_on_samples(
                 gguf_p,
@@ -2091,6 +2285,8 @@ def main():
                 llama_cli_bin=args.llama_cli,
                 use_llama_cli=args.use_llama_cli,
                 server_session=sess,
+                threads=args.threads,
+                kv_cache_quant=args.kv_cache_quant,
             )
             gguf_results = score_sample_predictions(samples, gguf_pairs, run_sandbox=args.sandbox)
             benchmark_scores[f"GGUF ({gguf_p.name})"] = calculate_benchmark_metrics(gguf_results)
@@ -2101,6 +2297,8 @@ def main():
                     llama_cli_bin=args.llama_cli,
                     use_llama_cli=args.use_llama_cli,
                     server_session=sess,
+                    threads=args.threads,
+                    kv_cache_quant=args.kv_cache_quant,
                 )
                 ood_results = score_sample_predictions(ood_samples, ood_pairs, run_sandbox=args.sandbox)
                 benchmark_scores[f"GGUF OOD ({gguf_p.name})"] = calculate_benchmark_metrics(ood_results)

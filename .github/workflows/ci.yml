@@ -61,10 +61,10 @@ jobs:
           python-version: "3.11"
 
       - name: Compile-check Python scripts
-        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py training/mine_merge_conflicts.py training/eval_merge_bench.py training/test_phase4_pipeline.py scripts/bump_version.py scripts/test_bump_version.py
+        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py training/mine_merge_conflicts.py training/eval_merge_bench.py training/test_phase4_pipeline.py training/test_eval_bench.py scripts/bump_version.py scripts/test_bump_version.py
 
       - name: Run Python unit tests
-        run: python -m unittest training/test_phase4_pipeline.py scripts/test_bump_version.py
+        run: python -m unittest training/test_phase4_pipeline.py training/test_eval_bench.py scripts/test_bump_version.py
 
       - name: Verify SemVer & changelog parity
         run: python scripts/bump_version.py --check

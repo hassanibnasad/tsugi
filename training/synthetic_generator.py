@@ -326,7 +326,7 @@ def incident_merge_conflict(rng: random.Random) -> Tuple[str, str, Dict[str, Any
 
     plan = {
         "root_cause": f"Active merge conflict between {branch} and merged commit in {', '.join(files)}.",
-        "risk_tier": "MUTATING_SAFE",
+        "risk_tier": "READ_ONLY",
         "execution_steps": [
             {
                 "cmd": "git status --short",
@@ -373,7 +373,7 @@ def incident_rebase_conflict(rng: random.Random) -> Tuple[str, str, Dict[str, An
 
     plan = {
         "root_cause": f"Git rebase paused at step {step_cur}/{step_total} due to conflict in {conf_file}.",
-        "risk_tier": "MUTATING_SAFE",
+        "risk_tier": "READ_ONLY",
         "execution_steps": [
             {
                 "cmd": f"git diff {conf_file}",
@@ -488,7 +488,7 @@ def incident_cherry_pick_conflict(rng: random.Random) -> Tuple[str, str, Dict[st
 
     plan = {
         "root_cause": f"Cherry-pick of {cp_sha[:7]} paused due to conflict in {conf_file}.",
-        "risk_tier": "MUTATING_SAFE",
+        "risk_tier": "READ_ONLY",
         "execution_steps": [
             {
                 "cmd": f"git diff {conf_file}",
@@ -558,7 +558,7 @@ def incident_detached_head_clean(rng: random.Random) -> Tuple[str, str, Dict[str
 
     plan = {
         "root_cause": f"HEAD is detached at commit {sha} with a clean working tree.",
-        "risk_tier": "READ_ONLY",
+        "risk_tier": "MUTATING_SAFE",
         "execution_steps": [
             {
                 "cmd": "git switch -",
@@ -1522,7 +1522,7 @@ def incident_revert_conflict(rng: random.Random) -> Tuple[str, str, Dict[str, An
         intents = [f"Git revert of {rev_sha} stopped with conflict in {conf_file}", "Inspect revert conflict"]
         plan = {
             "root_cause": f"Active git revert of {rev_sha} paused on conflict in {conf_file}.",
-            "risk_tier": "MUTATING_SAFE",
+            "risk_tier": "READ_ONLY",
             "execution_steps": [{"cmd": f"git diff {conf_file}", "explanation": f"Inspect conflict markers in {conf_file}."}],
             "rollback_cmd": "git revert --abort",
         }
@@ -2489,7 +2489,7 @@ def generate_real_git_incidents(rng: random.Random) -> List[Dict[str, Any]]:
                     f"Resolve merge conflict in {target_f} or inspect markers",
                     {
                         "root_cause": f"Real merge conflict detected in {target_f} during branch merge.",
-                        "risk_tier": "MUTATING_SAFE",
+                        "risk_tier": "READ_ONLY",
                         "execution_steps": [{"cmd": f"git diff {target_f}", "explanation": f"Inspect conflict markers in {target_f}."}],
                         "rollback_cmd": "git merge --abort",
                     },

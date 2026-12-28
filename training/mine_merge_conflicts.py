@@ -303,6 +303,29 @@ def _clip_block(text: Optional[str], max_chars: int = 4000) -> str:
     return text if len(text) <= max_chars else text[:max_chars] + "\n... (truncated)"
 
 
+def _build_merge_sft_prompt(rec: Dict[str, Any], fe: Dict[str, Any]) -> str:
+    """Build the canonical user prompt for 3-way merge conflict SFT and DPO records."""
+    incoming = "; ".join(rec.get("commit_context", {}).get("theirs_commits", [])[:5]) or "None recorded"
+    return (
+        f"FILE: {fe['path']}\n"
+        "CONFLICT_TYPE: both_modified\n"
+        "HUNK: 1/1\n"
+        f"ONGOING_OP: MERGE ({rec['merge_subject']})\n"
+        f"INCOMING_COMMITS: {incoming}\n\n"
+        f"BASE_ANCESTOR:\n```\n{_clip_block(fe.get('base_content'))}\n```\n\n"
+        f"OURS (HEAD):\n```\n{_clip_block(fe.get('ours_content'))}\n```\n\n"
+        f"THEIRS (incoming):\n```\n{_clip_block(fe.get('theirs_content'))}\n```\n\n"
+        "Return strict JSON with `rationale`, `resolved_code`, and `confidence`."
+    )
+
+
+def _has_conflict_markers(text: str) -> bool:
+    return any(
+        ln.lstrip().startswith(("<<<<<<<", "|||||||", "=======", ">>>>>>>"))
+        for ln in text.splitlines()
+    )
+
+
 def emit_sft_records(records: Sequence[Dict[str, Any]], out_path: Path) -> int:
     """Convert mined merge records into ChatML examples aligned with `MERGE_SYSTEM_PROMPT`."""
     from synthetic_generator import MERGE_SYSTEM_PROMPT
@@ -311,22 +334,11 @@ def emit_sft_records(records: Sequence[Dict[str, Any]], out_path: Path) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as f:
         for rec in records:
-            incoming = "; ".join(rec.get("commit_context", {}).get("theirs_commits", [])[:5]) or "None recorded"
             for fe in rec.get("files", []):
                 resolved = fe.get("resolved_content")
                 if resolved is None:
                     continue
-                user_prompt = (
-                    f"FILE: {fe['path']}\n"
-                    "CONFLICT_TYPE: both_modified\n"
-                    "HUNK: 1/1\n"
-                    f"ONGOING_OP: MERGE ({rec['merge_subject']})\n"
-                    f"INCOMING_COMMITS: {incoming}\n\n"
-                    f"BASE_ANCESTOR:\n```\n{_clip_block(fe.get('base_content'))}\n```\n\n"
-                    f"OURS (HEAD):\n```\n{_clip_block(fe.get('ours_content'))}\n```\n\n"
-                    f"THEIRS (incoming):\n```\n{_clip_block(fe.get('theirs_content'))}\n```\n\n"
-                    "Return strict JSON with `rationale`, `resolved_code`, and `confidence`."
-                )
+                user_prompt = _build_merge_sft_prompt(rec, fe)
                 asst_json = {
                     "rationale": f"Real historical merge resolution from {rec['repo_name']} ({rec['merge_sha'][:8]}).",
                     "resolved_code": resolved,
@@ -338,6 +350,58 @@ def emit_sft_records(records: Sequence[Dict[str, Any]], out_path: Path) -> int:
                         {"role": "user", "content": user_prompt},
                         {"role": "assistant", "content": json.dumps(asst_json, indent=2)},
                     ]
+                }
+                f.write(json.dumps(entry) + "\n")
+                count += 1
+    return count
+
+
+def emit_dpo_records(records: Sequence[Dict[str, Any]], out_path: Path) -> int:
+    """Convert mined merge records into TRL conversational preference (`prompt`/`chosen`/`rejected`) JSONL."""
+    from synthetic_generator import MERGE_SYSTEM_PROMPT
+
+    count = 0
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="\n") as f:
+        for rec in records:
+            for fe in rec.get("files", []):
+                resolved = fe.get("resolved_content")
+                if not resolved or _has_conflict_markers(resolved):
+                    continue
+
+                ours = fe.get("ours_content")
+                theirs = fe.get("theirs_content")
+
+                chosen_payload = {
+                    "rationale": f"Real historical merge resolution from {rec['repo_name']} ({rec['merge_sha'][:8]}).",
+                    "resolved_code": resolved,
+                    "confidence": 0.95,
+                }
+                chosen_json_str = json.dumps(chosen_payload, indent=2)
+
+                if ours is None and theirs is None:
+                    continue
+
+                conflict_snippet = (
+                    f"<<<<<<< HEAD\n{ours or ''}\n=======\n{theirs or ''}\n>>>>>>> incoming"
+                )
+                rejected_payload = {
+                    "rationale": f"Unresolved conflict markers left in {fe['path']}.",
+                    "resolved_code": conflict_snippet,
+                    "confidence": 0.25,
+                }
+                rejected_str = json.dumps(rejected_payload, indent=2)
+                if rejected_str == chosen_json_str:
+                    continue
+
+                user_prompt = _build_merge_sft_prompt(rec, fe)
+                entry = {
+                    "prompt": [
+                        {"role": "system", "content": MERGE_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "chosen": [{"role": "assistant", "content": chosen_json_str}],
+                    "rejected": [{"role": "assistant", "content": rejected_str}],
                 }
                 f.write(json.dumps(entry) + "\n")
                 count += 1
@@ -360,6 +424,12 @@ def main() -> None:
         help="Output benchmark JSONL path",
     )
     parser.add_argument("--emit-sft-jsonl", type=str, default=None, help="Optional ChatML SFT JSONL output path")
+    parser.add_argument(
+        "--emit-dpo-jsonl",
+        type=str,
+        default=None,
+        help="Optional TRL conversational DPO JSONL output path",
+    )
     args = parser.parse_args()
 
     if not args.repo and not args.clone_url:
@@ -414,6 +484,10 @@ def main() -> None:
     if args.emit_sft_jsonl:
         sft_count = emit_sft_records(all_records, Path(args.emit_sft_jsonl))
         print(f"[+] Wrote {sft_count} SFT merge example(s) -> {args.emit_sft_jsonl}")
+
+    if args.emit_dpo_jsonl:
+        dpo_count = emit_dpo_records(all_records, Path(args.emit_dpo_jsonl))
+        print(f"[+] Wrote {dpo_count} DPO preference example(s) -> {args.emit_dpo_jsonl}")
 
 
 if __name__ == "__main__":

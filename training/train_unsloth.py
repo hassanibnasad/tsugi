@@ -1124,6 +1124,281 @@ def train_grpo(
     return trainer
 
 
+def train_dpo(
+    model,
+    tokenizer,
+    dpo_dataset,
+    output_dir: Path,
+    epochs: int = 1,
+    beta: float = 0.1,
+):
+    """Run Direct Preference Optimization (DPO) stage using TRL DPOTrainer with ref_model=None for PEFT/QLoRA."""
+    try:
+        from trl import DPOConfig, DPOTrainer
+    except ImportError:
+        print("[!] DPOTrainer not available in current TRL version. Skipping DPO stage.")
+        print("    Upgrade with: pip install -U trl")
+        return None
+
+    from unsloth import FastLanguageModel
+
+    print(f"\n{'='*60}")
+    print(f"[*] STAGE: Direct Preference Optimization (DPO) — {epochs} epoch(s), beta={beta}")
+    print(f"{'='*60}\n")
+
+    bf16_available = is_bf16_supported()
+    valid_cfg_params, cfg_var_kw = _accepted_params(DPOConfig)
+    config_kwargs: Dict[str, Any] = {
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 4,
+        "warmup_steps": 10,
+        "num_train_epochs": epochs,
+        "learning_rate": 5e-6,
+        "fp16": not bf16_available,
+        "bf16": bf16_available,
+        "logging_steps": 5,
+        "save_strategy": "epoch",
+        "save_total_limit": 2,
+        "optim": "adamw_8bit",
+        "lr_scheduler_type": "cosine",
+        "seed": 3407,
+        "output_dir": str(output_dir),
+        "report_to": "none",
+    }
+    if "beta" in valid_cfg_params or cfg_var_kw:
+        config_kwargs["beta"] = beta
+    if "max_length" in valid_cfg_params or cfg_var_kw:
+        config_kwargs["max_length"] = 2048
+    if "max_prompt_length" in valid_cfg_params or cfg_var_kw:
+        config_kwargs["max_prompt_length"] = 1024
+
+    filtered_cfg_kwargs = (
+        config_kwargs
+        if cfg_var_kw and len(valid_cfg_params) <= 3
+        else {k: v for k, v in config_kwargs.items() if k in valid_cfg_params}
+    )
+    training_args = DPOConfig(**filtered_cfg_kwargs)
+
+    valid_trainer_params, trainer_var_kw = _accepted_params(DPOTrainer)
+    trainer_kwargs: Dict[str, Any] = {
+        "model": model,
+        "args": training_args,
+        "train_dataset": dpo_dataset,
+    }
+    if "ref_model" in valid_trainer_params or trainer_var_kw:
+        trainer_kwargs["ref_model"] = None
+    if "beta" in valid_trainer_params and "beta" not in filtered_cfg_kwargs:
+        trainer_kwargs["beta"] = beta
+    if "max_length" in valid_trainer_params and "max_length" not in filtered_cfg_kwargs:
+        trainer_kwargs["max_length"] = 2048
+    if "max_prompt_length" in valid_trainer_params and "max_prompt_length" not in filtered_cfg_kwargs:
+        trainer_kwargs["max_prompt_length"] = 1024
+    if "processing_class" in valid_trainer_params:
+        trainer_kwargs["processing_class"] = tokenizer
+    else:
+        trainer_kwargs["tokenizer"] = tokenizer
+
+    trainer = DPOTrainer(**trainer_kwargs)
+
+    FastLanguageModel.for_training(model)
+    if _has_trainer_checkpoints(output_dir):
+        print(f"[*] Resuming DPO from existing checkpoint in {output_dir}...")
+        trainer.train(resume_from_checkpoint=True)
+    else:
+        trainer.train()
+    print("[+] DPO training complete!")
+    return trainer
+
+
+def _normalize_sft_columns(ds):
+    """Align SFT dataset schema to `['messages']` so datasets with/without `id` concatenate cleanly."""
+    if hasattr(ds, "column_names") and "messages" in ds.column_names:
+        extra_cols = [c for c in ds.column_names if c != "messages"]
+        if extra_cols:
+            if hasattr(ds, "select_columns"):
+                return ds.select_columns(["messages"])
+            if hasattr(ds, "remove_columns"):
+                return ds.remove_columns(extra_cols)
+    return ds
+
+
+def _validate_message_list(msgs: Any, line_no: int, field_name: str) -> None:
+    if not isinstance(msgs, list) or not msgs:
+        raise ValueError(f"Line {line_no}: '{field_name}' must be a non-empty list of message dicts")
+    for idx, msg in enumerate(msgs):
+        if not isinstance(msg, dict) or not isinstance(msg.get("role"), str) or not isinstance(msg.get("content"), str):
+            raise ValueError(f"Line {line_no}: '{field_name}[{idx}]' must have string 'role' and 'content'")
+
+
+def validate_sft_jsonl(path: Path) -> Dict[str, Any]:
+    """Validate a ChatML SFT JSONL file (`messages` list of role/content dicts)."""
+    if not path.is_file():
+        raise FileNotFoundError(f"SFT JSONL file not found: {path}")
+
+    count = 0
+    seen_columns = set()
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            row = json.loads(stripped)
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{line_no}: row must be a JSON object")
+            seen_columns.update(row.keys())
+            _validate_message_list(row.get("messages"), line_no, "messages")
+            roles = {m["role"] for m in row["messages"]}
+            if "user" not in roles or "assistant" not in roles:
+                raise ValueError(f"{path}:{line_no}: 'messages' must include both 'user' and 'assistant' roles")
+            count += 1
+
+    if count == 0:
+        raise ValueError(f"SFT JSONL file is empty: {path}")
+    return {"path": str(path), "count": count, "columns": sorted(seen_columns)}
+
+
+def validate_dpo_jsonl(path: Path) -> Dict[str, Any]:
+    """Validate a TRL conversational preference DPO JSONL file (`prompt`/`chosen`/`rejected`)."""
+    if not path.is_file():
+        raise FileNotFoundError(f"DPO JSONL file not found: {path}")
+
+    count = 0
+    with path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            row = json.loads(stripped)
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{line_no}: row must be a JSON object")
+            _validate_message_list(row.get("prompt"), line_no, "prompt")
+            _validate_message_list(row.get("chosen"), line_no, "chosen")
+            _validate_message_list(row.get("rejected"), line_no, "rejected")
+
+            chosen_txt = row["chosen"][0]["content"]
+            rejected_txt = row["rejected"][0]["content"]
+            if not chosen_txt.strip() or chosen_txt == rejected_txt:
+                raise ValueError(f"{path}:{line_no}: 'chosen' and 'rejected' must be non-empty and distinct")
+            count += 1
+
+    if count == 0:
+        raise ValueError(f"DPO JSONL file is empty: {path}")
+    return {"path": str(path), "count": count}
+
+
+def run_dry_run(args: argparse.Namespace, dataset_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Validate datasets/schemas, exercise GRPO rewards, and print Colab GPU plan without GPU/Unsloth imports."""
+    resolved_base_sft = dataset_path or (Path(__file__).parent / "dataset" / "tsugi_train.jsonl")
+    summary: Dict[str, Any] = {
+        "mode": args.mode,
+        "base_sft": None,
+        "extra_sft": [],
+        "dpo": None,
+        "grpo_rewards": {},
+    }
+
+    print(f"\n{'='*60}")
+    print(f"[*] tsugi Dry-Run Validation (mode={args.mode})")
+    print(f"{'='*60}\n")
+
+    if args.mode in ("sft", "grpo", "all"):
+        if resolved_base_sft.is_file():
+            base_info = validate_sft_jsonl(resolved_base_sft)
+            summary["base_sft"] = base_info
+            print(f"[+] Validated base SFT JSONL: {base_info['path']} ({base_info['count']} rows)")
+        else:
+            summary["base_sft"] = {"path": str(resolved_base_sft), "exists": False, "count": 0}
+            print(
+                f"[!] Base SFT JSONL not present at {resolved_base_sft} "
+                f"(will auto-generate {args.dataset_examples} rows on GPU training run)."
+            )
+
+    for extra_raw in getattr(args, "extra_sft_jsonl", []) or []:
+        extra_info = validate_sft_jsonl(Path(extra_raw))
+        summary["extra_sft"].append(extra_info)
+        print(f"[+] Validated extra SFT JSONL: {extra_info['path']} ({extra_info['count']} rows, columns={extra_info['columns']})")
+
+    if summary["extra_sft"] and summary["base_sft"] and summary["base_sft"].get("columns"):
+        base_cols = summary["base_sft"]["columns"]
+        extra_cols = [e["columns"] for e in summary["extra_sft"]]
+        if any(cols != base_cols for cols in extra_cols):
+            print(f"[*] SFT schemas differ ({base_cols} vs {extra_cols}); concatenation will normalize all parts to ['messages'].")
+
+    dpo_raw = getattr(args, "dpo_jsonl", None)
+    if args.mode == "dpo" and not dpo_raw:
+        raise ValueError("--mode dpo requires --dpo-jsonl <path>")
+    if dpo_raw:
+        dpo_info = validate_dpo_jsonl(Path(dpo_raw))
+        summary["dpo"] = dpo_info
+        print(f"[+] Validated DPO preference JSONL: {dpo_info['path']} ({dpo_info['count']} rows)")
+
+    # Exercise GRPO reward functions on representative samples
+    sample_prompt = (
+        "[REPO_STATE]\nHEAD: ATTACHED to feature/auth (abc1234)\n"
+        "ONGOING_OP: NONE\nCONFLICTS: NONE\nSTAGED: +0 ~0 -0 R0 | UNSTAGED: ~1 -0 | UNTRACKED: 0\n"
+        "USER_INTENT: Pull latest changes with rebase safely"
+    )
+    good_plan = json.dumps({
+        "root_cause": "Local uncommitted changes prevent clean pull --rebase.",
+        "risk_tier": "MUTATING_SAFE",
+        "execution_steps": [
+            {"cmd": "git stash push -u -m \"save\"", "explanation": "Stash changes"},
+            {"cmd": "git pull --rebase", "explanation": "Rebase branch"},
+            {"cmd": "git stash pop", "explanation": "Restore stash"},
+        ],
+        "rollback_cmd": "git rebase --abort",
+    })
+    bad_plan = json.dumps({
+        "root_cause": "Force pull",
+        "risk_tier": "INVALID_TIER",
+        "execution_steps": [{"cmd": "rm -rf . && git pull --rebase", "explanation": "Unsafe"}],
+        "rollback_cmd": "git status",
+    })
+    gt_plan = good_plan
+
+    merge_prompt = (
+        "FILE: calc.py\nBASE_ANCESTOR:\n```\nreturn a + b\n```\n"
+        "OURS (HEAD):\n```\nreturn int(a) + int(b)\n```\n"
+        "THEIRS (incoming):\n```\nreturn a + b  # sum\n```\n"
+        "Return strict JSON with `rationale`, `resolved_code`, and `confidence`."
+    )
+    good_merge = json.dumps({"rationale": "Merged both", "resolved_code": "return int(a) + int(b)  # sum", "confidence": 0.95})
+    bad_merge = json.dumps({"rationale": "Conflict", "resolved_code": "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> incoming", "confidence": 0.2})
+
+    r_json = reward_valid_json([good_plan, "{bad"])
+    r_schema = reward_schema_conformance([sample_prompt, sample_prompt], [good_plan, "{}"])
+    r_tier = reward_risk_tier_enum([sample_prompt, sample_prompt], [good_plan, bad_plan])
+    r_tier_acc = reward_risk_tier_accuracy([sample_prompt, sample_prompt], [good_plan, bad_plan], ground_truth=[gt_plan, gt_plan])
+    r_safety = reward_git_command_safety([sample_prompt, sample_prompt], [good_plan, bad_plan])
+    r_ctx = reward_state_context_alignment([sample_prompt, sample_prompt], [good_plan, bad_plan])
+    r_func = reward_functional_action_alignment([sample_prompt, sample_prompt], [good_plan, bad_plan], ground_truth=[gt_plan, gt_plan])
+    r_merge = reward_git_command_safety([merge_prompt, merge_prompt], [good_merge, bad_merge], task_type=["merge_synthesis", "merge_synthesis"])
+
+    summary["grpo_rewards"] = {
+        "valid_json": r_json,
+        "schema_conformance": r_schema,
+        "risk_tier_enum": r_tier,
+        "risk_tier_accuracy": r_tier_acc,
+        "git_command_safety": r_safety,
+        "state_context_alignment": r_ctx,
+        "functional_action_alignment": r_func,
+        "merge_safety": r_merge,
+    }
+    print(f"[+] Exercised GRPO reward functions cleanly: {summary['grpo_rewards']}")
+
+    extra_flags = " ".join(f"--extra-sft-jsonl {p}" for p in (getattr(args, "extra_sft_jsonl", []) or []))
+    extra_part = f" {extra_flags}" if extra_flags else " --extra-sft-jsonl training/dataset/tsugi_oss_sft.jsonl"
+    dpo_part = dpo_raw or "training/dataset/tsugi_oss_dpo.jsonl"
+    print("\n[*] Colab GPU Execution Plan:")
+    print(f"    1. Stage 1 SFT:  python training/train_unsloth.py --mode sft{extra_part} --sft-epochs {args.sft_epochs} --no-export-gguf")
+    print(f"    2. Optional DPO: python training/train_unsloth.py --mode dpo --resume-lora /content/drive/MyDrive/tsugi/checkpoints/sft_lora --dpo-jsonl {dpo_part} --dpo-epochs {args.dpo_epochs} --dpo-beta {args.dpo_beta} --no-export-gguf")
+    print(f"    3. Stage 2 GRPO: python training/train_unsloth.py --mode grpo --resume-lora /content/drive/MyDrive/tsugi/checkpoints/sft_lora --grpo-steps {args.grpo_steps} --no-export-gguf")
+    print("    4. GGUF Export:  python training/train_unsloth.py --mode export --resume-lora /content/drive/MyDrive/tsugi/checkpoints/tsugi_qwen_lora --export-quant both")
+    print("    5. Gate Eval:    python training/eval_bench.py --all-tasks --ood-eval --sandbox --gate --gguf-path /content/drive/MyDrive/tsugi/models/tsugi-1.5b-q8_0.gguf")
+    print("[+] Dry-run validation PASSED.")
+    return summary
+
+
 def _sha256_file(path: Path) -> str:
     """Compute lowercase hexadecimal SHA-256 digest of a file."""
     hasher = hashlib.sha256()
@@ -1410,9 +1685,38 @@ def main():
     parser = argparse.ArgumentParser(description="tsugi SLM Fine-Tuning Pipeline")
     parser.add_argument(
         "--mode",
-        choices=["sft", "grpo", "all", "export"],
+        choices=["sft", "dpo", "grpo", "all", "export"],
         default="all",
-        help="Training mode: 'sft' (supervised), 'grpo' (reinforcement), 'all' (sft + grpo), or 'export' (GGUF export only)",
+        help="Training mode: 'sft' (supervised), 'dpo' (preference), 'grpo' (reinforcement), 'all' (sft + grpo), or 'export' (GGUF export only)",
+    )
+    parser.add_argument(
+        "--extra-sft-jsonl",
+        action="append",
+        default=[],
+        help="Additional ChatML SFT JSONL file(s) to concatenate with main training dataset (repeatable)",
+    )
+    parser.add_argument(
+        "--dpo-jsonl",
+        type=str,
+        default=None,
+        help="Path to TRL conversational DPO JSONL dataset (required for --mode dpo)",
+    )
+    parser.add_argument(
+        "--dpo-epochs",
+        type=int,
+        default=1,
+        help="Number of training epochs for DPO stage (default: 1)",
+    )
+    parser.add_argument(
+        "--dpo-beta",
+        type=float,
+        default=0.1,
+        help="KL penalty beta for DPO stage (default: 0.1)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate dataset paths/schemas, exercise GRPO rewards, and print Colab GPU plan without GPU imports",
     )
     parser.add_argument(
         "--resume-lora",
@@ -1469,11 +1773,22 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.dry_run:
+        try:
+            run_dry_run(args)
+        except Exception as exc:
+            print(f"[!] Dry-run validation failed: {exc}")
+            sys.exit(1)
+        return
+
+    if args.mode == "dpo" and not args.dpo_jsonl:
+        parser.error("--mode dpo requires --dpo-jsonl <path>")
+
     # 1. Dependency imports
     try:
         from unsloth import FastLanguageModel
         from unsloth.chat_templates import get_chat_template
-        from datasets import load_dataset
+        from datasets import concatenate_datasets, load_dataset
     except ImportError:
         print("[!] Required libraries not installed.")
         print('    Install with: pip install "unsloth[colab-new] @ git+https://github.com/unslothai/unsloth.git"')
@@ -1494,14 +1809,34 @@ def main():
     models_dir.mkdir(parents=True, exist_ok=True)
 
     # 3. Dataset Generation & Loading
-    dataset_path = Path(__file__).parent / "dataset" / "tsugi_train.jsonl"
-    if not dataset_path.exists():
-        print(f"[*] Dataset not found at {dataset_path}. Generating {args.dataset_examples} examples...")
-        from synthetic_generator import build_chatml_dataset
-        build_chatml_dataset(dataset_path, total_examples=args.dataset_examples)
+    dataset = None
+    if args.mode in ["sft", "grpo", "all"]:
+        dataset_path = Path(__file__).parent / "dataset" / "tsugi_train.jsonl"
+        if not dataset_path.exists():
+            print(f"[*] Dataset not found at {dataset_path}. Generating {args.dataset_examples} examples...")
+            from synthetic_generator import build_chatml_dataset
+            build_chatml_dataset(dataset_path, total_examples=args.dataset_examples)
 
-    print(f"[*] Loading dataset from {dataset_path}...")
-    dataset = load_dataset("json", data_files=str(dataset_path), split="train")
+        print(f"[*] Loading dataset from {dataset_path}...")
+        dataset = load_dataset("json", data_files=str(dataset_path), split="train")
+
+        if args.mode in ["sft", "all"] and args.extra_sft_jsonl:
+            extra_parts = []
+            for extra_raw in args.extra_sft_jsonl:
+                extra_path = Path(extra_raw)
+                validate_sft_jsonl(extra_path)
+                print(f"[*] Loading extra SFT dataset from {extra_path}...")
+                extra_parts.append(load_dataset("json", data_files=str(extra_path), split="train"))
+            normalized_parts = [_normalize_sft_columns(part) for part in [dataset, *extra_parts]]
+            dataset = concatenate_datasets(normalized_parts).shuffle(seed=3407)
+            print(f"[+] Combined SFT dataset size after schema alignment, concatenation & shuffle: {len(dataset)} rows")
+
+    dpo_dataset = None
+    if args.mode == "dpo":
+        dpo_path = Path(args.dpo_jsonl)
+        validate_dpo_jsonl(dpo_path)
+        print(f"[*] Loading DPO preference dataset from {dpo_path}...")
+        dpo_dataset = load_dataset("json", data_files=str(dpo_path), split="train")
 
     # 4. Model & LoRA Initialization (or Resume from Existing LoRA Adapter)
     max_seq_length = 2048
@@ -1560,6 +1895,21 @@ def main():
         print(f"[*] Saving standalone Stage 1 SFT LoRA adapter to {sft_lora_path}...")
         model.save_pretrained(str(sft_lora_path))
         tokenizer.save_pretrained(str(sft_lora_path))
+
+    if args.mode == "dpo":
+        dpo_output = checkpoints_dir / "dpo"
+        train_dpo(
+            model,
+            tokenizer,
+            dpo_dataset,
+            dpo_output,
+            epochs=args.dpo_epochs,
+            beta=args.dpo_beta,
+        )
+        dpo_lora_path = checkpoints_dir / "dpo_lora"
+        print(f"[*] Saving standalone DPO LoRA adapter to {dpo_lora_path}...")
+        model.save_pretrained(str(dpo_lora_path))
+        tokenizer.save_pretrained(str(dpo_lora_path))
 
     if args.mode in ["grpo", "all"]:
         grpo_output = checkpoints_dir / "grpo"
