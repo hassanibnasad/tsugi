@@ -24,10 +24,11 @@ pub struct ReplSession {
     repo_path: PathBuf,
     engine: TsugiEngine,
     turns: VecDeque<SessionTurn>,
+    allow_edit: bool,
 }
 
 impl ReplSession {
-    pub fn new(repo_path: PathBuf, engine: TsugiEngine) -> Self {
+    pub fn new(repo_path: PathBuf, engine: TsugiEngine, allow_edit: bool) -> Self {
         let esc = tsugi_core::inference_router::describe_escalation_status(engine.config());
         if esc.configured
             && let (Some(base), Some(proto)) = (esc.base_url, esc.protocol)
@@ -79,6 +80,7 @@ impl ReplSession {
             repo_path,
             engine,
             turns,
+            allow_edit,
         }
     }
 
@@ -203,9 +205,46 @@ impl ReplSession {
             if query.starts_with("explain") {
                 let target = query.trim_start_matches("explain").trim();
                 let state = self.engine.probe(&self.repo_path).ok();
-                match self.engine.explain_command(target, state.as_ref()) {
-                    Ok(explanation) => println!("\n  {} {}\n", "💡".cyan(), explanation),
+                println!("\n  {} Command Explanation:\n", "💡".cyan().bold());
+                print!("  ");
+                let _ = io::stdout().flush();
+                let mut on_delta = |chunk: &str| {
+                    print!("{chunk}");
+                    let _ = io::stdout().flush();
+                };
+                match self
+                    .engine
+                    .explain_command_streaming(target, state.as_ref(), &mut on_delta)
+                {
+                    Ok(_) => println!("\n"),
                     Err(e) => eprintln!("\n  {} {}\n", "✖".red().bold(), e),
+                }
+                continue;
+            }
+
+            // Handle permissioned non-Git edit/test command (`edit <request>` or `/edit <request>`)
+            let lower_query = query.to_ascii_lowercase();
+            if lower_query == "edit" || lower_query == "/edit" {
+                println!(
+                    "  {} Usage: edit <request> (or /edit <request>)",
+                    "ℹ".cyan()
+                );
+                continue;
+            }
+            if lower_query.starts_with("edit ") || lower_query.starts_with("/edit ") {
+                let req = query
+                    .split_once(' ')
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                if req.is_empty() {
+                    println!(
+                        "  {} Usage: edit <request> (or /edit <request>)",
+                        "ℹ".cyan()
+                    );
+                    continue;
+                }
+                if let Err(e) = self.handle_turn_with_edit(req, true) {
+                    eprintln!("\n  {} {}\n", "✖".red().bold(), e);
                 }
                 continue;
             }
@@ -220,6 +259,11 @@ impl ReplSession {
     }
 
     fn handle_turn(&mut self, query: &str) -> Result<()> {
+        let allow_file_edits = self.allow_edit || self.engine.config().allow_escalated_file_edits;
+        self.handle_turn_with_edit(query, allow_file_edits)
+    }
+
+    fn handle_turn_with_edit(&mut self, query: &str, allow_file_edits: bool) -> Result<()> {
         let history: Vec<SessionTurn> = self.turns.iter().cloned().collect();
         let mut adapter = TerminalAdapter::new(true);
         let outcome = workflow::run_fix_turn(
@@ -235,6 +279,7 @@ impl ReplSession {
                 offer_lazy_setup: true,
                 allow_explain_choice: true,
                 is_repl: true,
+                allow_file_edits,
             },
             &mut adapter,
         )?;
@@ -321,6 +366,7 @@ impl ReplSession {
     fn print_help(&self) {
         println!("\n  {} Interactive Co-Pilot Capabilities:", "💬".cyan().bold());
         println!("    {} Diagnose & resolve rebase, merge, or tracking issues", "• Describe problem:".bold());
+        println!("    {} Edit & test repo files via escalated model (opt-in)", "• edit <request>:  ".bold());
         println!("    {} Explain what a command does", "• explain <cmd>:   ".bold());
         println!("    {} Split uncommitted changes into atomic commits", "• split [--dry-run]:".bold());
         println!("    {} Audit active branch before opening PR", "• pr-ready:        ".bold());

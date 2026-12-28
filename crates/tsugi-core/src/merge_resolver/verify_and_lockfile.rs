@@ -9,6 +9,7 @@ pub(super) const LOCKFILE_REGEN_TIMEOUT_SECS: u64 = 30;
 pub(super) const REPAIR_MAX_FILES: usize = 20;
 pub(super) const REPAIR_MAX_FILE_BYTES: usize = 512 * 1024;
 pub(super) const REPAIR_MAX_TOOL_TURNS_PER_ITER: usize = 8;
+pub const MAX_TARGETED_VERIFICATIONS: usize = 8;
 
 pub(super) const ESCALATED_WHOLE_FILE_PROMPT: &str = r#"You are tsugi, an enterprise-grade 3-way Git merge conflict resolver.
 You receive a full conflicted file, 3-way stage blobs (:1: base, :2: ours, :3: theirs), all conflict hunks, incoming commits, and sibling conflicted files.
@@ -65,17 +66,26 @@ pub struct VerificationPlan {
     pub source: VerificationSource,
 }
 
+/// Targeted verification command scoped to a specific working directory (monorepo-aware).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationTarget {
+    pub command: String,
+    pub working_dir: std::path::PathBuf,
+    pub source: VerificationSource,
+    pub package_label: Option<String>,
+}
+
 /// Outcome of executing a repository verification command.
 #[derive(Debug, Clone)]
-pub(super) struct VerifyOutcome {
-    pub(super) passed: bool,
-    pub(super) exit_code: Option<i32>,
-    pub(super) stdout: String,
-    pub(super) stderr: String,
+pub struct VerifyOutcome {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 impl VerifyOutcome {
-    pub(super) fn combined_output_tail(&self, max_chars: usize) -> String {
+    pub fn combined_output_tail(&self, max_chars: usize) -> String {
         let mut combined = String::new();
         if !self.stderr.trim().is_empty() {
             combined.push_str("STDERR:\n");
@@ -99,6 +109,79 @@ impl VerifyOutcome {
         let tail: String = combined.chars().skip(skip).collect();
         format!("... (earlier output truncated)\n{tail}")
     }
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn canonicalize_clean(path: &Path) -> Option<std::path::PathBuf> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|p| strip_windows_verbatim_prefix(&p))
+}
+
+fn find_venv_pytest(base_dir: &Path) -> Option<std::path::PathBuf> {
+    let win_venv = base_dir.join(".venv").join("Scripts").join("pytest.exe");
+    let unix_venv = base_dir.join(".venv").join("bin").join("pytest");
+    if cfg!(windows) {
+        if win_venv.is_file() {
+            Some(win_venv)
+        } else if unix_venv.is_file() {
+            Some(unix_venv)
+        } else {
+            None
+        }
+    } else if unix_venv.is_file() {
+        Some(unix_venv)
+    } else if win_venv.is_file() {
+        Some(win_venv)
+    } else {
+        None
+    }
+}
+
+fn detect_pyproject_verify_cmd(manifest_dir: &Path, repo_path: &Path) -> String {
+    let win_local = manifest_dir.join(".venv").join("Scripts").join("pytest.exe");
+    let unix_local = manifest_dir.join(".venv").join("bin").join("pytest");
+    if cfg!(windows) {
+        if win_local.is_file() {
+            return ".venv/Scripts/pytest.exe".to_string();
+        }
+        if unix_local.is_file() {
+            return ".venv/bin/pytest".to_string();
+        }
+    } else {
+        if unix_local.is_file() {
+            return ".venv/bin/pytest".to_string();
+        }
+        if win_local.is_file() {
+            return ".venv/Scripts/pytest.exe".to_string();
+        }
+    }
+
+    let same_dir = manifest_dir == repo_path
+        || matches!(
+            (canonicalize_clean(manifest_dir), canonicalize_clean(repo_path)),
+            (Some(a), Some(b)) if a == b
+        );
+    if !same_dir && let Some(root_pytest) = find_venv_pytest(repo_path) {
+        let resolved = canonicalize_clean(&root_pytest).unwrap_or(root_pytest);
+        let rendered = resolved.to_string_lossy();
+        if rendered.chars().any(char::is_whitespace) {
+            return format!("\"{rendered}\"");
+        }
+        return rendered.into_owned();
+    }
+
+    "pytest".to_string()
 }
 
 /// Detect the repository-wide verification command from explicit config or project manifests.
@@ -135,23 +218,7 @@ pub fn detect_repo_verification(repo_path: &Path, config: &TsugiConfig) -> Optio
     }
 
     if repo_path.join("pyproject.toml").is_file() {
-        let win_venv = repo_path.join(".venv").join("Scripts").join("pytest.exe");
-        let unix_venv = repo_path.join(".venv").join("bin").join("pytest");
-        let cmd = if cfg!(windows) {
-            if win_venv.is_file() {
-                ".venv/Scripts/pytest.exe".to_string()
-            } else if unix_venv.is_file() {
-                ".venv/bin/pytest".to_string()
-            } else {
-                "pytest".to_string()
-            }
-        } else if unix_venv.is_file() {
-            ".venv/bin/pytest".to_string()
-        } else if win_venv.is_file() {
-            ".venv/Scripts/pytest.exe".to_string()
-        } else {
-            "pytest".to_string()
-        };
+        let cmd = detect_pyproject_verify_cmd(repo_path, repo_path);
         return Some(VerificationPlan {
             command: cmd,
             source: VerificationSource::PyprojectToml,
@@ -166,6 +233,429 @@ pub fn detect_repo_verification(repo_path: &Path, config: &TsugiConfig) -> Optio
     }
 
     None
+}
+
+#[derive(Debug, Default)]
+struct CargoManifestInfo {
+    has_workspace: bool,
+    package_name: Option<String>,
+}
+
+fn strip_toml_line_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_quoted_string(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
+fn parse_cargo_manifest_info_str(content: &str) -> CargoManifestInfo {
+    let mut info = CargoManifestInfo::default();
+    let mut current_section = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_line_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") && line.ends_with("]]") {
+            current_section = "__array__".to_string();
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = &line[1..line.len() - 1];
+            current_section = inner
+                .split('.')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(".");
+            if current_section == "workspace" || current_section.starts_with("workspace.") {
+                info.has_workspace = true;
+            }
+            continue;
+        }
+
+        if current_section == "package"
+            && let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == "name"
+            && let Some(pkg) = parse_toml_quoted_string(rhs)
+            && !pkg.is_empty()
+            && pkg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            info.package_name = Some(pkg);
+        }
+    }
+
+    info
+}
+
+fn parse_cargo_manifest_info(cargo_toml_path: &Path) -> Option<CargoManifestInfo> {
+    let raw = std::fs::read_to_string(cargo_toml_path).ok()?;
+    Some(parse_cargo_manifest_info_str(&raw))
+}
+
+enum MatchedManifest {
+    CargoToml,
+    PackageJson(String),
+    PyprojectToml(String),
+    GoMod,
+}
+
+fn detect_manifest_in_dir(dir: &Path, repo_path: &Path) -> Option<MatchedManifest> {
+    if dir.join("Cargo.toml").is_file() {
+        return Some(MatchedManifest::CargoToml);
+    }
+    let pkg_json_path = dir.join("package.json");
+    if pkg_json_path.is_file()
+        && let Some(cmd) = detect_package_json_verify_cmd(dir, &pkg_json_path)
+    {
+        return Some(MatchedManifest::PackageJson(cmd));
+    }
+    if dir.join("pyproject.toml").is_file() {
+        let cmd = detect_pyproject_verify_cmd(dir, repo_path);
+        return Some(MatchedManifest::PyprojectToml(cmd));
+    }
+    if dir.join("go.mod").is_file() {
+        return Some(MatchedManifest::GoMod);
+    }
+    None
+}
+
+fn relative_package_label(repo_path: &Path, manifest_dir: &Path) -> Option<String> {
+    let rel = manifest_dir.strip_prefix(repo_path).ok().or_else(|| {
+        let cr = canonicalize_clean(repo_path)?;
+        let cd = canonicalize_clean(manifest_dir)?;
+        let _ = cd.strip_prefix(&cr).ok()?;
+        None
+    });
+    let rel_buf = match rel {
+        Some(r) => r.to_path_buf(),
+        None => {
+            let cr = canonicalize_clean(repo_path)?;
+            let cd = canonicalize_clean(manifest_dir)?;
+            cd.strip_prefix(&cr).ok()?.to_path_buf()
+        }
+    };
+    let s = rel_buf.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn root_verification_fallback(repo_path: &Path, config: &TsugiConfig) -> Vec<VerificationTarget> {
+    detect_repo_verification(repo_path, config)
+        .map(|plan| {
+            vec![VerificationTarget {
+                command: plan.command,
+                working_dir: repo_path.to_path_buf(),
+                source: plan.source,
+                package_label: None,
+            }]
+        })
+        .unwrap_or_default()
+}
+
+/// Detect targeted verification commands scoped to the packages owning `affected_paths`.
+///
+/// Preserves explicit `conflict_verify_cmd` overrides and `auto_detect_verify_cmd = false`,
+/// scopes Cargo workspace sub-crates via `cargo check -p ... --all-targets` at repo root,
+/// scopes sub-packages (`package.json`, `pyproject.toml`, `go.mod`, standalone `Cargo.toml`)
+/// to their manifest directory, deduplicates by `(working_dir, command)`, and falls back to
+/// `detect_repo_verification` when zero or more than `MAX_TARGETED_VERIFICATIONS` match.
+pub fn detect_targeted_verifications(
+    repo_path: &Path,
+    affected_paths: &[String],
+    config: &TsugiConfig,
+) -> Vec<VerificationTarget> {
+    if let Some(ref explicit) = config.conflict_verify_cmd {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return vec![VerificationTarget {
+                command: trimmed.to_string(),
+                working_dir: repo_path.to_path_buf(),
+                source: VerificationSource::ExplicitConfig,
+                package_label: None,
+            }];
+        }
+    }
+
+    if !config.auto_detect_verify_cmd {
+        return Vec::new();
+    }
+
+    if affected_paths.is_empty() {
+        return root_verification_fallback(repo_path, config);
+    }
+
+    let canon_root = canonicalize_clean(repo_path);
+    let root_cargo_path = repo_path.join("Cargo.toml");
+    let root_cargo_info = if root_cargo_path.is_file() {
+        parse_cargo_manifest_info(&root_cargo_path)
+    } else {
+        None
+    };
+    let root_is_workspace = root_cargo_info.as_ref().is_some_and(|i| i.has_workspace);
+
+    let mut root_cargo_touched = false;
+    let mut hybrid_root_pkg_touched: Option<String> = None;
+    let mut cargo_workspace_pkgs: BTreeSet<String> = BTreeSet::new();
+    let mut cargo_workspace_unscoped = false;
+    let mut targets: Vec<VerificationTarget> = Vec::new();
+    let mut matched_any = false;
+
+    for raw_rel in affected_paths {
+        let rel_norm = raw_rel.trim().replace('\\', "/");
+        if rel_norm.is_empty()
+            || rel_norm.contains('\0')
+            || rel_norm.starts_with('/')
+            || (rel_norm.len() >= 2
+                && rel_norm.as_bytes()[0].is_ascii_alphabetic()
+                && rel_norm.as_bytes()[1] == b':')
+        {
+            continue;
+        }
+
+        let mut clean_rel = std::path::PathBuf::new();
+        let mut skip_path = false;
+        for seg in rel_norm.split('/') {
+            if seg.is_empty() || seg == ".." {
+                skip_path = true;
+                break;
+            }
+            if seg == "." {
+                continue;
+            }
+            if seg.eq_ignore_ascii_case(".git") || seg == "node_modules" || seg == "target" {
+                skip_path = true;
+                break;
+            }
+            clean_rel.push(seg);
+        }
+        if skip_path || clean_rel.as_os_str().is_empty() {
+            continue;
+        }
+        if guardrail::validate_repo_relative_read_path(repo_path, &rel_norm).is_err() {
+            continue;
+        }
+
+        if clean_rel == Path::new("Cargo.toml") {
+            root_cargo_touched = true;
+        }
+
+        let full_path = repo_path.join(&clean_rel);
+        let mut cur = full_path.parent();
+        while let Some(dir) = cur {
+            let dir_canon = canonicalize_clean(dir);
+            if let (Some(cr), Some(cd)) = (&canon_root, &dir_canon)
+                && !cd.starts_with(cr)
+            {
+                break;
+            }
+            let at_root = dir == repo_path
+                || matches!((&canon_root, &dir_canon), (Some(cr), Some(cd)) if cd == cr);
+
+            if let Some(matched) = detect_manifest_in_dir(dir, repo_path) {
+                matched_any = true;
+                match matched {
+                    MatchedManifest::CargoToml => {
+                        if at_root {
+                            if root_is_workspace {
+                                if !root_cargo_touched
+                                    && let Some(ref info) = root_cargo_info
+                                    && let Some(ref root_pkg) = info.package_name
+                                {
+                                    hybrid_root_pkg_touched = Some(root_pkg.clone());
+                                } else {
+                                    cargo_workspace_unscoped = true;
+                                }
+                            } else {
+                                targets.push(VerificationTarget {
+                                    command: "cargo check --all-targets".to_string(),
+                                    working_dir: repo_path.to_path_buf(),
+                                    source: VerificationSource::CargoToml,
+                                    package_label: None,
+                                });
+                            }
+                        } else if root_is_workspace {
+                            if let Some(pkg) = parse_cargo_manifest_info(&dir.join("Cargo.toml"))
+                                .and_then(|i| i.package_name)
+                            {
+                                cargo_workspace_pkgs.insert(pkg);
+                            } else {
+                                cargo_workspace_unscoped = true;
+                            }
+                        } else {
+                            targets.push(VerificationTarget {
+                                command: "cargo check --all-targets".to_string(),
+                                working_dir: dir.to_path_buf(),
+                                source: VerificationSource::CargoToml,
+                                package_label: relative_package_label(repo_path, dir),
+                            });
+                        }
+                    }
+                    MatchedManifest::PackageJson(cmd) => {
+                        targets.push(VerificationTarget {
+                            command: cmd,
+                            working_dir: dir.to_path_buf(),
+                            source: VerificationSource::PackageJson,
+                            package_label: if at_root {
+                                None
+                            } else {
+                                relative_package_label(repo_path, dir)
+                            },
+                        });
+                    }
+                    MatchedManifest::PyprojectToml(cmd) => {
+                        targets.push(VerificationTarget {
+                            command: cmd,
+                            working_dir: dir.to_path_buf(),
+                            source: VerificationSource::PyprojectToml,
+                            package_label: if at_root {
+                                None
+                            } else {
+                                relative_package_label(repo_path, dir)
+                            },
+                        });
+                    }
+                    MatchedManifest::GoMod => {
+                        targets.push(VerificationTarget {
+                            command: "go test ./...".to_string(),
+                            working_dir: dir.to_path_buf(),
+                            source: VerificationSource::GoMod,
+                            package_label: if at_root {
+                                None
+                            } else {
+                                relative_package_label(repo_path, dir)
+                            },
+                        });
+                    }
+                }
+                break;
+            }
+
+            if at_root {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    if root_is_workspace {
+        if let Some(root_pkg) = hybrid_root_pkg_touched {
+            if !root_cargo_touched && !cargo_workspace_unscoped && !cargo_workspace_pkgs.is_empty()
+            {
+                cargo_workspace_pkgs.insert(root_pkg);
+            } else {
+                cargo_workspace_unscoped = true;
+            }
+        }
+        if root_cargo_touched || cargo_workspace_unscoped {
+            targets.push(VerificationTarget {
+                command: "cargo check --all-targets".to_string(),
+                working_dir: repo_path.to_path_buf(),
+                source: VerificationSource::CargoToml,
+                package_label: None,
+            });
+        } else if !cargo_workspace_pkgs.is_empty() {
+            let pkgs: Vec<String> = cargo_workspace_pkgs.into_iter().collect();
+            let p_flags = pkgs
+                .iter()
+                .map(|p| format!("-p {p}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            targets.push(VerificationTarget {
+                command: format!("cargo check {p_flags} --all-targets"),
+                working_dir: repo_path.to_path_buf(),
+                source: VerificationSource::CargoToml,
+                package_label: Some(pkgs.join(", ")),
+            });
+        }
+    }
+
+    if !matched_any || targets.is_empty() {
+        return root_verification_fallback(repo_path, config);
+    }
+
+    // Deterministic sort & deduplication by (canonical working_dir, command)
+    targets.sort_by(|a, b| {
+        let a_dir = canonicalize_clean(&a.working_dir).unwrap_or_else(|| a.working_dir.clone());
+        let b_dir = canonicalize_clean(&b.working_dir).unwrap_or_else(|| b.working_dir.clone());
+        a_dir.cmp(&b_dir).then_with(|| a.command.cmp(&b.command))
+    });
+
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(targets.len());
+    for target in targets {
+        let key_dir =
+            canonicalize_clean(&target.working_dir).unwrap_or_else(|| target.working_dir.clone());
+        if seen.insert((key_dir, target.command.clone())) {
+            deduped.push(target);
+        }
+    }
+
+    if deduped.is_empty() || deduped.len() > MAX_TARGETED_VERIFICATIONS {
+        return root_verification_fallback(repo_path, config);
+    }
+
+    deduped
+}
+
+/// Format a single `VerificationTarget` with its optional package label.
+pub fn format_verification_target_label(target: &VerificationTarget) -> String {
+    match target.package_label {
+        Some(ref label) => format!("[{label}] {}", target.command),
+        None => target.command.clone(),
+    }
+}
+
+/// Format a list of `VerificationTarget`s into a compact human-readable summary string.
+pub fn format_verification_targets_summary(targets: &[VerificationTarget]) -> String {
+    targets
+        .iter()
+        .map(format_verification_target_label)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 pub(super) fn detect_package_json_verify_cmd(repo_path: &Path, pkg_json_path: &Path) -> Option<String> {
@@ -378,6 +868,84 @@ pub(super) fn run_verification_command(repo_path: &Path, cmd: &str) -> Result<Ve
         stdout: all_stdout,
         stderr: all_stderr,
     })
+}
+
+/// Execute targeted verification commands sequentially in their scoped `working_dir`,
+/// short-circuiting on the first failed target with label + output context.
+pub fn run_verification_targets(
+    targets: &[VerificationTarget],
+) -> Result<(bool, String, VerifyOutcome), TsugiError> {
+    if targets.is_empty() {
+        return Ok((
+            true,
+            String::new(),
+            VerifyOutcome {
+                passed: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ));
+    }
+
+    let summary = format_verification_targets_summary(targets);
+    let mut agg_stdout = String::new();
+    let mut agg_stderr = String::new();
+
+    for target in targets {
+        let label = format_verification_target_label(target);
+        let outcome = run_verification_command(&target.working_dir, &target.command)?;
+        if !outcome.passed {
+            let mut fail_stderr = format!(
+                "[Verification failed: {label} (cwd: {})]",
+                target.working_dir.display()
+            );
+            if !outcome.stderr.trim().is_empty() {
+                fail_stderr.push('\n');
+                fail_stderr.push_str(outcome.stderr.trim());
+            }
+            return Ok((
+                false,
+                label,
+                VerifyOutcome {
+                    passed: false,
+                    exit_code: outcome.exit_code,
+                    stdout: outcome.stdout,
+                    stderr: fail_stderr,
+                },
+            ));
+        }
+
+        if !outcome.stdout.trim().is_empty() {
+            if !agg_stdout.is_empty() {
+                agg_stdout.push('\n');
+            }
+            if targets.len() > 1 {
+                agg_stdout.push_str(&format!("[{label}]\n"));
+            }
+            agg_stdout.push_str(outcome.stdout.trim());
+        }
+        if !outcome.stderr.trim().is_empty() {
+            if !agg_stderr.is_empty() {
+                agg_stderr.push('\n');
+            }
+            if targets.len() > 1 {
+                agg_stderr.push_str(&format!("[{label}]\n"));
+            }
+            agg_stderr.push_str(outcome.stderr.trim());
+        }
+    }
+
+    Ok((
+        true,
+        summary,
+        VerifyOutcome {
+            passed: true,
+            exit_code: Some(0),
+            stdout: agg_stdout,
+            stderr: agg_stderr,
+        },
+    ))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

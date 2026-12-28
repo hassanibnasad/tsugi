@@ -65,14 +65,17 @@ pub use batch_tx::{
     BatchTransactionOutcome, apply_verify_and_repair_batch, resolve_and_verify_batch,
     run_batch_conflict_transaction,
 };
+pub(crate) use batch_tx::{EDIT_REPAIR_MAX_TOOL_TURNS, execute_repair_tool_action};
 pub use deterministic::try_resolve_file_deterministically;
 pub use synthesis::{
     apply_resolved_file, format_conflict_diff_preview, synthesize_batch_conflicts,
     synthesize_conflict_resolution,
 };
 pub use verify_and_lockfile::{
-    BatchMergeResult, BatchSynthesisPlan, LockfileOutcome, VerificationPlan,
-    VerificationSource, detect_repo_verification,
+    BatchMergeResult, BatchSynthesisPlan, LockfileOutcome, MAX_TARGETED_VERIFICATIONS,
+    VerificationPlan, VerificationSource, VerificationTarget, VerifyOutcome,
+    detect_repo_verification, detect_targeted_verifications, format_verification_target_label,
+    format_verification_targets_summary, run_verification_targets,
 };
 
 #[allow(unused_imports)]

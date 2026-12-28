@@ -77,6 +77,22 @@ pub trait InferenceBackend: Send + Sync {
         crate::explain::explain_command(cmd, state, config)
     }
 
+    /// Explain a Git command behind the `InferenceBackend` seam, invoking `on_delta`
+    /// incrementally as tokens arrive (or once when falling back to buffered output).
+    fn explain_streaming(
+        &self,
+        cmd: &str,
+        state: Option<&RepoState>,
+        config: &TsugiConfig,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, TsugiError> {
+        let full = self.explain(cmd, state, config)?;
+        if !full.is_empty() {
+            on_delta(&full);
+        }
+        Ok(full)
+    }
+
     /// Generate a resolution plan given the fact sheet and user intent.
     fn generate_plan(
         &self,
@@ -357,6 +373,16 @@ impl InferenceBackend for LlamaCliBackend {
                 )
             },
         )
+    }
+
+    fn explain_streaming(
+        &self,
+        cmd: &str,
+        state: Option<&RepoState>,
+        config: &TsugiConfig,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, TsugiError> {
+        crate::explain::explain_command_streaming(cmd, state, config, on_delta)
     }
 
     fn split_changes(
@@ -975,6 +1001,22 @@ pub(crate) fn query_local_1_5b_with_messages(
     max_tokens: usize,
     config: &TsugiConfig,
 ) -> Result<(String, ModelTier), TsugiError> {
+    query_local_1_5b_with_messages_streaming(
+        chatml_prompt,
+        grammar_spec,
+        max_tokens,
+        config,
+        &mut |_| {},
+    )
+}
+
+pub(crate) fn query_local_1_5b_with_messages_streaming(
+    chatml_prompt: &str,
+    grammar_spec: Option<(&str, &str)>,
+    max_tokens: usize,
+    config: &TsugiConfig,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(String, ModelTier), TsugiError> {
     let tier = select_model_tier(config);
     info!("Selected model tier (local 1.5B): {:?}", tier);
 
@@ -983,11 +1025,12 @@ pub(crate) fn query_local_1_5b_with_messages(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
     {
-        match try_query_llama_server(
+        match try_query_llama_server_streaming(
             config.llama_server_url.as_deref(),
             chatml_prompt,
             grammar_spec.map(|(_, g)| g),
             max_tokens,
+            on_delta,
         ) {
             ServerQueryOutcome::Response(server_resp) => {
                 info!("Received inference from explicit llama-server HTTP endpoint");
@@ -1000,7 +1043,7 @@ pub(crate) fn query_local_1_5b_with_messages(
         }
     }
 
-    query_local_1_5b_with_tier(chatml_prompt, grammar_spec, max_tokens, config, tier)
+    query_local_1_5b_with_tier_streaming(chatml_prompt, grammar_spec, max_tokens, config, tier, on_delta)
 }
 
 fn query_local_1_5b_with_tier(
@@ -1009,6 +1052,24 @@ fn query_local_1_5b_with_tier(
     max_tokens: usize,
     config: &TsugiConfig,
     tier: ModelTier,
+) -> Result<(String, ModelTier), TsugiError> {
+    query_local_1_5b_with_tier_streaming(
+        chatml_prompt,
+        grammar_spec,
+        max_tokens,
+        config,
+        tier,
+        &mut |_| {},
+    )
+}
+
+fn query_local_1_5b_with_tier_streaming(
+    chatml_prompt: &str,
+    grammar_spec: Option<(&str, &str)>,
+    max_tokens: usize,
+    config: &TsugiConfig,
+    tier: ModelTier,
+    on_delta: &mut dyn FnMut(&str),
 ) -> Result<(String, ModelTier), TsugiError> {
     let has_explicit_server = config
         .llama_server_url
@@ -1026,11 +1087,12 @@ fn query_local_1_5b_with_tier(
                 None
             }
         };
-        match try_query_llama_server(
+        match try_query_llama_server_streaming(
             managed_url.as_deref(),
             chatml_prompt,
             grammar_spec.map(|(_, g)| g),
             max_tokens,
+            on_delta,
         ) {
             ServerQueryOutcome::Response(server_resp) => {
                 info!("Received inference from auto-managed llama-server daemon");
@@ -1093,6 +1155,10 @@ fn query_local_1_5b_with_tier(
         config.prompt_lookup_decoding,
         Some(config),
     )?;
+
+    if !raw.trim().is_empty() {
+        on_delta(raw.trim());
+    }
 
     Ok((raw, tier))
 }
@@ -1469,7 +1535,7 @@ fn streaming_http_client() -> Option<&'static reqwest::blocking::Client> {
         .as_ref()
 }
 
-enum ServerQueryOutcome {
+pub(crate) enum ServerQueryOutcome {
     Response(String),
     Unavailable,
     Failed(String),
@@ -1482,6 +1548,18 @@ fn try_query_llama_server(
     prompt: &str,
     grammar: Option<&str>,
     max_tokens: usize,
+) -> ServerQueryOutcome {
+    try_query_llama_server_streaming(server_url, prompt, grammar, max_tokens, &mut |_| {})
+}
+
+/// Attempt to query a configured local llama-server HTTP endpoint via SSE, invoking
+/// `on_delta` immediately as each parsed `"content"` chunk arrives (or once on JSON fallback).
+fn try_query_llama_server_streaming(
+    server_url: Option<&str>,
+    prompt: &str,
+    grammar: Option<&str>,
+    max_tokens: usize,
+    on_delta: &mut dyn FnMut(&str),
 ) -> ServerQueryOutcome {
     let Some(raw_url) = server_url else {
         return ServerQueryOutcome::Unavailable;
@@ -1538,10 +1616,20 @@ fn try_query_llama_server(
         ));
     }
 
-    read_llama_server_stream(resp)
+    read_llama_server_stream_with_cb(resp, on_delta)
 }
 
+#[allow(dead_code)]
 fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
+    read_llama_server_stream_with_cb(reader, &mut |_| {})
+}
+
+/// Read a `llama-server` SSE or non-SSE JSON completion stream, forwarding each `"content"`
+/// delta chunk immediately to `on_delta` (or once when falling back to plain JSON).
+pub(crate) fn read_llama_server_stream_with_cb<R: std::io::Read>(
+    reader: R,
+    on_delta: &mut dyn FnMut(&str),
+) -> ServerQueryOutcome {
     use std::io::BufRead;
 
     let mut buf_reader = std::io::BufReader::new(reader);
@@ -1562,7 +1650,13 @@ fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
                 if !saw_sse && trimmed.starts_with('{') {
                     raw_json_fallback.push_str(trimmed);
                     let _ = std::io::Read::read_to_string(&mut buf_reader, &mut raw_json_fallback);
-                    return parse_llama_completion_json(&raw_json_fallback);
+                    let outcome = parse_llama_completion_json(&raw_json_fallback);
+                    if let ServerQueryOutcome::Response(ref full) = outcome
+                        && !full.is_empty()
+                    {
+                        on_delta(full);
+                    }
+                    return outcome;
                 }
                 if let Some(payload) = trimmed.strip_prefix("data:") {
                     saw_sse = true;
@@ -1571,8 +1665,16 @@ fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
                         break;
                     }
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
-                        if let Some(chunk) = val.get("content").and_then(|c| c.as_str()) {
+                        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+                            return ServerQueryOutcome::Failed(format!(
+                                "llama-server stream error: {err}"
+                            ));
+                        }
+                        if let Some(chunk) = val.get("content").and_then(|c| c.as_str())
+                            && !chunk.is_empty()
+                        {
                             accumulated.push_str(chunk);
+                            on_delta(chunk);
                         }
                         if val.get("stop").and_then(|s| s.as_bool()) == Some(true) {
                             break;
@@ -1581,9 +1683,6 @@ fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
                 }
             }
             Err(e) => {
-                if !accumulated.is_empty() {
-                    break;
-                }
                 return ServerQueryOutcome::Failed(format!(
                     "Failed reading llama-server stream: {e}"
                 ));
@@ -1594,7 +1693,13 @@ fn read_llama_server_stream<R: std::io::Read>(reader: R) -> ServerQueryOutcome {
     if saw_sse && !accumulated.is_empty() {
         ServerQueryOutcome::Response(accumulated)
     } else if !raw_json_fallback.is_empty() {
-        parse_llama_completion_json(&raw_json_fallback)
+        let outcome = parse_llama_completion_json(&raw_json_fallback);
+        if let ServerQueryOutcome::Response(ref full) = outcome
+            && !full.is_empty()
+        {
+            on_delta(full);
+        }
+        outcome
     } else {
         ServerQueryOutcome::Failed("llama-server returned empty completion stream".into())
     }
@@ -1995,16 +2100,94 @@ Done!"#;
     #[test]
     fn test_read_llama_server_stream_handles_sse_and_plain_json() {
         let sse = "data: {\"content\":\"{\\\"ok\\\":\",\"stop\":false}\n\ndata: {\"content\":\"true}\",\"stop\":true}\n\n";
-        match read_llama_server_stream(sse.as_bytes()) {
+        let mut sse_chunks = Vec::new();
+        match read_llama_server_stream_with_cb(sse.as_bytes(), &mut |d| {
+            sse_chunks.push(d.to_string())
+        }) {
             ServerQueryOutcome::Response(s) => assert_eq!(s, "{\"ok\":true}"),
             _ => panic!("expected SSE response"),
         }
+        assert_eq!(sse_chunks, vec!["{\"ok\":".to_string(), "true}".to_string()]);
 
         let plain = "{\"content\":\"{\\\"ok\\\":false}\"}";
-        match read_llama_server_stream(plain.as_bytes()) {
+        let mut plain_chunks = Vec::new();
+        match read_llama_server_stream_with_cb(plain.as_bytes(), &mut |d| {
+            plain_chunks.push(d.to_string())
+        }) {
             ServerQueryOutcome::Response(s) => assert_eq!(s, "{\"ok\":false}"),
             _ => panic!("expected plain JSON response"),
         }
+        assert_eq!(plain_chunks, vec!["{\"ok\":false}".to_string()]);
+    }
+
+    #[test]
+    fn test_llama_cli_backend_explain_streaming_via_mock_llama_server_sse() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            if request_line.trim().is_empty() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(val["stream"].as_bool(), Some(true));
+
+            let sse_body = concat!(
+                "data: {\"content\":\"Streams \",\"stop\":false}\n\n",
+                "data: {\"content\":\"local \",\"stop\":false}\n\n",
+                "data: {\"content\":\"tokens.\",\"stop\":true}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            break;
+        });
+
+        let cfg = TsugiConfig {
+            llama_server_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
+        let backend = LlamaCliBackend;
+        let mut chunks = Vec::new();
+        let full = backend
+            .explain_streaming("git custom-stream --check", None, &cfg, &mut |d| {
+                chunks.push(d.to_string())
+            })
+            .expect("explain_streaming via llama-server should succeed");
+        handle.join().unwrap();
+
+        assert_eq!(
+            chunks,
+            vec![
+                "Streams ".to_string(),
+                "local ".to_string(),
+                "tokens.".to_string()
+            ]
+        );
+        assert_eq!(full, "Streams local tokens.");
     }
 
     #[test]

@@ -1568,3 +1568,526 @@ use crate::alpha;
         );
         assert!(both_changed.is_none());
     }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Milestone M5: Monorepo & Targeted Verification Tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_targeted_verifications_polyglot_monorepo_and_dedup_and_cap() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let cfg = TsugiConfig::default();
+
+        // Polyglot monorepo with NO root manifest
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("services/api/app")).unwrap();
+        std::fs::write(
+            root.join("services/api/pyproject.toml"),
+            "[project]\nname = \"api\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("services/worker")).unwrap();
+        std::fs::write(
+            root.join("services/worker/go.mod"),
+            "module example.com/worker\n",
+        )
+        .unwrap();
+        // Package with placeholder test script only -> ignored during ancestor walk
+        std::fs::create_dir_all(root.join("apps/placeholder/src")).unwrap();
+        std::fs::write(
+            root.join("apps/placeholder/package.json"),
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        )
+        .unwrap();
+
+        // Single sub-package affected -> only apps/web
+        let web_only = detect_targeted_verifications(
+            root,
+            &["apps/web/src/a.ts".to_string(), "apps/web/src/b.ts".to_string()],
+            &cfg,
+        );
+        assert_eq!(web_only.len(), 1);
+        assert_eq!(web_only[0].command, "npm run typecheck");
+        assert_eq!(web_only[0].working_dir, root.join("apps/web"));
+        assert_eq!(web_only[0].source, VerificationSource::PackageJson);
+        assert_eq!(web_only[0].package_label.as_deref(), Some("apps/web"));
+
+        // Multiple sub-packages in reversed input order -> deterministic order + dedup
+        let multi = detect_targeted_verifications(
+            root,
+            &[
+                "services/worker/main.go".to_string(),
+                "services/api/app/main.py".to_string(),
+                "apps/web/src/a.ts".to_string(),
+                "apps/web/src/b.ts".to_string(),
+            ],
+            &cfg,
+        );
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[0].package_label.as_deref(), Some("apps/web"));
+        assert_eq!(multi[0].command, "npm run typecheck");
+        assert_eq!(multi[1].package_label.as_deref(), Some("services/api"));
+        assert_eq!(multi[1].command, "pytest");
+        assert_eq!(multi[2].package_label.as_deref(), Some("services/worker"));
+        assert_eq!(multi[2].command, "go test ./...");
+
+        // Placeholder package alone -> no valid manifest matched -> empty (no root manifest)
+        let placeholder_only = detect_targeted_verifications(
+            root,
+            &["apps/placeholder/src/index.js".to_string()],
+            &cfg,
+        );
+        assert!(placeholder_only.is_empty());
+
+        // > MAX_TARGETED_VERIFICATIONS (8) falls back to root `detect_repo_verification`
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        let mut many_paths = Vec::new();
+        for i in 0..=MAX_TARGETED_VERIFICATIONS {
+            let pkg_dir = root.join(format!("pkgs/p{i:02}/src"));
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            std::fs::write(
+                root.join(format!("pkgs/p{i:02}/go.mod")),
+                format!("module example.com/p{i:02}\n"),
+            )
+            .unwrap();
+            many_paths.push(format!("pkgs/p{i:02}/src/main.go"));
+        }
+        let capped = detect_targeted_verifications(root, &many_paths, &cfg);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].working_dir, root);
+        assert_eq!(capped[0].source, VerificationSource::PackageJson);
+        assert_eq!(capped[0].command, "npm test");
+        assert_eq!(capped[0].package_label, None);
+    }
+
+    #[test]
+    fn test_targeted_verifications_cargo_workspace_scoping_and_hybrid_and_toml_sections() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let cfg = TsugiConfig::default();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
+name = "should-be-ignored"
+edition = "2021"
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("crates/alpha/src")).unwrap();
+        std::fs::write(
+            root.join("crates/alpha/Cargo.toml"),
+            r#"
+# name = "commented-out"
+[dependencies]
+serde = "1"
+[dependencies.local]
+name = "ignored-dep-name"
+
+[workspace.package]
+name = "ignored-ws-pkg"
+
+[package]
+name = "crate-alpha" # inline comment
+version = "0.1.0"
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("crates/beta/src")).unwrap();
+        std::fs::write(
+            root.join("crates/beta/Cargo.toml"),
+            "[package]\nname = 'crate_beta'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+
+        // Single sub-crate
+        let one = detect_targeted_verifications(
+            root,
+            &["crates/alpha/src/lib.rs".to_string()],
+            &cfg,
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].working_dir, root);
+        assert_eq!(one[0].command, "cargo check -p crate-alpha --all-targets");
+        assert_eq!(one[0].package_label.as_deref(), Some("crate-alpha"));
+
+        // Two sub-crates -> coalesced into one root target sorted deterministically
+        let two = detect_targeted_verifications(
+            root,
+            &[
+                "crates/beta/src/lib.rs".to_string(),
+                "crates/alpha/src/lib.rs".to_string(),
+            ],
+            &cfg,
+        );
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].working_dir, root);
+        assert_eq!(
+            two[0].command,
+            "cargo check -p crate-alpha -p crate_beta --all-targets"
+        );
+        assert_eq!(
+            two[0].package_label.as_deref(),
+            Some("crate-alpha, crate_beta")
+        );
+
+        // Touching root Cargo.toml overrides -p scoping to full `cargo check --all-targets`
+        let root_touched = detect_targeted_verifications(
+            root,
+            &[
+                "crates/alpha/src/lib.rs".to_string(),
+                "Cargo.toml".to_string(),
+            ],
+            &cfg,
+        );
+        assert_eq!(root_touched.len(), 1);
+        assert_eq!(root_touched[0].working_dir, root);
+        assert_eq!(root_touched[0].command, "cargo check --all-targets");
+        assert_eq!(root_touched[0].package_label, None);
+
+        // Hybrid [workspace] + [package] root Cargo.toml
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[package]\nname = \"root-hybrid\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        // Direct edit to hybrid root Cargo.toml -> `cargo check --all-targets`
+        let hybrid_manifest = detect_targeted_verifications(
+            root,
+            &["Cargo.toml".to_string(), "crates/alpha/src/lib.rs".to_string()],
+            &cfg,
+        );
+        assert_eq!(hybrid_manifest.len(), 1);
+        assert_eq!(hybrid_manifest[0].command, "cargo check --all-targets");
+        assert_eq!(hybrid_manifest[0].package_label, None);
+
+        // Root source + sub-crate -> includes both packages in -p list
+        let hybrid_both = detect_targeted_verifications(
+            root,
+            &["src/lib.rs".to_string(), "crates/alpha/src/lib.rs".to_string()],
+            &cfg,
+        );
+        assert_eq!(hybrid_both.len(), 1);
+        assert_eq!(
+            hybrid_both[0].command,
+            "cargo check -p crate-alpha -p root-hybrid --all-targets"
+        );
+
+        // Unparseable sub-crate Cargo.toml -> fallback to `cargo check --all-targets`
+        std::fs::create_dir_all(root.join("crates/broken/src")).unwrap();
+        std::fs::write(
+            root.join("crates/broken/Cargo.toml"),
+            "[dependencies]\nname = \"not-a-package\"\n",
+        )
+        .unwrap();
+        let broken_sub = detect_targeted_verifications(
+            root,
+            &["crates/broken/src/lib.rs".to_string()],
+            &cfg,
+        );
+        assert_eq!(broken_sub.len(), 1);
+        assert_eq!(broken_sub[0].command, "cargo check --all-targets");
+        assert_eq!(broken_sub[0].package_label, None);
+    }
+
+    #[test]
+    fn test_targeted_verifications_pyproject_venv_and_boundary_and_overrides() {
+        let outer = TempDir::new().unwrap();
+        // Put a decoy Cargo.toml OUTSIDE repo_root to verify ancestor boundary stops at repo_root!
+        std::fs::write(
+            outer.path().join("Cargo.toml"),
+            "[package]\nname = \"outer-decoy\"\n",
+        )
+        .unwrap();
+
+        let repo_root = outer.path().join("my mono repo");
+        std::fs::create_dir_all(repo_root.join("services/api/src")).unwrap();
+        std::fs::write(
+            repo_root.join("services/api/pyproject.toml"),
+            "[project]\nname = \"api\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_root.join("docs")).unwrap();
+
+        let cfg = TsugiConfig::default();
+
+        // File in docs/ has no manifest inside repo_root -> must NOT walk above repo_root to outer/Cargo.toml!
+        let docs = detect_targeted_verifications(&repo_root, &["docs/readme.md".to_string()], &cfg);
+        assert!(docs.is_empty());
+
+        // Root .venv exists while working_dir = services/api -> resolved path valid from working_dir!
+        let root_pytest_rel = if cfg!(windows) {
+            ".venv/Scripts/pytest.exe"
+        } else {
+            ".venv/bin/pytest"
+        };
+        let root_pytest = repo_root.join(root_pytest_rel);
+        std::fs::create_dir_all(root_pytest.parent().unwrap()).unwrap();
+        std::fs::write(&root_pytest, "").unwrap();
+
+        let with_root_venv = detect_targeted_verifications(
+            &repo_root,
+            &["services/api/src/app.py".to_string()],
+            &cfg,
+        );
+        assert_eq!(with_root_venv.len(), 1);
+        assert_eq!(with_root_venv[0].working_dir, repo_root.join("services/api"));
+        assert_ne!(with_root_venv[0].command, root_pytest_rel);
+        assert!(with_root_venv[0].command.contains(".venv"));
+        // Verify command tokenizes cleanly into 1 executable path even with spaces in "my mono repo"
+        let segs = split_verify_command_chain(&with_root_venv[0].command).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].len(), 1);
+        assert!(Path::new(&segs[0][0]).is_file());
+
+        // Sub-package .venv takes precedence over root .venv
+        let local_pytest = repo_root.join("services/api").join(root_pytest_rel);
+        std::fs::create_dir_all(local_pytest.parent().unwrap()).unwrap();
+        std::fs::write(&local_pytest, "").unwrap();
+
+        let with_local_venv = detect_targeted_verifications(
+            &repo_root,
+            &["services/api/src/app.py".to_string()],
+            &cfg,
+        );
+        assert_eq!(with_local_venv.len(), 1);
+        assert_eq!(with_local_venv[0].command, root_pytest_rel);
+
+        // Ignored dirs (.git, node_modules, target) skipped -> falls back to root (empty here)
+        let ignored = detect_targeted_verifications(
+            &repo_root,
+            &[
+                ".git/HEAD".to_string(),
+                "node_modules/pkg/index.js".to_string(),
+                "target/debug/out.rs".to_string(),
+            ],
+            &cfg,
+        );
+        assert!(ignored.is_empty());
+
+        // auto_detect_verify_cmd = false -> empty
+        let disabled_cfg = TsugiConfig {
+            auto_detect_verify_cmd: false,
+            ..Default::default()
+        };
+        assert!(
+            detect_targeted_verifications(
+                &repo_root,
+                &["services/api/src/app.py".to_string()],
+                &disabled_cfg
+            )
+            .is_empty()
+        );
+
+        // Explicit conflict_verify_cmd overrides even when auto_detect_verify_cmd = false
+        let override_cfg = TsugiConfig {
+            auto_detect_verify_cmd: false,
+            conflict_verify_cmd: Some("pytest -q".to_string()),
+            ..Default::default()
+        };
+        let overridden = detect_targeted_verifications(
+            &repo_root,
+            &["services/api/src/app.py".to_string()],
+            &override_cfg,
+        );
+        assert_eq!(overridden.len(), 1);
+        assert_eq!(overridden[0].source, VerificationSource::ExplicitConfig);
+        assert_eq!(overridden[0].working_dir, repo_root);
+        assert_eq!(overridden[0].command, "pytest -q");
+        assert_eq!(overridden[0].package_label, None);
+    }
+
+    #[test]
+    fn test_run_verification_targets_cwd_success_and_failure_short_circuit() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let _repo = git2::Repository::init(root).unwrap();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("services/api")).unwrap();
+
+        let targets_ok = vec![
+            VerificationTarget {
+                command: "git rev-parse --show-prefix".to_string(),
+                working_dir: root.join("apps/web"),
+                source: VerificationSource::PackageJson,
+                package_label: Some("apps/web".to_string()),
+            },
+            VerificationTarget {
+                command: "git rev-parse --show-prefix".to_string(),
+                working_dir: root.join("services/api"),
+                source: VerificationSource::PyprojectToml,
+                package_label: Some("services/api".to_string()),
+            },
+        ];
+
+        let (passed, summary, outcome) = run_verification_targets(&targets_ok).unwrap();
+        assert!(passed);
+        assert_eq!(
+            summary,
+            "[apps/web] git rev-parse --show-prefix; [services/api] git rev-parse --show-prefix"
+        );
+        assert!(outcome.stdout.contains("apps/web/"));
+        assert!(outcome.stdout.contains("services/api/"));
+
+        // Failure on target 1 short-circuits before target 2
+        let targets_fail = vec![
+            VerificationTarget {
+                command: "git rev-parse --verify refs/heads/nonexistent_tsugi_branch_xyz".to_string(),
+                working_dir: root.join("apps/web"),
+                source: VerificationSource::PackageJson,
+                package_label: Some("apps/web".to_string()),
+            },
+            VerificationTarget {
+                command: "git rev-parse --show-prefix".to_string(),
+                working_dir: root.join("services/api"),
+                source: VerificationSource::PyprojectToml,
+                package_label: Some("services/api".to_string()),
+            },
+        ];
+
+        let (passed_f, failed_label, outcome_f) = run_verification_targets(&targets_fail).unwrap();
+        assert!(!passed_f);
+        assert_eq!(
+            failed_label,
+            "[apps/web] git rev-parse --verify refs/heads/nonexistent_tsugi_branch_xyz"
+        );
+        assert!(outcome_f.stderr.contains("[Verification failed: [apps/web]"));
+        assert!(!outcome_f.stdout.contains("services/api/"));
+    }
+
+    #[test]
+    fn test_batch_merge_cargo_workspace_targeted_verification_ignores_unrelated_broken_crate() {
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join("crates/a/src")).unwrap();
+        std::fs::write(
+            tmp.path().join("crates/a/Cargo.toml"),
+            "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("crates/a/src/lib.rs"),
+            "pub fn val() -> i32 { 0 }\n",
+        )
+        .unwrap();
+
+        // Unrelated crate `pkg_b` has an intentional compile error; `-p pkg_a` must still pass!
+        std::fs::create_dir_all(tmp.path().join("crates/b/src")).unwrap();
+        std::fs::write(
+            tmp.path().join("crates/b/Cargo.toml"),
+            "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("crates/b/src/lib.rs"),
+            "pub fn broken() -> i32 { \"not_an_int\" }\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "base"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let default_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        {
+            let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            repo.branch("feature", &head_commit, false).unwrap();
+        }
+
+        // Ours modifies crates/a/src/lib.rs
+        std::fs::write(
+            tmp.path().join("crates/a/src/lib.rs"),
+            "pub fn val() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "ours"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // Theirs modifies crates/a/src/lib.rs
+        assert!(Command::new("git").args(["checkout", "feature"]).current_dir(tmp.path()).output().unwrap().status.success());
+        std::fs::write(
+            tmp.path().join("crates/a/src/lib.rs"),
+            "pub fn val() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(tmp.path()).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=t@t.com", "commit", "-m", "theirs"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        assert!(Command::new("git").args(["checkout", &default_branch]).current_dir(tmp.path()).output().unwrap().status.success());
+        let _ = Command::new("git").args(["merge", "feature"]).current_dir(tmp.path()).output().unwrap();
+
+        let state = crate::probe::probe_repo_state(tmp.path()).unwrap();
+        let server_url = spawn_scripted_openai_server(vec![tool_call_response(
+            "call_a",
+            "submit_merge_resolution",
+            serde_json::json!({
+                "rationale": "Merged pkg_a cleanly",
+                "resolved_code": "pub fn val() -> i32 { 3 }\n",
+                "confidence": 0.95
+            }),
+        )]);
+
+        let db_tmp = TempDir::new().unwrap();
+        let vault = SafetyVault::open(&db_tmp.path().join("vault.sqlite")).unwrap();
+        let config = TsugiConfig {
+            merge_api_base: Some(server_url),
+            merge_model: Some("test-model".to_string()),
+            ..Default::default()
+        };
+
+        let result = resolve_and_verify_batch(tmp.path(), &state, &state.conflicts, &vault, &config)
+            .expect("Targeted verification `-p pkg_a` must pass even when unrelated crate pkg_b is broken");
+
+        assert!(!result.rolled_back);
+        assert_eq!(
+            result.verify_command.as_deref(),
+            Some("[pkg_a] cargo check -p pkg_a --all-targets")
+        );
+        assert!(!repo.index().unwrap().has_conflicts());
+    }

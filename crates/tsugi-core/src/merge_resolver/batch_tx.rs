@@ -93,8 +93,10 @@ pub(super) fn read_repo_file_bounded(
     if is_error { Err(out) } else { Ok(out) }
 }
 
+pub(crate) const EDIT_REPAIR_MAX_TOOL_TURNS: usize = REPAIR_MAX_TOOL_TURNS_PER_ITER;
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_repair_tool_action(
+pub(crate) fn execute_repair_tool_action(
     repo_path: &Path,
     action: RepairToolAction,
     conflicted_set: &BTreeSet<String>,
@@ -356,11 +358,21 @@ pub fn apply_verify_and_repair_batch(
         });
     }
 
-    let verify_plan = detect_repo_verification(repo_path, config);
-    let verify_cmd_opt = verify_plan.as_ref().map(|v| v.command.clone());
-    let audit_plan = make_batch_audit_plan(
+    let pre_affected: Vec<String> = plan
+        .syntheses
+        .iter()
+        .map(|s| s.file_path.replace('\\', "/"))
+        .chain(plan.lockfiles.iter().map(|l| l.path.replace('\\', "/")))
+        .collect();
+    let pre_targets = detect_targeted_verifications(repo_path, &pre_affected, config);
+    let pre_verify_opt = if pre_targets.is_empty() {
+        None
+    } else {
+        Some(format_verification_targets_summary(&pre_targets))
+    };
+    let mut audit_plan = make_batch_audit_plan(
         plan.syntheses.len() + plan.lockfiles.len(),
-        verify_cmd_opt.as_deref(),
+        pre_verify_opt.as_deref(),
     );
 
     let snapshot = match existing_snapshot {
@@ -421,8 +433,12 @@ pub fn apply_verify_and_repair_batch(
         lockfile_outcomes.push(outcome);
     }
 
-    // 3. If no verification command applies, stage and finish
-    let Some(vplan) = verify_plan else {
+    // 3. Detect targeted verification commands after writing resolved manifests
+    let mut affected_paths = resolved_files.clone();
+    affected_paths.extend(lockfiles_handled.iter().cloned());
+    let verify_targets = detect_targeted_verifications(repo_path, &affected_paths, config);
+
+    if verify_targets.is_empty() {
         let mut to_stage = resolved_files.clone();
         to_stage.extend(lockfiles_handled.iter().cloned());
         if let Err(e) = stage_resolved_paths(repo_path, &to_stage) {
@@ -447,19 +463,26 @@ pub fn apply_verify_and_repair_batch(
             repair_iterations_used: 0,
             rolled_back: false,
         });
-    };
+    }
 
-    // 4. Run initial repo-wide verification
-    executed_cmds.push(vplan.command.clone());
-    let mut last_outcome = match run_verification_command(repo_path, &vplan.command) {
-        Ok(o) => o,
-        Err(e) => {
-            rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
-            return Err(e);
-        }
-    };
+    let verify_summary = format_verification_targets_summary(&verify_targets);
+    audit_plan = make_batch_audit_plan(
+        plan.syntheses.len() + plan.lockfiles.len(),
+        Some(&verify_summary),
+    );
 
-    if last_outcome.passed {
+    // 4. Run initial targeted verification
+    executed_cmds.push(verify_summary.clone());
+    let (passed, mut active_cmd_label, mut last_outcome) =
+        match run_verification_targets(&verify_targets) {
+            Ok(res) => res,
+            Err(e) => {
+                rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
+                return Err(e);
+            }
+        };
+
+    if passed {
         let mut to_stage = resolved_files.clone();
         to_stage.extend(lockfiles_handled.iter().cloned());
         if let Err(e) = stage_resolved_paths(repo_path, &to_stage) {
@@ -480,7 +503,7 @@ pub fn apply_verify_and_repair_batch(
             lockfiles_handled,
             lockfile_outcomes,
             deterministic_files: plan.deterministic_files.clone(),
-            verify_command: Some(vplan.command),
+            verify_command: Some(verify_summary),
             repair_iterations_used: 0,
             rolled_back: false,
         });
@@ -495,7 +518,7 @@ pub fn apply_verify_and_repair_batch(
             let local_budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
             rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
             return Err(TsugiError::ExecutionFailed {
-                cmd: vplan.command,
+                cmd: active_cmd_label,
                 reason: format!(
                     "Verification failed and no escalated repair backend is configured; SafetyVault rolled back all changes.\n{}",
                     last_outcome.combined_output_tail(local_budgets.verify_tail_char_limit)
@@ -518,7 +541,7 @@ RESOLVED_CONFLICT_FILES:\n{}\n\n\
 REPAIR_FILES_SO_FAR:\n{}\n\n\
 VERIFICATION_OUTPUT:\n{}\n\n\
 Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or `write_repo_file`, and call `finish_repair` when ready to re-verify.",
-            vplan.command,
+            active_cmd_label,
             last_outcome.exit_code,
             iter,
             max_iters,
@@ -553,7 +576,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                 Err(e) => {
                     rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
                     return Err(TsugiError::ExecutionFailed {
-                        cmd: vplan.command,
+                        cmd: active_cmd_label,
                         reason: format!(
                             "Repair endpoint error on iteration {iter}; SafetyVault rolled back all changes: {e}"
                         ),
@@ -601,17 +624,20 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
             }
         }
 
-        // Re-run verification after this repair iteration
-        executed_cmds.push(vplan.command.clone());
-        last_outcome = match run_verification_command(repo_path, &vplan.command) {
-            Ok(o) => o,
-            Err(e) => {
-                rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
-                return Err(e);
-            }
-        };
+        // Re-run targeted verification after this repair iteration
+        executed_cmds.push(verify_summary.clone());
+        let (next_passed, next_label, next_outcome) =
+            match run_verification_targets(&verify_targets) {
+                Ok(res) => res,
+                Err(e) => {
+                    rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
+                    return Err(e);
+                }
+            };
+        active_cmd_label = next_label;
+        last_outcome = next_outcome;
 
-        if last_outcome.passed {
+        if next_passed {
             let mut to_stage = resolved_files.clone();
             to_stage.extend(all_repair_files.iter().cloned());
             to_stage.extend(lockfiles_handled.iter().cloned());
@@ -633,7 +659,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
                 lockfiles_handled,
                 lockfile_outcomes,
                 deterministic_files: plan.deterministic_files.clone(),
-                verify_command: Some(vplan.command),
+                verify_command: Some(verify_summary),
                 repair_iterations_used: iter,
                 rolled_back: false,
             });
@@ -643,7 +669,7 @@ Inspect the failure, fix broken callers/imports/types using `patch_repo_file` or
     // Bounded retries exhausted -> atomic rollback
     rollback_and_record(repo_path, vault, &snapshot, &audit_plan, &executed_cmds);
     Err(TsugiError::ExecutionFailed {
-        cmd: vplan.command,
+        cmd: active_cmd_label,
         reason: format!(
             "Verification failed after {max_iters} repair iteration(s); SafetyVault atomically rolled back all changes.\n{}",
             last_outcome.combined_output_tail(repair_budgets.verify_tail_char_limit)

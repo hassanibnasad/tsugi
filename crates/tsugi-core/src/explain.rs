@@ -167,6 +167,26 @@ fn build_explain_user_prompt(
     }
 }
 
+fn deterministic_explain_fallback(cmd: &str) -> String {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    if parts.first().copied() == Some("git") && parts.len() > 1 {
+        let subcmd = parts[1];
+        format!(
+            "Command: '{}'\nSubcommand '{}': Invokes Git's {} subsystem with flags [{}].",
+            cmd,
+            subcmd,
+            subcmd,
+            parts[2..].join(" ")
+        )
+    } else {
+        format!(
+            "Command '{}': Standard Git invocation. Consult `git help {}` for manual page documentation.",
+            cmd,
+            parts.get(1).copied().unwrap_or("")
+        )
+    }
+}
+
 /// Explain a Git command, with contextual repository awareness and LLM fallback.
 pub fn explain_command(
     cmd: &str,
@@ -244,23 +264,160 @@ pub fn explain_command(
     }
 
     // Deterministic offline fallback if no LLM is configured or inference failed
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    if parts.first().copied() == Some("git") && parts.len() > 1 {
-        let subcmd = parts[1];
-        Ok(format!(
-            "Command: '{}'\nSubcommand '{}': Invokes Git's {} subsystem with flags [{}].",
-            cmd,
-            subcmd,
-            subcmd,
-            parts[2..].join(" ")
-        ))
+    Ok(deterministic_explain_fallback(cmd))
+}
+
+fn run_local_explain_streaming(
+    cmd: &str,
+    state: Option<&RepoState>,
+    config: &TsugiConfig,
+    emitted_any_delta: &mut bool,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, TsugiError> {
+    let budgets = resolve_inference_budgets(&InferenceRoute::Local1_5B, config);
+    let user_prompt = build_explain_user_prompt(
+        cmd,
+        state,
+        budgets.explain_fact_sheet_char_limit,
+        budgets.use_expanded_fact_sheet,
+    );
+    let chatml = crate::engine::format_chatml_prompt(EXPLAIN_SYSTEM_PROMPT, &user_prompt);
+    let mut local_cb = |chunk: &str| {
+        if !chunk.is_empty() {
+            *emitted_any_delta = true;
+            on_delta(chunk);
+        }
+    };
+    let (answer, _) = crate::engine::query_local_1_5b_with_messages_streaming(
+        &chatml,
+        None,
+        budgets.explain_generation_tokens,
+        config,
+        &mut local_cb,
+    )?;
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        Err(TsugiError::InferenceError("Empty explanation".into()))
     } else {
-        Ok(format!(
-            "Command '{}': Standard Git invocation. Consult `git help {}` for manual page documentation.",
-            cmd,
-            parts.get(1).copied().unwrap_or("")
-        ))
+        Ok(trimmed.to_string())
     }
+}
+
+/// Explain a Git command while streaming token deltas incrementally via `on_delta`.
+///
+/// Tracks whether any delta has already been emitted to `on_delta`: if an escalated stream
+/// fails *after* emitting at least one delta, the error is propagated directly rather than
+/// falling back to local inference (preventing duplicate or interleaved output).
+pub fn explain_command_streaming(
+    cmd: &str,
+    state: Option<&RepoState>,
+    config: &TsugiConfig,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, TsugiError> {
+    if let Some(explanation) = explain_command_static(cmd) {
+        on_delta(explanation);
+        return Ok(explanation.to_string());
+    }
+
+    let backend = crate::engine::LlamaCliBackend;
+    let mut emitted_any_delta = false;
+
+    if crate::engine::InferenceBackend::is_ready_for_task(
+        &backend,
+        EscalationTaskKind::SplitOrExplain,
+        config,
+    ) {
+        let probe_state = state
+            .cloned()
+            .unwrap_or_else(crate::engine::empty_probe_state);
+
+        let llm_res = match crate::backend_client::select_inference_route(
+            EscalationTaskKind::SplitOrExplain,
+            &probe_state,
+            config,
+        ) {
+            InferenceRoute::Escalated(endpoint) => {
+                let budgets =
+                    resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), config);
+                let user_prompt = build_explain_user_prompt(
+                    cmd,
+                    state,
+                    budgets.explain_fact_sheet_char_limit,
+                    budgets.use_expanded_fact_sheet,
+                );
+                let esc_res = {
+                    let mut esc_cb = |chunk: &str| {
+                        if !chunk.is_empty() {
+                            emitted_any_delta = true;
+                            on_delta(chunk);
+                        }
+                    };
+                    crate::backend_client::query_plain_completion_streaming(
+                        &endpoint,
+                        EXPLAIN_SYSTEM_PROMPT,
+                        &user_prompt,
+                        budgets.explain_generation_tokens,
+                        config,
+                        &mut esc_cb,
+                    )
+                }
+                .and_then(|answer| {
+                    let trimmed = answer.trim();
+                    if trimmed.is_empty() {
+                        Err(TsugiError::InferenceError("Empty explanation".into()))
+                    } else {
+                        Ok(trimmed.to_string())
+                    }
+                });
+
+                match esc_res {
+                    Ok(answer) => Ok(answer),
+                    Err(e) => {
+                        if emitted_any_delta {
+                            return Err(e);
+                        }
+                        if config.escalation_fallback_to_local
+                            && crate::inference_router::is_local_1_5b_ready(config)
+                        {
+                            tracing::warn!(
+                                "Escalated SplitOrExplain stream failed before emitting tokens ({e}); falling back to local 1.5B"
+                            );
+                            run_local_explain_streaming(
+                                cmd,
+                                state,
+                                config,
+                                &mut emitted_any_delta,
+                                on_delta,
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            InferenceRoute::Local1_5B => run_local_explain_streaming(
+                cmd,
+                state,
+                config,
+                &mut emitted_any_delta,
+                on_delta,
+            ),
+        };
+
+        match llm_res {
+            Ok(answer) => return Ok(answer),
+            Err(e) => {
+                if emitted_any_delta {
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // Deterministic offline fallback if no LLM is configured or inference failed before emitting
+    let fallback = deterministic_explain_fallback(cmd);
+    on_delta(&fallback);
+    Ok(fallback)
 }
 
 #[cfg(test)]
@@ -405,5 +562,218 @@ mod tests {
         assert!(captured[1].0.chars().count() > 8000);
         assert_eq!(captured[2].1, 2048);
         assert!(captured[2].0.chars().count() > 12_000);
+    }
+
+    #[test]
+    fn test_explain_command_streaming_static_and_escalated_sse() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let cfg_offline = TsugiConfig::default();
+        let mut static_chunks = Vec::new();
+        let static_out =
+            explain_command_streaming("git rebase -i HEAD~3", None, &cfg_offline, &mut |d| {
+                static_chunks.push(d.to_string())
+            })
+            .unwrap();
+        assert_eq!(static_chunks.len(), 1);
+        assert_eq!(static_chunks[0], static_out);
+        assert!(static_out.contains("Interactive rebase"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Explains \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"range-diff \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"cleanly.\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let cfg_esc = TsugiConfig {
+            openai_api_base: Some(format!("http://{addr}/v1")),
+            ..Default::default()
+        };
+        let mut chunks = Vec::new();
+        let full = explain_command_streaming(
+            "git range-diff origin/main...HEAD",
+            None,
+            &cfg_esc,
+            &mut |d| chunks.push(d.to_string()),
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(chunks, vec!["Explains ", "range-diff ", "cleanly."]);
+        assert_eq!(full, "Explains range-diff cleanly.");
+    }
+
+    #[test]
+    fn test_explain_command_streaming_partial_stream_fallback_guard() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        // Case 1: Escalated emits >= 1 delta then fails -> MUST propagate error (no fallback)
+        let esc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let esc_addr = esc_listener.local_addr().unwrap();
+        let esc_handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = esc_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                reader.read_exact(&mut body).unwrap();
+
+                let (status, ct, payload) = if idx == 0 {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial \"}}]}\n\n",
+                            "data: {\"error\":{\"message\":\"stream aborted mid-flight\"}}\n\n"
+                        )
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "500 Internal Server Error",
+                        "application/json",
+                        "{\"error\":\"upstream down before first token\"}".to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let cfg_esc = TsugiConfig {
+            openai_api_base: Some(format!("http://{esc_addr}/v1")),
+            escalation_fallback_to_local: true,
+            ..Default::default()
+        };
+        let mut partial_chunks = Vec::new();
+        let err = explain_command_streaming(
+            "git custom-partial --test",
+            None,
+            &cfg_esc,
+            &mut |d| partial_chunks.push(d.to_string()),
+        )
+        .expect_err("partial stream failure must propagate error instead of falling back");
+        assert_eq!(partial_chunks, vec!["Partial "]);
+        assert!(err.to_string().contains("stream aborted mid-flight"));
+
+        // Case 2: Escalated fails BEFORE emitting any delta -> fallback succeeds cleanly
+        let mut pre_delta_chunks = Vec::new();
+        let fallback_out = explain_command_streaming(
+            "git custom-predelta --flag",
+            None,
+            &cfg_esc,
+            &mut |d| pre_delta_chunks.push(d.to_string()),
+        )
+        .expect("pre-delta failure (!emitted_any_delta) should fall back cleanly");
+        esc_handle.join().unwrap();
+        assert_eq!(pre_delta_chunks, vec![fallback_out.clone()]);
+        assert!(fallback_out.contains("custom-predelta"));
+
+        // Case 3: Local llama-server emits >= 1 delta then fails -> MUST propagate error too
+        let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_handle = std::thread::spawn(move || loop {
+            let (mut stream, _) = local_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            if request_line_is_empty(&req_line) {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line == "\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let partial_local = concat!(
+                "data: {\"content\":\"LocalPartial \",\"stop\":false}\n\n",
+                "data: {\"error\":{\"message\":\"local server crashed\"}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                partial_local.len(),
+                partial_local
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            break;
+        });
+
+        let cfg_local = TsugiConfig {
+            llama_server_url: Some(format!("http://{local_addr}")),
+            ..Default::default()
+        };
+        let mut local_chunks = Vec::new();
+        let local_err = explain_command_streaming(
+            "git custom-local-partial --test",
+            None,
+            &cfg_local,
+            &mut |d| local_chunks.push(d.to_string()),
+        )
+        .expect_err("local partial stream failure must propagate error");
+        local_handle.join().unwrap();
+        assert_eq!(local_chunks, vec!["LocalPartial "]);
+        assert!(local_err.to_string().contains("local server crashed"));
+    }
+
+    fn request_line_is_empty(line: &str) -> bool {
+        line.trim().is_empty()
     }
 }

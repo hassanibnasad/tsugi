@@ -925,6 +925,10 @@ pub struct TsugiConfig {
     /// Enable repo-wide verification command auto-detection when `conflict_verify_cmd` is unset.
     #[serde(default = "default_true")]
     pub auto_detect_verify_cmd: bool,
+
+    /// Opt-in permission for escalated models to perform bounded non-Git file edits & test/build verification.
+    #[serde(default)]
+    pub allow_escalated_file_edits: bool,
 }
 
 impl fmt::Debug for TsugiConfig {
@@ -973,6 +977,7 @@ impl fmt::Debug for TsugiConfig {
             .field("escalated_max_agent_steps", &self.escalated_max_agent_steps)
             .field("max_repair_iterations", &self.max_repair_iterations)
             .field("auto_detect_verify_cmd", &self.auto_detect_verify_cmd)
+            .field("allow_escalated_file_edits", &self.allow_escalated_file_edits)
             .finish()
     }
 }
@@ -1638,6 +1643,7 @@ impl Default for TsugiConfig {
             escalated_max_agent_steps: default_escalated_max_agent_steps(),
             max_repair_iterations: default_max_repair_iterations(),
             auto_detect_verify_cmd: true,
+            allow_escalated_file_edits: false,
         }
     }
 }
@@ -1675,6 +1681,7 @@ mod tests {
         assert_eq!(cfg.max_context_tokens, 2048);
         assert_eq!(cfg.max_repair_iterations, 3);
         assert!(cfg.auto_detect_verify_cmd);
+        assert!(!cfg.allow_escalated_file_edits);
         assert!(cfg.escalation_fallback_to_local);
         assert!(cfg.escalate_semantic_conflicts);
         assert!(cfg.escalate_multi_file_merges);

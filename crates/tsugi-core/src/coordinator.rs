@@ -20,10 +20,15 @@
 //!                 Terminal / Headless / Test Adapters
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use tracing::info;
 
+use crate::backend_client::{
+    ESCALATED_EDIT_SYSTEM_PROMPT, RepairToolAction, ToolTurnMessage, parse_repair_tool_call,
+    query_merge_or_repair_tools, select_escalation_endpoint,
+};
 use crate::engine::{InferenceBackend, default_backend};
 use crate::executor::{
     ExecutionObserver, execute_git_command, execute_plan_with_observer,
@@ -31,14 +36,19 @@ use crate::executor::{
 };
 use crate::guardrail;
 use crate::ledger::OperationRecord;
+use crate::merge_resolver::{
+    EDIT_REPAIR_MAX_TOOL_TURNS, detect_targeted_verifications, execute_repair_tool_action,
+    format_verification_targets_summary, run_verification_targets,
+};
 use crate::probe;
 use crate::safety_vault::SafetyVault;
 use crate::tier0;
 use crate::tier0_split;
 use crate::types::{
-    AgentDecision, AgentObservation, ClarificationContext, EscalationTaskKind, ExecutionStep,
-    PlanSource, RepoState, ResolutionPlan, RiskTier, SessionTurn, SnapshotRecord, SplitCommitPlan,
-    TsugiConfig, TsugiError,
+    AgentDecision, AgentObservation, ClarificationContext, EscalatedEndpoint, EscalationTaskKind,
+    ExecutionStep, HeadState, InferenceRoute, PlanSource, RepoState, ResolutionPlan, RiskTier,
+    SessionTurn, SnapshotRecord, SplitCommitPlan, TsugiConfig, TsugiError,
+    resolve_inference_budgets,
 };
 
 /// Outcome of the diagnostic planning phase.
@@ -132,6 +142,38 @@ pub enum ResolutionOutcome {
     },
     /// Model setup is required to generate a plan.
     SetupNeeded,
+}
+
+/// Summary of a single file touched during a permissioned escalated edit session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditFileSummary {
+    pub path: String,
+    pub created: bool,
+    pub diff_preview: Vec<String>,
+}
+
+/// Summary presented for user confirmation after bounded edits and targeted verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSessionSummary {
+    pub user_intent: String,
+    pub endpoint_model: String,
+    pub files: Vec<EditFileSummary>,
+    pub verification_command: Option<String>,
+    pub verification_passed: bool,
+    pub verification_output_tail: Option<String>,
+    pub repair_iterations_used: usize,
+    pub assistant_note: Option<String>,
+}
+
+/// Outcome of a permissioned non-Git escalated edit/test session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditSessionOutcome {
+    /// Model produced zero file modifications; unused `SafetyVault` checkpoint was discarded.
+    NoChanges { note: String },
+    /// Edits were verified and approved (recorded in `SafetyVault` for `tsugi undo`).
+    Applied { summary: EditSessionSummary },
+    /// User declined the edits; `SafetyVault` restored the pre-edit repository state cleanly.
+    RolledBack { summary: EditSessionSummary },
 }
 
 /// Perform a read-only diagnosis (probe + Tier-0 + guardrail verification)
@@ -1098,6 +1140,17 @@ impl TsugiEngine {
         self.inference.explain(cmd, state, &self.config)
     }
 
+    /// Explain a Git command while streaming token deltas through the `InferenceBackend` seam.
+    pub fn explain_command_streaming(
+        &self,
+        cmd: &str,
+        state: Option<&RepoState>,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, TsugiError> {
+        self.inference
+            .explain_streaming(cmd, state, &self.config, on_delta)
+    }
+
     /// Return the latest pending snapshot recorded for `repo_path`.
     pub fn latest_snapshot(&self, repo_path: &Path) -> Result<Option<SnapshotRecord>, TsugiError> {
         self.vault.get_latest_snapshot_for_repo(repo_path)
@@ -1190,6 +1243,303 @@ impl TsugiEngine {
         )
     }
 
+    /// Execute a permissioned, escalated-only non-Git file edit & verification session under
+    /// `SafetyVault` checkpoint/rollback protection.
+    pub fn run_permissioned_edit_session<F>(
+        &self,
+        repo_path: &Path,
+        user_intent: &str,
+        allow_edit: bool,
+        history: &[SessionTurn],
+        confirm_fn: F,
+    ) -> Result<EditSessionOutcome, TsugiError>
+    where
+        F: FnOnce(&EditSessionSummary) -> Result<bool, TsugiError>,
+    {
+        if !(self.config.allow_escalated_file_edits || allow_edit) {
+            return Err(TsugiError::PolicyViolation(
+                "Non-Git file edit mode is disabled; pass `--allow-edit` or set `allow_escalated_file_edits: true`".to_string(),
+            ));
+        }
+
+        let endpoint = select_escalation_endpoint(&self.config).ok_or_else(|| {
+            TsugiError::PolicyViolation(
+                "Non-Git file edit mode requires an escalated model endpoint (local 1.5B cannot edit files)".to_string(),
+            )
+        })?;
+
+        let state = self.probe(repo_path)?;
+        if matches!(state.head, HeadState::Unborn { .. }) {
+            return Err(TsugiError::PolicyViolation(
+                "Non-Git file edit mode requires at least one commit so SafetyVault can snapshot/rollback safely".to_string(),
+            ));
+        }
+
+        let budgets = resolve_inference_budgets(&InferenceRoute::Escalated(endpoint.clone()), &self.config);
+        let audit_plan = make_edit_audit_plan(user_intent, None);
+        let snapshot = self.vault.checkpoint(repo_path, &audit_plan)?;
+
+        let mut pre_edit_contents: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut non_conflicted_edit_files: BTreeSet<String> = BTreeSet::new();
+        let mut all_edit_files: BTreeSet<String> = BTreeSet::new();
+        let mut assistant_notes: Vec<String> = Vec::new();
+
+        let initial_prompt = build_edit_session_prompt(
+            repo_path,
+            &state,
+            user_intent,
+            history,
+            budgets.fact_sheet_char_limit,
+            budgets.history_limit,
+        );
+
+        if let Err(e) = run_edit_tool_loop(
+            repo_path,
+            &endpoint,
+            initial_prompt,
+            budgets.max_agent_steps,
+            budgets.merge_generation_tokens,
+            budgets.inspect_char_limit,
+            &self.config,
+            &mut pre_edit_contents,
+            &mut non_conflicted_edit_files,
+            &mut all_edit_files,
+            &mut assistant_notes,
+        ) {
+            let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+            return Err(e);
+        }
+
+        if all_edit_files.is_empty() {
+            self.vault.rollback_snapshot(repo_path, &snapshot)?;
+            let note = if assistant_notes.is_empty() {
+                "No file changes were made.".to_string()
+            } else {
+                assistant_notes.join("\n")
+            };
+            return Ok(EditSessionOutcome::NoChanges { note });
+        }
+
+        let mut modified_files: Vec<String> = all_edit_files.iter().cloned().collect();
+        let mut verify_targets =
+            detect_targeted_verifications(repo_path, &modified_files, &self.config);
+        let mut executed_cmds: Vec<String> = modified_files
+            .iter()
+            .map(|p| format!("edit:{p}"))
+            .collect();
+
+        let mut verification_command: Option<String> = None;
+        let mut verification_passed = true;
+        let mut verification_output_tail: Option<String> = None;
+        let mut repair_iterations_used = 0usize;
+
+        if !verify_targets.is_empty() {
+            let mut verify_summary = format_verification_targets_summary(&verify_targets);
+            executed_cmds.push(format!("verify:{verify_summary}"));
+            let (passed, mut active_cmd_label, mut last_outcome) =
+                match run_verification_targets(&verify_targets) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+                        let _ = self.vault.record_execution(
+                            &repo_path.to_string_lossy(),
+                            user_intent,
+                            &audit_plan,
+                            &executed_cmds,
+                            false,
+                            Some(&snapshot.id),
+                        );
+                        return Err(e);
+                    }
+                };
+
+            if passed {
+                verification_command = Some(verify_summary);
+                let tail = last_outcome.combined_output_tail(budgets.verify_tail_char_limit);
+                if !last_outcome.stdout.trim().is_empty() || !last_outcome.stderr.trim().is_empty()
+                {
+                    verification_output_tail = Some(tail);
+                }
+            } else {
+                verification_passed = false;
+                let max_iters = self.config.effective_repair_iterations();
+                for iter in 1..=max_iters {
+                    let repair_prompt = format!(
+                        "USER_REQUEST: {}\nVERIFICATION_COMMAND: {}\nEXIT_CODE: {:?}\nREPAIR_ITERATION: {}/{}\n\n\
+EDITED_FILES_SO_FAR:\n{}\n\n\
+VERIFICATION_OUTPUT:\n{}\n\n\
+Inspect the failure, fix issues using `patch_repo_file` or `write_repo_file`, and call `finish_repair` when ready to re-verify.",
+                        user_intent,
+                        active_cmd_label,
+                        last_outcome.exit_code,
+                        iter,
+                        max_iters,
+                        modified_files.join(", "),
+                        last_outcome.combined_output_tail(budgets.verify_tail_char_limit),
+                    );
+
+                    if let Err(e) = run_edit_tool_loop(
+                        repo_path,
+                        &endpoint,
+                        repair_prompt,
+                        EDIT_REPAIR_MAX_TOOL_TURNS,
+                        budgets.merge_generation_tokens,
+                        budgets.inspect_char_limit,
+                        &self.config,
+                        &mut pre_edit_contents,
+                        &mut non_conflicted_edit_files,
+                        &mut all_edit_files,
+                        &mut assistant_notes,
+                    ) {
+                        let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+                        let _ = self.vault.record_execution(
+                            &repo_path.to_string_lossy(),
+                            user_intent,
+                            &audit_plan,
+                            &executed_cmds,
+                            false,
+                            Some(&snapshot.id),
+                        );
+                        return Err(e);
+                    }
+
+                    modified_files = all_edit_files.iter().cloned().collect();
+                    let next_targets =
+                        detect_targeted_verifications(repo_path, &modified_files, &self.config);
+                    if !next_targets.is_empty() {
+                        verify_targets = next_targets;
+                        verify_summary = format_verification_targets_summary(&verify_targets);
+                    }
+                    executed_cmds.push(format!("verify:{verify_summary}"));
+
+                    let (next_passed, next_label, next_outcome) =
+                        match run_verification_targets(&verify_targets) {
+                            Ok(res) => res,
+                            Err(e) => {
+                                let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+                                let _ = self.vault.record_execution(
+                                    &repo_path.to_string_lossy(),
+                                    user_intent,
+                                    &audit_plan,
+                                    &executed_cmds,
+                                    false,
+                                    Some(&snapshot.id),
+                                );
+                                return Err(e);
+                            }
+                        };
+                    active_cmd_label = next_label;
+                    last_outcome = next_outcome;
+
+                    if next_passed {
+                        verification_passed = true;
+                        verification_command = Some(verify_summary);
+                        repair_iterations_used = iter;
+                        if !last_outcome.stdout.trim().is_empty()
+                            || !last_outcome.stderr.trim().is_empty()
+                        {
+                            verification_output_tail = Some(
+                                last_outcome.combined_output_tail(budgets.verify_tail_char_limit),
+                            );
+                        }
+                        break;
+                    }
+                }
+
+                if !verification_passed {
+                    let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+                    let _ = self.vault.record_execution(
+                        &repo_path.to_string_lossy(),
+                        user_intent,
+                        &audit_plan,
+                        &executed_cmds,
+                        false,
+                        Some(&snapshot.id),
+                    );
+                    return Err(TsugiError::ExecutionFailed {
+                        cmd: active_cmd_label,
+                        reason: format!(
+                            "Verification failed after {max_iters} repair iteration(s); SafetyVault rolled back all changes.\n{}",
+                            last_outcome.combined_output_tail(budgets.verify_tail_char_limit)
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mut file_summaries = Vec::with_capacity(all_edit_files.len());
+        for path in &all_edit_files {
+            let full = repo_path.join(path);
+            let current = std::fs::read_to_string(&full).unwrap_or_default();
+            let pre = pre_edit_contents.get(path).and_then(|o| o.as_deref());
+            let created = pre.is_none();
+            let diff_preview = build_edit_diff_preview(pre, &current);
+            file_summaries.push(EditFileSummary {
+                path: path.clone(),
+                created,
+                diff_preview,
+            });
+        }
+
+        let summary = EditSessionSummary {
+            user_intent: user_intent.to_string(),
+            endpoint_model: endpoint.model.clone(),
+            files: file_summaries,
+            verification_command: verification_command.clone(),
+            verification_passed,
+            verification_output_tail,
+            repair_iterations_used,
+            assistant_note: if assistant_notes.is_empty() {
+                None
+            } else {
+                Some(assistant_notes.join("\n"))
+            },
+        };
+
+        let final_audit_plan =
+            make_edit_audit_plan(user_intent, verification_command.as_deref());
+
+        let approved = match confirm_fn(&summary) {
+            Ok(yes) => yes,
+            Err(e) => {
+                let _ = self.vault.rollback_snapshot(repo_path, &snapshot);
+                let _ = self.vault.record_execution(
+                    &repo_path.to_string_lossy(),
+                    user_intent,
+                    &final_audit_plan,
+                    &executed_cmds,
+                    false,
+                    Some(&snapshot.id),
+                );
+                return Err(e);
+            }
+        };
+
+        if !approved {
+            self.vault.rollback_snapshot(repo_path, &snapshot)?;
+            let _ = self.vault.record_execution(
+                &repo_path.to_string_lossy(),
+                user_intent,
+                &final_audit_plan,
+                &executed_cmds,
+                false,
+                Some(&snapshot.id),
+            );
+            return Ok(EditSessionOutcome::RolledBack { summary });
+        }
+
+        self.vault.record_execution(
+            &repo_path.to_string_lossy(),
+            user_intent,
+            &final_audit_plan,
+            &executed_cmds,
+            true,
+            Some(&snapshot.id),
+        )?;
+
+        Ok(EditSessionOutcome::Applied { summary })
+    }
+
     /// Access the underlying SafetyVault directly.
     #[deprecated(note = "Use TsugiEngine checkpoint/snapshot/undo/resolve_conflicts_batch methods instead")]
     pub fn vault(&self) -> &SafetyVault {
@@ -1218,6 +1568,197 @@ fn is_shell_syntax_policy_error(err: &TsugiError) -> bool {
         TsugiError::PolicyViolation(msg)
             if msg.contains("forbidden shell operator") || msg.contains("invalid quoting")
     )
+}
+
+fn make_edit_audit_plan(user_intent: &str, verify_cmd: Option<&str>) -> ResolutionPlan {
+    let preview: String = user_intent.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = preview.chars().take(80).collect();
+    ResolutionPlan {
+        root_cause: format!("Permissioned edit session: {clipped}"),
+        risk_tier: RiskTier::MutatingSafe,
+        execution_steps: vec![ExecutionStep {
+            cmd: verify_cmd
+                .map(|c| format!("escalated file edits + verify `{c}`"))
+                .unwrap_or_else(|| "escalated file edits".to_string()),
+            explanation: "Bounded escalated file edits under SafetyVault snapshot protection".to_string(),
+            requires_confirmation: true,
+        }],
+        rollback_cmd: "tsugi undo".to_string(),
+        source: PlanSource::LlmPrimary,
+        confidence: 1.0,
+    }
+}
+
+fn build_edit_session_prompt(
+    repo_path: &Path,
+    state: &RepoState,
+    user_intent: &str,
+    history: &[SessionTurn],
+    fact_sheet_limit: usize,
+    history_limit: usize,
+) -> String {
+    let mut sections = Vec::new();
+    let rules = crate::read_tools::format_repo_rules_section(repo_path, 4_000);
+    if !rules.is_empty() {
+        sections.push(rules.trim_end().to_string());
+    }
+    sections.push(state.to_fact_sheet_expanded(fact_sheet_limit));
+
+    if !history.is_empty() && history_limit > 0 {
+        let start = history.len().saturating_sub(history_limit);
+        let mut hist_lines = vec!["PREVIOUS_TURNS:".to_string()];
+        for turn in &history[start..] {
+            hist_lines.push(format!("- USER: {}", turn.user_prompt));
+            hist_lines.push(format!("  ASSISTANT: {}", turn.assistant_response));
+        }
+        sections.push(hist_lines.join("\n"));
+    }
+
+    sections.push(format!(
+        "USER_REQUEST:\n{}\n\nInspect relevant files with read-only tools, make bounded edits with `patch_repo_file` or `write_repo_file`, and call `finish_repair` when ready for verification (or reply in plain text if no file edits are needed).",
+        user_intent.trim()
+    ));
+
+    sections.join("\n\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_edit_tool_loop(
+    repo_path: &Path,
+    endpoint: &EscalatedEndpoint,
+    initial_prompt: String,
+    max_turns: usize,
+    max_tokens: usize,
+    inspect_char_limit: usize,
+    config: &TsugiConfig,
+    pre_edit_contents: &mut BTreeMap<String, Option<String>>,
+    non_conflicted_edit_files: &mut BTreeSet<String>,
+    all_edit_files: &mut BTreeSet<String>,
+    assistant_notes: &mut Vec<String>,
+) -> Result<(), TsugiError> {
+    let empty_conflicted_set: BTreeSet<String> = BTreeSet::new();
+    let mut conversation = vec![ToolTurnMessage::User(initial_prompt)];
+
+    for _turn in 0..max_turns.max(1) {
+        let resp = query_merge_or_repair_tools(
+            endpoint,
+            ESCALATED_EDIT_SYSTEM_PROMPT,
+            &conversation,
+            max_tokens,
+            config,
+        )?;
+        if let Some(ref txt) = resp.text {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                assistant_notes.push(trimmed.to_string());
+            }
+        }
+
+        let tool_calls = resp.tool_calls.clone();
+        conversation.push(ToolTurnMessage::Assistant {
+            text: resp.text,
+            tool_calls: tool_calls.clone(),
+        });
+
+        if tool_calls.is_empty() {
+            break;
+        }
+
+        let mut finish_requested = false;
+        for call in &tool_calls {
+            let (content, is_error, is_finish) = match parse_repair_tool_call(call) {
+                Ok(action) => {
+                    match &action {
+                        RepairToolAction::WriteRepoFile { path, .. }
+                        | RepairToolAction::PatchRepoFile { path, .. } => {
+                            let norm = path.trim().replace('\\', "/");
+                            if !pre_edit_contents.contains_key(&norm)
+                                && let Ok(target) =
+                                    guardrail::validate_repo_relative_path(repo_path, path)
+                            {
+                                pre_edit_contents
+                                    .insert(norm, std::fs::read_to_string(&target).ok());
+                            }
+                        }
+                        RepairToolAction::FinishRepair { summary } => {
+                            let trimmed = summary.trim();
+                            if !trimmed.is_empty() {
+                                assistant_notes.push(trimmed.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                    execute_repair_tool_action(
+                        repo_path,
+                        action,
+                        &empty_conflicted_set,
+                        non_conflicted_edit_files,
+                        all_edit_files,
+                        inspect_char_limit,
+                    )
+                }
+                Err(e) => (e.to_string(), true, false),
+            };
+            conversation.push(ToolTurnMessage::ToolResult {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content,
+                is_error,
+            });
+            if is_finish {
+                finish_requested = true;
+            }
+        }
+
+        if finish_requested {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+fn build_edit_diff_preview(before: Option<&str>, after: &str) -> Vec<String> {
+    let Some(orig) = before else {
+        return after
+            .lines()
+            .take(40)
+            .map(|l| format!("+ {l}"))
+            .collect();
+    };
+
+    let before_lines: Vec<&str> = orig.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+
+    let mut prefix = 0usize;
+    while prefix < before_lines.len()
+        && prefix < after_lines.len()
+        && before_lines[prefix] == after_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (before_lines.len() - prefix)
+        && suffix < (after_lines.len() - prefix)
+        && before_lines[before_lines.len() - 1 - suffix]
+            == after_lines[after_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut preview = Vec::new();
+    for line in &before_lines[prefix..before_lines.len() - suffix] {
+        preview.push(format!("- {line}"));
+    }
+    for line in &after_lines[prefix..after_lines.len() - suffix] {
+        preview.push(format!("+ {line}"));
+    }
+    if preview.is_empty() && orig != after {
+        return crate::merge_resolver::format_conflict_diff_preview(orig, after);
+    }
+    preview.truncate(40);
+    preview
 }
 
 #[cfg(test)]
@@ -2696,5 +3237,145 @@ mod tests {
         assert_eq!(committed.len(), 2);
         assert_eq!(observer.started_steps.lock().unwrap().len(), 2);
         assert_eq!(observer.completed_steps.lock().unwrap().len(), 2);
+    }
+
+    fn spawn_coordinator_edit_mock(
+        responses: Vec<serde_json::Value>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for body_json in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut buf = vec![0u8; content_len];
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let body = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().ok();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn test_permissioned_edit_session_preconditions_and_no_changes() {
+        let tmp_unborn = TempDir::new().unwrap();
+        git2::Repository::init(tmp_unborn.path()).unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("src.txt"), "one\ntwo\nthree\n").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("src.txt")).unwrap();
+        idx.write().unwrap();
+        let tree = repo.find_tree(idx.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Test", "test@test.com").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+
+        // 1. Disabled permission -> PolicyViolation
+        let vault1 = SafetyVault::open(&tmp.path().join("l1.sqlite")).unwrap();
+        let cfg1 = TsugiConfig {
+            merge_api_base: Some("http://127.0.0.1:9999/v1".to_string()),
+            ..Default::default()
+        };
+        let eng1 = TsugiEngine::with_components(
+            cfg1,
+            vault1,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+        let err1 = eng1
+            .run_permissioned_edit_session(tmp.path(), "edit", false, &[], |_| Ok(true))
+            .unwrap_err();
+        assert!(matches!(err1, TsugiError::PolicyViolation(_)));
+
+        // 2. Local 1.5B only (no escalated endpoint) -> PolicyViolation
+        let vault2 = SafetyVault::open(&tmp.path().join("l2.sqlite")).unwrap();
+        let eng2 = TsugiEngine::with_components(
+            TsugiConfig::default(),
+            vault2,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+        let err2 = eng2
+            .run_permissioned_edit_session(tmp.path(), "edit", true, &[], |_| Ok(true))
+            .unwrap_err();
+        assert!(matches!(err2, TsugiError::PolicyViolation(_)));
+
+        // 3. Unborn repo -> PolicyViolation
+        let vault3 = SafetyVault::open(&tmp_unborn.path().join("l3.sqlite")).unwrap();
+        let cfg3 = TsugiConfig {
+            merge_api_base: Some("http://127.0.0.1:9999/v1".to_string()),
+            ..Default::default()
+        };
+        let eng3 = TsugiEngine::with_components(
+            cfg3,
+            vault3,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+        let err3 = eng3
+            .run_permissioned_edit_session(tmp_unborn.path(), "edit", true, &[], |_| Ok(true))
+            .unwrap_err();
+        assert!(matches!(err3, TsugiError::PolicyViolation(_)));
+
+        // 4. Plain-text 0-edit response -> NoChanges and no pending SafetyVault snapshot
+        let (base_url, handle) = spawn_coordinator_edit_mock(vec![serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "No file changes are necessary."
+                }
+            }]
+        })]);
+        let vault4 = SafetyVault::open(&tmp.path().join("l4.sqlite")).unwrap();
+        let cfg4 = TsugiConfig {
+            merge_api_base: Some(base_url),
+            allow_escalated_file_edits: true,
+            ..Default::default()
+        };
+        let eng4 = TsugiEngine::with_components(
+            cfg4,
+            vault4,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+        let out = eng4
+            .run_permissioned_edit_session(tmp.path(), "check code", false, &[], |_| {
+                panic!("confirm_fn should not be called when 0 files were modified");
+            })
+            .unwrap();
+        assert_eq!(
+            out,
+            EditSessionOutcome::NoChanges {
+                note: "No file changes are necessary.".to_string()
+            }
+        );
+        assert!(eng4.latest_snapshot(tmp.path()).unwrap().is_none());
+        handle.join().unwrap();
+
+        // 5. Diff preview helper trims unchanged prefix/suffix cleanly
+        let preview = build_edit_diff_preview(Some("a\nb\nc\n"), "a\nx\nc\n");
+        assert_eq!(preview, vec!["- b".to_string(), "+ x".to_string()]);
     }
 }

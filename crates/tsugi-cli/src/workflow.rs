@@ -18,14 +18,14 @@ use tsugi_core::{
         AgentObservation, ConflictType, RepoState, ResolutionPlan, RiskTier, SessionTurn,
         SnapshotRecord,
     },
-    AgentPlanOutcome, ClarificationContext, ExecutionObserver, RecoveryExecutionOutcome,
-    TerminalObserver, TsugiEngine,
+    AgentPlanOutcome, ClarificationContext, EditSessionOutcome, EditSessionSummary,
+    ExecutionObserver, RecoveryExecutionOutcome, TerminalObserver, TsugiEngine,
 };
 
 use crate::{conflict_ui, setup, spinner, validate_auto_confirm_policy};
 
 /// Options controlling a single fix / conversational turn execution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct FixTurnOptions {
     pub auto_confirm: bool,
     pub force_dangerous: bool,
@@ -34,6 +34,7 @@ pub struct FixTurnOptions {
     pub offer_lazy_setup: bool,
     pub allow_explain_choice: bool,
     pub is_repl: bool,
+    pub allow_file_edits: bool,
 }
 
 /// User decision at plan confirmation time.
@@ -124,6 +125,9 @@ pub trait InteractionAdapter {
     fn on_undo_result(&mut self, snap: &SnapshotRecord, pushed_last: bool);
     fn on_no_undo_snapshot(&mut self);
     fn make_observer(&self, auto_confirm: bool) -> Box<dyn ExecutionObserver>;
+    fn confirm_file_edits(&mut self, _summary: &EditSessionSummary) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Production terminal adapter using ANSI output, spinner feedback, and stdin prompts.
@@ -411,6 +415,76 @@ impl InteractionAdapter for TerminalAdapter {
     fn make_observer(&self, auto_confirm: bool) -> Box<dyn ExecutionObserver> {
         Box::new(TerminalObserver::new(auto_confirm))
     }
+
+    fn confirm_file_edits(&mut self, summary: &EditSessionSummary) -> Result<bool> {
+        println!(
+            "\n  {} Escalated File Edits Preview ({})",
+            "📝".cyan().bold(),
+            summary.endpoint_model.cyan()
+        );
+        for file in &summary.files {
+            let tag = if file.created { "new file" } else { "modified" };
+            println!(
+                "\n  {} {} ({})",
+                "·".dimmed(),
+                file.path.white().bold(),
+                tag.dimmed()
+            );
+            if !file.diff_preview.is_empty() {
+                println!(
+                    "  {}",
+                    "┌── Diff Preview ────────────────────────────────".dimmed()
+                );
+                for line in &file.diff_preview {
+                    if line.starts_with('-') {
+                        println!("  {} {}", "│".dimmed(), line.red());
+                    } else if line.starts_with('+') {
+                        println!("  {} {}", "│".dimmed(), line.green());
+                    } else {
+                        println!("  {} {}", "│".dimmed(), line);
+                    }
+                }
+                println!("  {}", "└──".dimmed());
+            }
+        }
+
+        if let Some(ref cmd) = summary.verification_command {
+            let status_str = if summary.verification_passed {
+                "passed".green().bold().to_string()
+            } else {
+                "failed".red().bold().to_string()
+            };
+            println!(
+                "\n  {} Verification `{}`: {} (repair iterations: {})",
+                "🧪".cyan(),
+                cmd.white().bold(),
+                status_str,
+                summary.repair_iterations_used
+            );
+            if let Some(ref tail) = summary.verification_output_tail
+                && !tail.trim().is_empty()
+            {
+                for line in tail.lines().take(12) {
+                    println!("    {}", line.dimmed());
+                }
+            }
+        } else {
+            println!(
+                "\n  {} Verification: {}",
+                "🧪".dimmed(),
+                "none configured or detected".dimmed()
+            );
+        }
+
+        print!(
+            "\n  {} ",
+            "Apply these file edits? [y/N]:".yellow().bold()
+        );
+        io::stdout().flush().ok();
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
+        Ok(matches!(input.trim().to_lowercase().as_str(), "y" | "yes"))
+    }
 }
 
 fn handle_resolve_conflicts(
@@ -540,6 +614,87 @@ pub fn run_fix_turn(
     // instead of invoking the local 1.5B LLM unnecessarily.
     let _ = resolved_conflicts_first;
     let effective_intent = user_intent;
+
+    if opts.allow_file_edits && !effective_intent.trim().is_empty() && state.conflicts.is_empty() {
+        if opts.json_output {
+            anyhow::bail!(
+                "Permissioned non-Git file edit mode is interactive and does not support `--json`."
+            );
+        }
+        validate_auto_confirm_policy(
+            RiskTier::MutatingSafe,
+            false,
+            opts.auto_confirm,
+            opts.force_dangerous,
+        )?;
+        let edit_outcome = engine.run_permissioned_edit_session(
+            repo_path,
+            effective_intent,
+            opts.allow_file_edits,
+            session_history,
+            |summary| {
+                if opts.auto_confirm {
+                    Ok(true)
+                } else {
+                    adapter.confirm_file_edits(summary).map_err(|e| {
+                        tsugi_core::types::TsugiError::ExecutionFailed {
+                            cmd: "confirm_file_edits".to_string(),
+                            reason: e.to_string(),
+                        }
+                    })
+                }
+            },
+        )?;
+
+        return match edit_outcome {
+            EditSessionOutcome::NoChanges { note } => {
+                adapter.on_reply("No file edits required", &note, &[]);
+                Ok(TurnOutcome::Replied {
+                    reply: note,
+                    outcome_note: Some("edit session made no changes".to_string()),
+                })
+            }
+            EditSessionOutcome::Applied { summary } => {
+                let verify_note = summary
+                    .verification_command
+                    .as_ref()
+                    .map(|c| format!(" (verified via `{c}`)"))
+                    .unwrap_or_default();
+                let hint = if opts.is_repl {
+                    "type `undo` to revert"
+                } else {
+                    "run `tsugi undo` to revert"
+                };
+                adapter.on_info(&format!(
+                    "{} Applied {} file edit(s){verify_note} ({hint}).",
+                    "✔".green().bold(),
+                    summary.files.len()
+                ));
+                Ok(TurnOutcome::Completed {
+                    root_cause: format!("Applied {} file edit(s)", summary.files.len()),
+                    executed_commands: summary
+                        .files
+                        .iter()
+                        .map(|f| format!("edit:{}", f.path))
+                        .collect(),
+                    outcome_note: summary
+                        .verification_command
+                        .map(|c| format!("verified via `{c}`")),
+                })
+            }
+            EditSessionOutcome::RolledBack { summary } => {
+                adapter.on_info(&format!(
+                    "{} Declined {} file edit(s); SafetyVault rolled back all changes.",
+                    "✖".red().bold(),
+                    summary.files.len()
+                ));
+                Ok(TurnOutcome::Skipped {
+                    root_cause: format!("Declined {} file edit(s)", summary.files.len()),
+                    outcome_note: Some("rolled back by user".to_string()),
+                })
+            }
+        };
+    }
 
     let progress_label = if opts.is_repl {
         "Thinking..."
@@ -787,6 +942,7 @@ mod tests {
 
     struct ScriptedAdapter {
         approval: PlanApproval,
+        file_edit_approval: bool,
         undo_confirm: bool,
         clarification: Option<String>,
         observer_auto_confirm: bool,
@@ -794,12 +950,14 @@ mod tests {
         captured_setup_calls: usize,
         captured_observer_auto: Arc<Mutex<Vec<bool>>>,
         captured_replies: Vec<String>,
+        captured_edit_summaries: Vec<EditSessionSummary>,
     }
 
     impl ScriptedAdapter {
         fn new(approval: PlanApproval, undo_confirm: bool) -> Self {
             Self {
                 approval,
+                file_edit_approval: false,
                 undo_confirm,
                 clarification: Some("keep local".to_string()),
                 observer_auto_confirm: false,
@@ -807,6 +965,7 @@ mod tests {
                 captured_setup_calls: 0,
                 captured_observer_auto: Arc::new(Mutex::new(Vec::new())),
                 captured_replies: Vec::new(),
+                captured_edit_summaries: Vec::new(),
             }
         }
     }
@@ -874,6 +1033,11 @@ mod tests {
             self.captured_observer_auto.lock().unwrap().push(auto_confirm);
             Box::new(CapturingObserver::new(self.observer_auto_confirm))
         }
+
+        fn confirm_file_edits(&mut self, summary: &EditSessionSummary) -> Result<bool> {
+            self.captured_edit_summaries.push(summary.clone());
+            Ok(self.file_edit_approval)
+        }
     }
 
     fn init_repo(dir: &Path) {
@@ -926,6 +1090,7 @@ mod tests {
                 offer_lazy_setup: true,
                 allow_explain_choice: true,
                 is_repl: true,
+                ..Default::default()
             },
             &mut adapter,
         )
@@ -948,6 +1113,7 @@ mod tests {
                 offer_lazy_setup: true,
                 allow_explain_choice: true,
                 is_repl: true,
+                ..Default::default()
             },
             &mut interactive_adapter,
         )
@@ -983,6 +1149,7 @@ mod tests {
                 offer_lazy_setup: true,
                 allow_explain_choice: true,
                 is_repl: true,
+                ..Default::default()
             },
             &mut adapter,
         )
@@ -1031,5 +1198,181 @@ mod tests {
             *accept_adapter.captured_undo_push_warning.lock().unwrap(),
             vec![true]
         );
+    }
+
+    fn spawn_edit_mock_server(
+        responses: Vec<serde_json::Value>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for body_json in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).unwrap();
+                    if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = hdr.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut buf = vec![0u8; content_len];
+                    reader.read_exact(&mut buf).unwrap();
+                }
+                let body = body_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().ok();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn test_run_fix_turn_allow_file_edits_dispatch_approve_and_decline() {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+
+        let tool_write = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "write_repo_file",
+                            "arguments": serde_json::json!({
+                                "path": "a.txt",
+                                "content": "updated\n",
+                                "rationale": "update greeting"
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let tool_finish = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [{
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {
+                            "name": "finish_repair",
+                            "arguments": serde_json::json!({
+                                "summary": "Updated a.txt"
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let (base_url, handle) = spawn_edit_mock_server(vec![
+            tool_write.clone(),
+            tool_finish.clone(),
+            tool_write,
+            tool_finish,
+        ]);
+
+        let cfg = TsugiConfig {
+            merge_api_base: Some(base_url),
+            merge_model: Some("test-edit-model".to_string()),
+            auto_detect_verify_cmd: false,
+            ..Default::default()
+        };
+        let vault = SafetyVault::open(&tmp.path().join("ledger.sqlite")).unwrap();
+        let engine = TsugiEngine::with_components(
+            cfg,
+            vault,
+            Box::new(MockInferenceBackend::with_default_test_plan()),
+        );
+
+        // 1. JSON output must be rejected cleanly in edit mode
+        let mut json_adapter = ScriptedAdapter::new(PlanApproval::Approve, false);
+        let json_err = run_fix_turn(
+            &engine,
+            tmp.path(),
+            "update a.txt",
+            &[],
+            FixTurnOptions {
+                json_output: true,
+                allow_file_edits: true,
+                ..Default::default()
+            },
+            &mut json_adapter,
+        )
+        .expect_err("--json must be refused in edit mode");
+        assert!(json_err.to_string().contains("--json"));
+
+        // 2. Decline rolls back a.txt to original content
+        let mut decline_adapter = ScriptedAdapter::new(PlanApproval::Approve, false);
+        decline_adapter.file_edit_approval = false;
+        let decline_out = run_fix_turn(
+            &engine,
+            tmp.path(),
+            "update a.txt",
+            &[],
+            FixTurnOptions {
+                allow_file_edits: true,
+                is_repl: true,
+                ..Default::default()
+            },
+            &mut decline_adapter,
+        )
+        .unwrap();
+        assert!(matches!(decline_out, TurnOutcome::Skipped { .. }));
+        assert_eq!(decline_adapter.captured_edit_summaries.len(), 1);
+        assert_eq!(decline_adapter.captured_edit_summaries[0].files[0].path, "a.txt");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "hello\n"
+        );
+
+        // 3. Approve persists verified edit and records SafetyVault entry
+        let mut approve_adapter = ScriptedAdapter::new(PlanApproval::Approve, false);
+        approve_adapter.file_edit_approval = true;
+        let approve_out = run_fix_turn(
+            &engine,
+            tmp.path(),
+            "update a.txt",
+            &[],
+            FixTurnOptions {
+                allow_file_edits: true,
+                is_repl: true,
+                ..Default::default()
+            },
+            &mut approve_adapter,
+        )
+        .unwrap();
+        assert!(matches!(approve_out, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "updated\n"
+        );
+
+        handle.join().unwrap();
     }
 }

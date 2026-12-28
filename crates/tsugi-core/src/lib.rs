@@ -42,14 +42,17 @@ pub mod merge_resolver;
 pub mod read_tools;
 
 // Re-export primary deep types and seams
-pub use coordinator::{AgentPlanOutcome, PlanOutcome, RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine};
+pub use coordinator::{
+    AgentPlanOutcome, EditFileSummary, EditSessionOutcome, EditSessionSummary, PlanOutcome,
+    RecoveryExecutionOutcome, ResolutionOutcome, TsugiEngine,
+};
 pub use types::{
     BackendProtocol, ClarificationContext, EscalatedEndpoint, EscalationTaskKind, InferenceRoute,
     ReadOnlyToolCall,
 };
 pub use backend_client::{
-    RepairToolAction, StructuredMergeResult, ToolCallInvocation, ToolTurnMessage, ToolTurnResponse,
-    select_inference_route,
+    ESCALATED_EDIT_SYSTEM_PROMPT, RepairToolAction, StructuredMergeResult, ToolCallInvocation,
+    ToolTurnMessage, ToolTurnResponse, select_escalation_endpoint, select_inference_route,
 };
 pub use safety_vault::SafetyVault;
 pub use executor::{ConfirmationResult, ExecutionObserver, TerminalObserver, CapturingObserver};

@@ -44,6 +44,24 @@ Safety rules:
 - Stash uncommitted changes before destructive operations.
 - Put a single git command per execution step (never use `;`, `|`, or newlines in `cmd`)."#;
 
+pub const ESCALATED_EDIT_SYSTEM_PROMPT: &str = r#"You are tsugi, an enterprise-grade repository code-editing and verification assistant operating in permissioned edit/test mode.
+You receive [REPO_STATE], optional REPO_RULES, optional PREVIOUS_TURNS, and the developer's USER_REQUEST.
+Use the provided bounded tools to inspect and edit repository files cleanly:
+- `read_file`: read a bounded line range (up to 400 lines / 32 KiB) from a repository-relative file
+- `list_files`: list tracked and non-ignored repository files (respects `.gitignore`), with optional directory and glob pattern
+- `search_code`: search repository files for a literal substring or extended regex (`regex: true`, `case_insensitive: true`)
+- `git_show_commit`: inspect a single commit's metadata and diff
+- `git_inspect`: run a strictly read-only git command (e.g. `git status`, `git diff`, `git log -n 5`)
+- `patch_repo_file`: replace an exact unique substring within a repository-relative file
+- `write_repo_file`: write complete content to a new or existing repository-relative file
+- `finish_repair`: call once all requested edits are complete and repository verification should run
+
+Rules:
+1. Inspect existing files first when modifying code so edits match surrounding style, types, and tests.
+2. Only edit repository-relative source/config/test files needed for the user's request; NEVER attempt to write `.git/`, paths outside the repository (`..`), or generated lockfiles.
+3. NEVER emit `<<<<<<<`, `|||||||`, `=======`, or `>>>>>>>` conflict markers in any file.
+4. If the request only asks a question or requires no file edits, respond directly in plain text with no write tool calls."#;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Public Tool & Response Types (used by M2 & M3)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -207,7 +225,9 @@ fn build_openai_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
     Some(build_openai_endpoint_for_url(&base_url, config))
 }
 
-fn select_escalation_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
+/// Select any configured escalated endpoint (`merge_api_base` preferred over `openai_api_base`),
+/// independent of task-specific escalation flags.
+pub fn select_escalation_endpoint(config: &TsugiConfig) -> Option<EscalatedEndpoint> {
     build_merge_endpoint(config).or_else(|| build_openai_endpoint(config))
 }
 
@@ -342,6 +362,27 @@ fn build_endpoint_url(endpoint: &EscalatedEndpoint) -> String {
                 format!("{base}/v1beta/models/{}:generateContent", endpoint.model)
             }
         }
+    }
+}
+
+fn build_streaming_endpoint_url(endpoint: &EscalatedEndpoint) -> String {
+    let url = build_endpoint_url(endpoint);
+    if endpoint.protocol != BackendProtocol::Gemini {
+        return url;
+    }
+    let rewritten = if url.contains(":streamGenerateContent") {
+        url
+    } else if url.contains(":generateContent") {
+        url.replacen(":generateContent", ":streamGenerateContent", 1)
+    } else {
+        url
+    };
+    if rewritten.contains("alt=sse") {
+        rewritten
+    } else if rewritten.contains('?') {
+        format!("{rewritten}&alt=sse")
+    } else {
+        format!("{rewritten}?alt=sse")
     }
 }
 
@@ -1046,36 +1087,47 @@ fn parse_tool_turn_response(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Plain Completion Entry Point (All 3 Protocols)
+// Plain Completion Entry Points (All 3 Protocols: Buffered & SSE Streaming)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Execute a non-tool text/JSON completion across `OpenAiCompatible`, `Anthropic`, or `Gemini`.
-pub fn query_plain_completion(
+fn build_plain_completion_payload(
     endpoint: &EscalatedEndpoint,
     system_prompt: &str,
     user_prompt: &str,
     max_tokens: usize,
-    config: &TsugiConfig,
-) -> Result<String, TsugiError> {
-    let payload = match endpoint.protocol {
-        BackendProtocol::OpenAiCompatible => json!({
-            "model": endpoint.model,
-            "temperature": 0.1,
-            "max_tokens": max_tokens,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        }),
-        BackendProtocol::Anthropic => json!({
-            "model": endpoint.model,
-            "max_tokens": max_tokens,
-            "temperature": 0.1,
-            "system": system_prompt,
-            "messages": [
-                { "role": "user", "content": user_prompt }
-            ]
-        }),
+    stream: bool,
+) -> Value {
+    match endpoint.protocol {
+        BackendProtocol::OpenAiCompatible => {
+            let mut obj = json!({
+                "model": endpoint.model,
+                "temperature": 0.1,
+                "max_tokens": max_tokens,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ]
+            });
+            if stream && let Some(map) = obj.as_object_mut() {
+                map.insert("stream".to_string(), json!(true));
+            }
+            obj
+        }
+        BackendProtocol::Anthropic => {
+            let mut obj = json!({
+                "model": endpoint.model,
+                "max_tokens": max_tokens,
+                "temperature": 0.1,
+                "system": system_prompt,
+                "messages": [
+                    { "role": "user", "content": user_prompt }
+                ]
+            });
+            if stream && let Some(map) = obj.as_object_mut() {
+                map.insert("stream".to_string(), json!(true));
+            }
+            obj
+        }
         BackendProtocol::Gemini => json!({
             "systemInstruction": {
                 "parts": [{ "text": system_prompt }]
@@ -1091,10 +1143,14 @@ pub fn query_plain_completion(
                 "maxOutputTokens": max_tokens
             }
         }),
-    };
+    }
+}
 
-    let val = send_protocol_json(endpoint, &payload, config)?;
-    match endpoint.protocol {
+fn extract_plain_completion_text(
+    protocol: BackendProtocol,
+    val: &Value,
+) -> Result<String, TsugiError> {
+    match protocol {
         BackendProtocol::OpenAiCompatible => val["choices"][0]["message"]["content"]
             .as_str()
             .map(|s| s.trim().to_string())
@@ -1146,6 +1202,235 @@ pub fn query_plain_completion(
                 Ok(joined)
             }
         }
+    }
+}
+
+/// Execute a non-tool text/JSON completion across `OpenAiCompatible`, `Anthropic`, or `Gemini`.
+pub fn query_plain_completion(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    config: &TsugiConfig,
+) -> Result<String, TsugiError> {
+    let payload = build_plain_completion_payload(endpoint, system_prompt, user_prompt, max_tokens, false);
+    let val = send_protocol_json(endpoint, &payload, config)?;
+    extract_plain_completion_text(endpoint.protocol, &val)
+}
+
+/// Execute a streaming non-tool text completion across `OpenAiCompatible`, `Anthropic`, or `Gemini`,
+/// forwarding each parsed SSE delta chunk immediately to `on_delta` while falling back cleanly
+/// when a proxy/server responds with non-streaming `application/json`.
+pub fn query_plain_completion_streaming(
+    endpoint: &EscalatedEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    config: &TsugiConfig,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, TsugiError> {
+    use std::io::BufRead;
+
+    let client = escalated_http_client()?;
+    let url = build_streaming_endpoint_url(endpoint);
+    let api_key = resolve_api_key(config, endpoint);
+    let payload = build_plain_completion_payload(endpoint, system_prompt, user_prompt, max_tokens, true);
+
+    let req = apply_protocol_auth_headers(
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream, application/json")
+            .body(payload.to_string()),
+        endpoint.protocol,
+        api_key.as_deref(),
+    );
+
+    debug!("Sending streaming {:?} request to {}", endpoint.protocol, url);
+
+    let sanitized_url = redact_secret_text(&url, api_key.as_deref());
+    let resp = req.send().map_err(|e| {
+        TsugiError::InferenceError(format!(
+            "Streaming HTTP request to {sanitized_url} failed: {}",
+            redact_secret_text(&e.to_string(), api_key.as_deref())
+        ))
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().unwrap_or_default();
+        return Err(TsugiError::InferenceError(format!(
+            "Endpoint {sanitized_url} returned HTTP {status}: {}",
+            redact_secret_text(&body, api_key.as_deref())
+        )));
+    }
+
+    let is_json_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    let emit_json_fallback = |raw_json: &str, on_delta: &mut dyn FnMut(&str)| -> Result<String, TsugiError> {
+        let val = serde_json::from_str::<Value>(raw_json).map_err(|e| {
+            TsugiError::InferenceError(format!("Invalid JSON from endpoint {sanitized_url}: {e}"))
+        })?;
+        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+            return Err(TsugiError::InferenceError(format!(
+                "Endpoint {sanitized_url} returned error: {}",
+                redact_secret_text(&err.to_string(), api_key.as_deref())
+            )));
+        }
+        let full = extract_plain_completion_text(endpoint.protocol, &val)?;
+        on_delta(&full);
+        Ok(full)
+    };
+
+    if is_json_ct {
+        let text = resp.text().map_err(|e| {
+            TsugiError::InferenceError(format!(
+                "Failed reading response body from {sanitized_url}: {}",
+                redact_secret_text(&e.to_string(), api_key.as_deref())
+            ))
+        })?;
+        return emit_json_fallback(&text, on_delta);
+    }
+
+    let mut reader = std::io::BufReader::new(resp);
+    let mut accumulated = String::new();
+    let mut saw_sse = false;
+    let mut current_event: Option<String> = None;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let read_bytes = reader.read_line(&mut line).map_err(|e| {
+            TsugiError::InferenceError(format!(
+                "Failed reading SSE stream from {sanitized_url}: {}",
+                redact_secret_text(&e.to_string(), api_key.as_deref())
+            ))
+        })?;
+        if read_bytes == 0 {
+            break;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            current_event = None;
+            continue;
+        }
+
+        if !saw_sse && trimmed.starts_with('{') {
+            let mut raw_json = trimmed.to_string();
+            std::io::Read::read_to_string(&mut reader, &mut raw_json).map_err(|e| {
+                TsugiError::InferenceError(format!(
+                    "Failed reading JSON fallback body from {sanitized_url}: {}",
+                    redact_secret_text(&e.to_string(), api_key.as_deref())
+                ))
+            })?;
+            return emit_json_fallback(&raw_json, on_delta);
+        }
+
+        if let Some(evt) = trimmed.strip_prefix("event:") {
+            saw_sse = true;
+            current_event = Some(evt.trim().to_string());
+            continue;
+        }
+
+        let Some(raw_payload) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        saw_sse = true;
+        let payload = raw_payload.trim();
+        if payload.is_empty() {
+            continue;
+        }
+        if payload == "[DONE]" {
+            break;
+        }
+
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+
+        match endpoint.protocol {
+            BackendProtocol::OpenAiCompatible => {
+                if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+                    return Err(TsugiError::InferenceError(format!(
+                        "Streaming error from {sanitized_url}: {}",
+                        redact_secret_text(&err.to_string(), api_key.as_deref())
+                    )));
+                }
+                if let Some(chunk) = val
+                    .get("choices")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c0| c0.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(|s| s.as_str())
+                    && !chunk.is_empty()
+                {
+                    accumulated.push_str(chunk);
+                    on_delta(chunk);
+                }
+            }
+            BackendProtocol::Anthropic => {
+                let evt_type = val
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .or(current_event.as_deref());
+                if evt_type == Some("error") || val.get("error").is_some_and(|e| !e.is_null()) {
+                    return Err(TsugiError::InferenceError(format!(
+                        "Anthropic streaming error from {sanitized_url}: {}",
+                        redact_secret_text(&val.to_string(), api_key.as_deref())
+                    )));
+                }
+                if evt_type == Some("content_block_delta")
+                    && let Some(delta) = val.get("delta")
+                    && delta.get("type").and_then(|t| t.as_str()) == Some("text_delta")
+                    && let Some(chunk) = delta.get("text").and_then(|t| t.as_str())
+                    && !chunk.is_empty()
+                {
+                    accumulated.push_str(chunk);
+                    on_delta(chunk);
+                }
+                if evt_type == Some("message_stop") {
+                    break;
+                }
+            }
+            BackendProtocol::Gemini => {
+                if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+                    return Err(TsugiError::InferenceError(format!(
+                        "Gemini streaming error from {sanitized_url}: {}",
+                        redact_secret_text(&err.to_string(), api_key.as_deref())
+                    )));
+                }
+                if let Some(parts) = val
+                    .get("candidates")
+                    .and_then(|c| c.get(0))
+                    .and_then(|c0| c0.get("content"))
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                {
+                    for part in parts {
+                        if let Some(chunk) = part.get("text").and_then(|t| t.as_str())
+                            && !chunk.is_empty()
+                        {
+                            accumulated.push_str(chunk);
+                            on_delta(chunk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let trimmed = accumulated.trim().to_string();
+    if trimmed.is_empty() {
+        Err(TsugiError::InferenceError(format!(
+            "Streaming completion from {sanitized_url} returned empty text"
+        )))
+    } else {
+        Ok(trimmed)
     }
 }
 
@@ -3429,5 +3714,309 @@ mod tests {
 
         assert!(!err.contains(secret), "API key leaked in error: {err}");
         assert!(err.contains("[REDACTED]"), "expected [REDACTED] marker in error: {err}");
+    }
+
+    fn spawn_raw_http_server(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<CapturedRequest>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw mock listener");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+
+        let handle = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for (status, content_type, body_text) in responses {
+                let (mut stream, _) = listener.accept().expect("accept connection");
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+
+                let mut headers_lower = String::new();
+                let mut content_length: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line == "\n" || line.is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse::<usize>().unwrap_or(0);
+                    }
+                    headers_lower.push_str(&lower);
+                }
+
+                let mut body_bytes = vec![0u8; content_length];
+                if content_length > 0 {
+                    reader.read_exact(&mut body_bytes).unwrap();
+                }
+                let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                captured.push(CapturedRequest {
+                    path,
+                    headers_lower,
+                    body,
+                });
+
+                let status_text = if status == 200 { "OK" } else { "ERROR" };
+                let http_resp = format!(
+                    "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_text.len(),
+                    body_text
+                );
+                stream.write_all(http_resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+            captured
+        });
+
+        (url, handle)
+    }
+
+    #[test]
+    fn test_build_streaming_endpoint_url_rewrites_gemini_variants() {
+        let ep_root = EscalatedEndpoint {
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            protocol: BackendProtocol::Gemini,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 2048,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        assert_eq!(
+            build_streaming_endpoint_url(&ep_root),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+
+        let ep_full = EscalatedEndpoint {
+            base_url: "http://127.0.0.1:9000/v1beta/models/gemini-2.5-pro:generateContent"
+                .to_string(),
+            ..ep_root
+        };
+        assert_eq!(
+            build_streaming_endpoint_url(&ep_full),
+            "http://127.0.0.1:9000/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn test_query_plain_completion_streaming_sse_all_three_protocols() {
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OpenAI \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"stream \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let anthropic_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic \"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"stream ok\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        )
+        .to_string();
+        let gemini_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stream \"},{\"text\":\"ok\"}]}}]}\n\n"
+        )
+        .to_string();
+
+        let (url, handle) = spawn_raw_http_server(vec![
+            (200, "text/event-stream", openai_sse),
+            (200, "text/event-stream", anthropic_sse),
+            (200, "text/event-stream", gemini_sse),
+        ]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some("stream-key".to_string()),
+            ..Default::default()
+        };
+
+        // 1. OpenAI
+        let ep_oai = EscalatedEndpoint {
+            base_url: format!("{url}/v1"),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: cfg.merge_api_key.clone(),
+            context_tokens: 32768,
+            generation_tokens: 2048,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let mut oai_deltas = Vec::new();
+        let oai_full =
+            query_plain_completion_streaming(&ep_oai, "sys", "usr", 512, &cfg, &mut |d| {
+                oai_deltas.push(d.to_string())
+            })
+            .unwrap();
+        assert_eq!(oai_deltas, vec!["OpenAI ", "stream ", "ok"]);
+        assert_eq!(oai_full, "OpenAI stream ok");
+
+        // 2. Anthropic
+        let ep_ant = EscalatedEndpoint {
+            base_url: url.clone(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            protocol: BackendProtocol::Anthropic,
+            ..ep_oai.clone()
+        };
+        let mut ant_deltas = Vec::new();
+        let ant_full =
+            query_plain_completion_streaming(&ep_ant, "sys", "usr", 512, &cfg, &mut |d| {
+                ant_deltas.push(d.to_string())
+            })
+            .unwrap();
+        assert_eq!(ant_deltas, vec!["Anthropic ", "stream ok"]);
+        assert_eq!(ant_full, "Anthropic stream ok");
+
+        // 3. Gemini (with base_url already ending in :generateContent)
+        let ep_gem = EscalatedEndpoint {
+            base_url: format!("{url}/v1beta/models/gemini-2.5-pro:generateContent"),
+            model: "gemini-2.5-pro".to_string(),
+            protocol: BackendProtocol::Gemini,
+            ..ep_oai
+        };
+        let mut gem_deltas = Vec::new();
+        let gem_full =
+            query_plain_completion_streaming(&ep_gem, "sys", "usr", 512, &cfg, &mut |d| {
+                gem_deltas.push(d.to_string())
+            })
+            .unwrap();
+        assert_eq!(gem_deltas, vec!["Gemini ", "stream ", "ok"]);
+        assert_eq!(gem_full, "Gemini stream ok");
+
+        let reqs = handle.join().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].path, "/v1/chat/completions");
+        assert_eq!(reqs[0].body["stream"], json!(true));
+        assert_eq!(reqs[1].path, "/v1/messages");
+        assert_eq!(reqs[1].body["stream"], json!(true));
+        assert_eq!(
+            reqs[2].path,
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn test_query_plain_completion_streaming_non_sse_json_fallback() {
+        let json_ct_body = json!({
+            "choices": [{ "message": { "content": "Buffered proxy reply" } }]
+        })
+        .to_string();
+        let raw_json_body = json!({
+            "content": [{ "type": "text", "text": "Fallback without JSON content-type" }]
+        })
+        .to_string();
+
+        let (url, _handle) = spawn_raw_http_server(vec![
+            (200, "application/json", json_ct_body),
+            (200, "text/plain", raw_json_body),
+        ]);
+        let cfg = TsugiConfig::default();
+
+        let ep_oai = EscalatedEndpoint {
+            base_url: url.clone(),
+            model: "gpt-4o".to_string(),
+            protocol: BackendProtocol::OpenAiCompatible,
+            api_key_env: None,
+            inline_api_key: None,
+            context_tokens: 32768,
+            generation_tokens: 2048,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let mut d1 = Vec::new();
+        let res1 = query_plain_completion_streaming(&ep_oai, "sys", "usr", 256, &cfg, &mut |d| {
+            d1.push(d.to_string())
+        })
+        .unwrap();
+        assert_eq!(d1, vec!["Buffered proxy reply"]);
+        assert_eq!(res1, "Buffered proxy reply");
+
+        let ep_ant = EscalatedEndpoint {
+            protocol: BackendProtocol::Anthropic,
+            ..ep_oai
+        };
+        let mut d2 = Vec::new();
+        let res2 = query_plain_completion_streaming(&ep_ant, "sys", "usr", 256, &cfg, &mut |d| {
+            d2.push(d.to_string())
+        })
+        .unwrap();
+        assert_eq!(d2, vec!["Fallback without JSON content-type"]);
+        assert_eq!(res2, "Fallback without JSON content-type");
+    }
+
+    #[test]
+    fn test_query_plain_completion_streaming_sse_errors_and_secret_redaction() {
+        let secret = "sk-stream-secret-99887766";
+        let ant_err_sse = format!(
+            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"partial\"}}}}\n\nevent: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"bad token {secret}\"}}}}\n\n"
+        );
+        let gem_err_sse = format!(
+            "data: {{\"error\":{{\"code\":403,\"message\":\"denied {secret}\"}}}}\n\n"
+        );
+        let http_err_body = format!("{{\"error\":\"unauthorized {secret}\"}}");
+
+        let (url, _handle) = spawn_raw_http_server(vec![
+            (200, "text/event-stream", ant_err_sse),
+            (200, "text/event-stream", gem_err_sse),
+            (401, "application/json", http_err_body),
+        ]);
+        let cfg = TsugiConfig {
+            merge_api_key: Some(secret.to_string()),
+            ..Default::default()
+        };
+
+        let ep_ant = EscalatedEndpoint {
+            base_url: url.clone(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            protocol: BackendProtocol::Anthropic,
+            api_key_env: None,
+            inline_api_key: Some(secret.to_string()),
+            context_tokens: 32768,
+            generation_tokens: 2048,
+            max_agent_steps: 12,
+            source_is_merge_config: true,
+        };
+        let mut ant_chunks = Vec::new();
+        let err1 =
+            query_plain_completion_streaming(&ep_ant, "sys", "usr", 256, &cfg, &mut |d| {
+                ant_chunks.push(d.to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(ant_chunks, vec!["partial"]);
+        assert!(!err1.contains(secret), "secret leaked in Anthropic SSE error: {err1}");
+        assert!(err1.contains("[REDACTED]"));
+
+        let ep_gem = EscalatedEndpoint {
+            protocol: BackendProtocol::Gemini,
+            model: "gemini-2.5-pro".to_string(),
+            ..ep_ant.clone()
+        };
+        let err2 = query_plain_completion_streaming(&ep_gem, "sys", "usr", 256, &cfg, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(!err2.contains(secret), "secret leaked in Gemini SSE error: {err2}");
+        assert!(err2.contains("[REDACTED]"));
+
+        let ep_oai = EscalatedEndpoint {
+            protocol: BackendProtocol::OpenAiCompatible,
+            model: "gpt-4o".to_string(),
+            ..ep_ant
+        };
+        let err3 = query_plain_completion_streaming(&ep_oai, "sys", "usr", 256, &cfg, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(!err3.contains(secret), "secret leaked in HTTP 401 error: {err3}");
+        assert!(err3.contains("[REDACTED]"));
     }
 }

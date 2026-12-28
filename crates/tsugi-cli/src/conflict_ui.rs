@@ -14,6 +14,7 @@ use colored::Colorize;
 use tsugi_core::backend_client::select_inference_route;
 use tsugi_core::merge_resolver::{
     self, BatchMergeResult, BatchSynthesisPlan, LockfileOutcome, VerificationSource,
+    VerificationTarget,
 };
 use tsugi_core::types::{
     ConflictEntry, ConflictType, EscalationTaskKind, InferenceRoute, RepoState,
@@ -294,6 +295,76 @@ fn format_verification_source_label(source: &VerificationSource) -> &'static str
         VerificationSource::PackageJson => "auto-detected from package.json",
         VerificationSource::PyprojectToml => "auto-detected from pyproject.toml",
         VerificationSource::GoMod => "auto-detected from go.mod",
+    }
+}
+
+#[cfg(test)]
+fn format_targeted_verification_lines(targets: &[VerificationTarget]) -> Vec<String> {
+    if targets.is_empty() {
+        return vec!["Verification: none configured or detected".to_string()];
+    }
+    if targets.len() == 1 {
+        let t = &targets[0];
+        let src = format_verification_source_label(&t.source);
+        return vec![match t.package_label {
+            Some(ref label) => format!("Verification ({src}, target: {label}): {}", t.command),
+            None => format!("Verification ({src}): {}", t.command),
+        }];
+    }
+    let mut lines = vec![format!("Verification ({} targets):", targets.len())];
+    for t in targets {
+        lines.push(format!(
+            "{} ({})",
+            merge_resolver::format_verification_target_label(t),
+            format_verification_source_label(&t.source)
+        ));
+    }
+    lines
+}
+
+fn print_targeted_verifications(targets: &[VerificationTarget]) {
+    if targets.is_empty() {
+        println!(
+            "  {} Verification: {}",
+            "🧪".dimmed(),
+            "none configured or detected".dimmed()
+        );
+        return;
+    }
+    if targets.len() == 1 {
+        let t = &targets[0];
+        let src = format_verification_source_label(&t.source);
+        match t.package_label {
+            Some(ref label) => println!(
+                "  {} Verification ({}, target: {}): {}",
+                "🧪".cyan(),
+                src.dimmed(),
+                label.cyan(),
+                t.command.white().bold()
+            ),
+            None => println!(
+                "  {} Verification ({}): {}",
+                "🧪".cyan(),
+                src.dimmed(),
+                t.command.white().bold()
+            ),
+        }
+        return;
+    }
+    println!(
+        "  {} Verification ({} targets):",
+        "🧪".cyan(),
+        targets.len()
+    );
+    for t in targets {
+        println!(
+            "    {} {} ({})",
+            "·".dimmed(),
+            merge_resolver::format_verification_target_label(t)
+                .white()
+                .bold(),
+            format_verification_source_label(&t.source).dimmed()
+        );
     }
 }
 
@@ -638,23 +709,10 @@ where
         format_routing_mode_label(&route).cyan().bold()
     );
 
-    match merge_resolver::detect_repo_verification(repo_path, engine.config()) {
-        Some(vplan) => {
-            println!(
-                "  {} Verification ({}): {}",
-                "🧪".cyan(),
-                format_verification_source_label(&vplan.source).dimmed(),
-                vplan.command.white().bold()
-            );
-        }
-        None => {
-            println!(
-                "  {} Verification: {}",
-                "🧪".dimmed(),
-                "none configured or detected".dimmed()
-            );
-        }
-    }
+    let affected_paths: Vec<String> = selected_conflicts.iter().map(|c| c.path.clone()).collect();
+    let verify_targets =
+        merge_resolver::detect_targeted_verifications(repo_path, &affected_paths, engine.config());
+    print_targeted_verifications(&verify_targets);
 
     let mut tree_conflicts = Vec::new();
     let mut batch_targets = Vec::new();
@@ -898,5 +956,24 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("markers cleared (--ours); run npm install"))
         );
+
+        let targets = vec![
+            VerificationTarget {
+                command: "npm run typecheck".to_string(),
+                working_dir: std::path::PathBuf::from("apps/web"),
+                source: VerificationSource::PackageJson,
+                package_label: Some("apps/web".to_string()),
+            },
+            VerificationTarget {
+                command: "pytest".to_string(),
+                working_dir: std::path::PathBuf::from("services/api"),
+                source: VerificationSource::PyprojectToml,
+                package_label: Some("services/api".to_string()),
+            },
+        ];
+        let lines = format_targeted_verification_lines(&targets);
+        assert_eq!(lines[0], "Verification (2 targets):");
+        assert!(lines[1].contains("[apps/web] npm run typecheck"));
+        assert!(lines[2].contains("[services/api] pytest"));
     }
 }

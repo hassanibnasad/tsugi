@@ -88,6 +88,10 @@ struct Cli {
     /// Output in JSON format (for scripting/integration)
     #[arg(long, global = true)]
     json: bool,
+
+    /// Opt in to escalated non-Git file edits & test/build verification for this invocation
+    #[arg(long, global = true)]
+    allow_edit: bool,
 }
 
 #[derive(Subcommand)]
@@ -295,7 +299,14 @@ pub fn run() {
     // Execute the command (defaults to Fix with auto-diagnosis if invoked as bare `tsugi` or `git tsugi`)
     let result = match cli.command {
         Some(Commands::Fix { intent }) => {
-            cmd_fix(&repo_path, &intent.join(" "), cli.yes, cli.force_dangerous, cli.json)
+            cmd_fix(
+                &repo_path,
+                &intent.join(" "),
+                cli.yes,
+                cli.force_dangerous,
+                cli.json,
+                cli.allow_edit,
+            )
         }
         Some(Commands::Diagnose) => cmd_diagnose(&repo_path, cli.json),
         Some(Commands::Undo) => cmd_undo(&repo_path),
@@ -339,16 +350,23 @@ pub fn run() {
         Some(Commands::Init { shell }) => shell::print_shell_init(&shell),
         Some(Commands::Cleanup { days }) => cmd_cleanup(&repo_path, days),
         Some(Commands::Split { dry_run }) => cmd_split(&repo_path, dry_run, cli.yes, cli.json),
-        Some(Commands::Chat) => cmd_chat(&repo_path),
+        Some(Commands::Chat) => cmd_chat(&repo_path, cli.allow_edit),
         Some(Commands::Explain { cmd }) => cmd_explain(&repo_path, &cmd.join(" ")),
         Some(Commands::PrReady { base }) => cmd_pr_ready(&repo_path, base.as_deref()),
         Some(Commands::Recover { limit }) => cmd_recover(&repo_path, limit),
         Some(Commands::Log { limit, analyze }) => cmd_log(&repo_path, limit, analyze),
         None => {
             if cli.json {
-                cmd_fix(&repo_path, "", cli.yes, cli.force_dangerous, cli.json)
+                cmd_fix(
+                    &repo_path,
+                    "",
+                    cli.yes,
+                    cli.force_dangerous,
+                    cli.json,
+                    cli.allow_edit,
+                )
             } else {
-                cmd_chat(&repo_path)
+                cmd_chat(&repo_path, cli.allow_edit)
             }
         }
     };
@@ -385,6 +403,7 @@ fn cmd_fix(
     auto_confirm: bool,
     force_dangerous: bool,
     json_output: bool,
+    allow_edit: bool,
 ) -> Result<()> {
     if !json_output {
         formatter::print_banner();
@@ -407,6 +426,7 @@ fn cmd_fix(
             offer_lazy_setup: true,
             allow_explain_choice: false,
             is_repl: false,
+            allow_file_edits: allow_edit,
         },
         &mut adapter,
     )? {
@@ -770,6 +790,7 @@ fn cmd_config_show(json_out: bool) -> Result<()> {
             "escalate_multi_file_merges": cfg.escalate_multi_file_merges,
             "escalate_failed_repairs": cfg.escalate_failed_repairs,
             "escalation_fallback_to_local": cfg.escalation_fallback_to_local,
+            "allow_escalated_file_edits": cfg.allow_escalated_file_edits,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -988,24 +1009,33 @@ fn cmd_split(repo_path: &Path, dry_run: bool, auto_confirm: bool, json_output: b
     Ok(())
 }
 
-fn cmd_chat(repo_path: &Path) -> Result<()> {
+fn cmd_chat(repo_path: &Path, allow_edit: bool) -> Result<()> {
     formatter::print_banner();
     let config = load_config().context("Failed to load configuration")?;
     let engine = TsugiEngine::new(config)?;
-    let mut session = repl::ReplSession::new(repo_path.to_path_buf(), engine);
+    let mut session = repl::ReplSession::new(repo_path.to_path_buf(), engine, allow_edit);
     session.start()
 }
 
 fn cmd_explain(repo_path: &Path, cmd_str: &str) -> Result<()> {
+    use std::io::Write;
+
     formatter::print_banner();
     let config = load_config().unwrap_or_default();
     let engine = TsugiEngine::new(config)?;
     let state = engine.probe(repo_path).ok();
-    let explanation = spinner::with_spinner(true, "Explaining command...", || {
-        engine.explain_command(cmd_str, state.as_ref())
-    })?;
+
     println!("\n  {} Command Explanation:\n", "💡".cyan().bold());
-    println!("  {}\n", explanation.white());
+    print!("  ");
+    let _ = std::io::stdout().flush();
+
+    let mut on_delta = |chunk: &str| {
+        print!("{chunk}");
+        let _ = std::io::stdout().flush();
+    };
+    let res = engine.explain_command_streaming(cmd_str, state.as_ref(), &mut on_delta);
+    println!("\n");
+    res?;
     Ok(())
 }
 
