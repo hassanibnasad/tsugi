@@ -1,11 +1,307 @@
-# Tsugi (次) — Enterprise-Grade Terminal Git Assistant
+# Tsugi (次) — Local-First Terminal Git Assistant
 
-> A local-first, AI-powered Git diagnostic and resolution engine that runs entirely on your machine.
-> No API keys. No cloud. No data leaves your laptop.
+> A local-first, AI-powered Git diagnostic and resolution engine that runs on your machine.
+> Zero API keys required. No cloud by default. No data leaves your laptop unless you explicitly configure hybrid escalation.
+
+## Quick Start (From Scratch)
+
+### 1. Prerequisites
+
+- **Git** installed and on your `PATH`
+- **Hardware**:
+  - **Minimum**: 8 GB RAM, x86_64 or ARM64 CPU (no GPU required), **2.5 GB free disk** (for default `tsugi-1.5b-q8_0.gguf` + `Qwen3-0.6B` fallback + `llama.cpp` binaries)
+  - **Recommended**: 16 GB RAM, modern multi-core CPU, **4 GB free disk**
+- **Rust toolchain** (only needed if building from source): [rustup.rs](https://rustup.rs)
+
+> You can use `tsugi diagnose`, Tier-0 deterministic fixes, `tsugi explain` (static patterns), `tsugi pr-ready`, `tsugi recover`, `tsugi log --analyze`, `tsugi guard`, and `tsugi undo` immediately after installing the binaries — **before downloading any AI model**.
+
+---
+
+### 2. Install `tsugi` and `git-tsugi`
+
+Installing both `tsugi` and `git-tsugi` lets you run either `tsugi <command>` or `git tsugi <command>`.
+
+#### Option A: Download a pre-built release binary
+
+Download the archive for your platform from [GitHub Releases](https://github.com/hassanibnasad/tsugi/releases) (verify with the matching `.sha256` file):
+
+| Platform | Archive |
+|----------|---------|
+| Windows (x86_64) | `tsugi-windows-x86_64.zip` |
+| Linux (x86_64) | `tsugi-linux-x86_64.tar.gz` |
+| macOS (Apple Silicon) | `tsugi-macos-arm64.tar.gz` |
+| macOS (Intel) | `tsugi-macos-x86_64.tar.gz` |
+
+**Windows (PowerShell):**
+
+```powershell
+# Extract the downloaded zip into C:\Users\<you>\.local\bin
+$binDir = "$env:USERPROFILE\.local\bin"
+New-Item -ItemType Directory -Force $binDir | Out-Null
+Expand-Archive -Path ".\tsugi-windows-x86_64.zip" -DestinationPath $binDir -Force
+
+# Add to your user PATH if it is not already there, then restart your terminal
+[Environment]::SetEnvironmentVariable(
+  "Path",
+  [Environment]::GetEnvironmentVariable("Path", "User") + ";$binDir",
+  "User"
+)
+```
+
+**macOS / Linux (Bash or Zsh):**
+
+```bash
+mkdir -p ~/.local/bin
+# Replace ARCHIVE with your downloaded filename (e.g. tsugi-linux-x86_64.tar.gz)
+tar -xzf tsugi-linux-x86_64.tar.gz -C ~/.local/bin
+chmod +x ~/.local/bin/tsugi ~/.local/bin/git-tsugi
+
+# Ensure ~/.local/bin is on your PATH (add to ~/.bashrc or ~/.zshrc)
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+*(If a release archive is not available for your OS/architecture yet, use Option B below.)*
+
+#### Option B: Build from source
+
+```bash
+git clone https://github.com/hassanibnasad/tsugi.git
+cd tsugi
+cargo build --release
+```
+
+Copy **both** compiled binaries to a directory on your `PATH`:
+
+**Windows (PowerShell):**
+
+```powershell
+$binDir = "$env:USERPROFILE\.local\bin"
+New-Item -ItemType Directory -Force $binDir | Out-Null
+Copy-Item target\release\tsugi.exe $binDir\ -Force
+Copy-Item target\release\git-tsugi.exe $binDir\ -Force
+```
+
+*(Ensure `$env:USERPROFILE\.local\bin` is in your user `PATH`, then open a new terminal.)*
+
+**macOS / Linux:**
+
+```bash
+mkdir -p ~/.local/bin
+cp target/release/tsugi target/release/git-tsugi ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Verify the installation:
+
+```bash
+tsugi --version
+git tsugi --version
+```
+
+---
+
+### 3. Run Zero-Touch AI Setup
+
+Run the automated setup wizard once. It detects your OS/CPU physical core count, downloads `llama-server` and `llama-cli` (`b4800`, skipped if already found on `PATH`), fetches and SHA-256-verifies the default fine-tuned model (`tsugi-1.5b-q8_0.gguf`, ~1.65 GB) plus the `Qwen3-0.6B-Q4_K_M.gguf` low-memory fallback (~397 MB), and saves config under `~/.tsugi/`:
+
+```bash
+tsugi setup
+tsugi status
+```
+
+Useful setup flags:
+
+```bash
+tsugi setup --stock                       # Use stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
+tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q8_0.gguf (~1.65 GB)
+tsugi setup --skip-fallback               # Skip downloading the ~397 MB Qwen3-0.6B fallback
+tsugi setup --model-path /path/to/m.gguf  # Use an existing local GGUF file
+tsugi setup --skip-download               # Offline / CI setup without downloading binaries or models
+```
+
+---
+
+### 4. Optional Integrations
+
+#### Shell failure hints (prompts you to run `tsugi` whenever a `git` command fails)
+
+Add the line for your shell to your profile:
+
+```powershell
+# PowerShell ($PROFILE)
+tsugi init powershell | Out-String | Invoke-Expression
+```
+
+```bash
+# Bash (~/.bashrc)
+eval "$(tsugi init bash)"
+
+# Zsh (~/.zshrc)
+eval "$(tsugi init zsh)"
+```
+
+```fish
+# Fish (~/.config/fish/config.fish)
+tsugi init fish | source
+```
+
+#### Git Guard pre-operation snapshots (<15ms automatic safety checkpoints)
+
+```bash
+# Current repository only (.git/hooks/)
+tsugi guard install
+tsugi guard status
+
+# Or globally via git core.hooksPath
+tsugi guard install --global
+```
+
+To remove hooks later: `tsugi guard uninstall` (or `--global`).
+
+---
+
+### 5. Optional: Hybrid Model Escalation (Semantic Conflicts & Repair)
+
+By default, Tsugi stays 100% offline. For complex semantic merges, multi-file conflicts, verification repair loops, or opt-in `--allow-edit` tasks, you can escalate only those tasks to a stronger local (e.g., Ollama) or cloud model (`OpenAiCompatible`, `Anthropic`, `Gemini`). **API keys are read from environment variables — never pass raw keys on the CLI.**
+
+```bash
+# Local Ollama (default: http://127.0.0.1:11434/v1, qwen2.5-coder:14b)
+tsugi config set-escalation --preset ollama
+
+# OpenAI (default: gpt-4o, reads OPENAI_API_KEY)
+tsugi config set-escalation --preset openai --api-key-env OPENAI_API_KEY
+
+# Anthropic (default: claude-sonnet-4-20250514, reads ANTHROPIC_API_KEY)
+tsugi config set-escalation --preset anthropic --api-key-env ANTHROPIC_API_KEY
+
+# Google Gemini (default: gemini-2.5-pro, reads GEMINI_API_KEY)
+tsugi config set-escalation --preset gemini --api-key-env GEMINI_API_KEY
+
+# Custom endpoint / model / explicit verification command override
+tsugi config set-escalation \
+  --base-url https://your-endpoint/v1 \
+  --model your-model \
+  --protocol openai_compatible \
+  --api-key-env MY_API_KEY \
+  --max-repair-iterations 3 \
+  --verify-cmd "cargo test --workspace"
+```
+
+Verify or inspect your config (secrets are always redacted), or return to offline-only mode:
+
+```bash
+tsugi config test
+tsugi config show
+tsugi config clear-escalation
+```
+
+**Repository rules (escalated routes only):** If your repo root contains `TSUGI.md`, `AGENTS.md`, or `CLAUDE.md` (checked in that priority order), Tsugi loads it automatically into escalated prompts so resolutions follow project conventions.
+
+---
+
+### 6. Start Using Tsugi in Any Git Repo
+
+```bash
+cd /path/to/your-repo
+
+# 1. Inspect repo state (read-only dry run — never modifies anything)
+tsugi diagnose
+
+# 2. Fix the detected issue (or describe it in plain English)
+tsugi fix
+tsugi fix "I messed up my rebase"
+
+# 3. Undo the last mutating tsugi operation at any time
+tsugi undo
+
+# 4. Or launch the interactive co-pilot REPL (bare `tsugi` opens chat)
+tsugi
+```
+
+---
+
+## Daily Usage & Command Reference
+
+### Core Commands
+
+```bash
+# Interactive conversational Git co-pilot (per-repo turns persisted in SQLite)
+tsugi                                     # Bare invocation launches REPL
+tsugi chat                                # Explicit REPL launch
+
+# Diagnose (read-only) & Fix
+tsugi diagnose                            # Human-readable diagnosis + Tier-0 preview
+tsugi diagnose --json                     # Machine-readable RepoState JSON
+tsugi fix                                 # Auto-detect and resolve from repo state
+tsugi fix "abort my cherry-pick safely"   # Natural-language intent
+tsugi fix --yes "unstage temp.log"        # Auto-confirm safe/read-only steps only
+tsugi fix --yes --force-dangerous "reset hard HEAD~1"  # Explicit opt-in for dangerous/history-rewrite plans
+tsugi fix --allow-edit "fix failing test after merge"  # Opt in to escalated non-Git file edits & test/build verify
+
+# Rollback, history & snapshot maintenance
+tsugi undo                                # Restore pre-fix state (HEAD, branch tips, working tree, untracked files, conflict state)
+tsugi history                             # Recent operations for the current repo (default --limit 10)
+tsugi history --limit 25
+tsugi cleanup --days 30                   # Prune snapshot refs older than N days
+
+# Commit hygiene, explanation & recovery
+tsugi split --dry-run                     # Preview atomic commit clusters
+tsugi split                               # Interactive review & progressive commit
+tsugi explain "git rebase --onto main feat-a feat-b"
+tsugi pr-ready                            # Audit branch vs main/master (conventional commits, WIP, secrets, linear history)
+tsugi pr-ready --base develop
+tsugi recover                             # Search reflog & dangling objects for lost commits
+tsugi recover --limit 20
+tsugi log --analyze                       # Conventional commits % & WIP detection (default --limit 30)
+
+# System, daemon & config
+tsugi status                              # Setup readiness, models, and CPU core tuning
+tsugi daemon status                       # Local llama-server PID, health & endpoint
+tsugi daemon stop                         # Stop auto-managed llama-server
+tsugi config show                         # Show active escalation/verification config (redacted)
+tsugi config test                         # Probe connectivity & auth for escalated endpoint
+```
+
+### Global Flags
+
+| Flag | Description |
+|------|-------------|
+| `-C, --repo <PATH>` | Run against a repository path other than the current directory |
+| `-v, --verbose` | Enable debug logging |
+| `--yes` | Auto-confirm safe/read-only steps (refuses dangerous/history-rewrite plans unless `--force-dangerous` is set) |
+| `--force-dangerous` | Allow `--yes` to auto-confirm `MutatingDangerous` and `HistoryRewrite` plans |
+| `--json` | Output JSON where supported (e.g., `diagnose`, `config show`, `config test`, `split`, `fix`) |
+| `--allow-edit` | Opt in to escalated non-Git file edits and test/build verification for this invocation |
+
+### Built-in REPL Commands (`tsugi` / `tsugi chat`)
+
+Inside an interactive session, type plain English requests or any built-in command:
+
+| Command | Action |
+|---------|--------|
+| `edit <request>` / `/edit <request>` | Run permissioned non-Git file edit & verification via escalated model (requires escalation config) |
+| `explain <cmd>` | Stream a plain-English explanation of a Git command |
+| `split [--dry-run]` | Split uncommitted changes into atomic commits |
+| `pr-ready` | Audit active branch before opening a PR |
+| `recover` | Search for lost or dangling commits |
+| `status` / `diagnose` | Show repository health summary |
+| `undo` | Roll back the last mutating Tsugi operation |
+| `clear` / `reset-chat` | Clear persisted chat turns for the current repository |
+| `help` / `?` | Print command help |
+| `exit` / `quit` / `q` | Exit the session |
+
+### Local Data Directory (`~/.tsugi/`)
+
+- `~/.tsugi/config.json` — model paths, escalation settings, and verification preferences
+- `~/.tsugi/ledger.sqlite` — operation audit log, snapshot metadata, and persisted REPL session turns
+- `~/.tsugi/models/` — downloaded GGUF models
+- `~/.tsugi/bin/` — Tsugi-managed `llama-server` and `llama-cli` binaries (if not already on `PATH`)
+
+---
 
 ## Architecture
 
-Tsugi treats Git as a **deterministic state machine** (a Directed Acyclic Graph) and uses a specialized local model (1.5B parameters) strictly as a reasoning engine over pre-fetched repository state, constrained by grammar-enforced schemas and an automatic rollback layer.
+Tsugi treats Git as a **deterministic state machine** and uses a specialized local model (1.5B parameters) strictly as a reasoning engine over pre-fetched repository state, constrained by grammar-enforced schemas and an automatic rollback layer.
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
@@ -19,109 +315,33 @@ Tsugi treats Git as a **deterministic state machine** (a Directed Acyclic Graph)
 ```
 
 ### Layer 1: Deterministic Context Collector (`probe.rs`)
-Uses libgit2 to inspect `.git/` state directories and produce a compact `RepoState` fact sheet in <10ms. Probes HEAD topology, ongoing operations (rebase/merge/cherry-pick/revert/bisect/mailbox), conflicts, tracking divergence, linked worktrees, submodule states, shallow clone status, and large staged binaries. The LLM **never sees raw terminal output** — it only receives the structured fact sheet.
+Uses `libgit2` to inspect `.git/` state directories and produce a compact `RepoState` fact sheet in <10ms (HEAD topology, ongoing rebase/merge/cherry-pick/revert/bisect/mailbox, conflicts, tracking divergence, linked worktrees, submodules, shallow clone status, and large staged binaries).
 
 ### Layer 2: Tier-0 Fast-Path Engine (`tier0.rs`)
-Pattern-matches 80+ canonical Git scenarios deterministically in <2ms **without invoking the LLM**. Handles ~80-90% of common developer issues (detached HEADs, diverged remotes, unpushed tracking, submodules, fast-forwards, stashes, and cleanup) with zero memory overhead.
+Pattern-matches 80+ canonical Git scenarios deterministically in <2ms **without invoking the LLM** (detached HEADs, diverged remotes, unpushed tracking, submodules, fast-forwards, stashes, and cleanup).
 
-### Layer 3: CPU-Tuned Idle-Timeout Daemon, Hybrid Escalation & Read-Only Tools (`daemon.rs`, `engine.rs`, `backend_client.rs`, `read_tools.rs`)
-Runs an auto-managed, idle-timeout `llama-server` daemon locally via `mmap` (zero `mlock` memory starvation), physical CPU core thread auto-tuning (`sysinfo`), `q8_0` KV-cache quantization, and `cache_prompt` prefix reuse across turns — shutting down cleanly after 5 minutes of inactivity so idle RAM returns to 0 MB. Uses GBNF grammar constraints (`tsugi_agent_step.gbnf`, `tsugi_agent_step_post_clarify.gbnf`, `tsugi_plan.gbnf`, `tsugi_split.gbnf`, `tsugi_merge.gbnf`) for bounded `INSPECT` -> `RESOLVE_CONFLICT` -> `REPLY` -> `PLAN` reasoning and falls back to `llama-cli` if needed.
-
-For complex semantic conflicts, multi-file merges, and verification repairs, `tsugi` can optionally escalate to a stronger local or API model (`OpenAiCompatible`, `Anthropic`, `Gemini`) with native tool-calling (`read_file`, `search_code`, `git_show_commit`, `list_all_conflicts`), dynamic context/step budgets, deterministic lockfile/whitespace/import-order pre-resolution, batch apply, auto-detected repo verification (`cargo check`, `package.json`, `pytest`, `go test`), and a bounded `2..=4` compile-error repair loop — keeping `SafetyVault` snapshots, guardrails, and user confirmations local.
+### Layer 3: Local Daemon, Hybrid Escalation & Read-Only Tools (`daemon.rs`, `engine.rs`, `backend_client.rs`, `read_tools.rs`, `inference_router.rs`)
+- Runs an auto-managed, idle-timeout `llama-server` daemon via `mmap` with physical CPU core thread tuning (`sysinfo`), `q8_0` KV-cache quantization, `cache_prompt` prefix reuse, and automatic shutdown after 5 minutes of inactivity (falls back to `llama-cli` when needed).
+- Enforces GBNF grammars (`tsugi_agent_step.gbnf`, `tsugi_agent_step_post_clarify.gbnf`, `tsugi_plan.gbnf`, `tsugi_split.gbnf`, `tsugi_merge.gbnf`).
+- Optionally escalates semantic conflicts, multi-file merges, failed repairs, and `--allow-edit` tasks to `OpenAiCompatible`, `Anthropic`, or `Gemini` backends with SSE streaming, native tool-calling, dynamic context/step budgets, deterministic pre-resolution (whitespace/no-op relative to base, import order, and 11 canonical lockfiles: `Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.sum`, `Gemfile.lock`), monorepo targeted verification, and a bounded `2..=4` compile/test repair loop.
+- Provides 6 bounded read-only inspection tools (`read_file`, `search_code`, `search_regex`, `list_files`, `git_show_commit`, `list_all_conflicts`) with path/ref validation and size/timeout caps.
 
 ### Layer 4: Guardrail + Snapshot + Ledger (`guardrail.rs`, `safety_vault.rs`, `ledger.rs`)
-- **Guardrail**: Hard-blocks force-push/force-delete on protected branches (`main`, `master`, `release/*` unless `allow_protected_branch_rewrite: true` is configured), rewrites feature-branch `--force` to `--force-with-lease`, blocks non-`git` execution, and requires `--yes --force-dangerous` before auto-confirming `MutatingDangerous` or `HistoryRewrite` plans.
-- **Snapshot**: Creates zero-cost 3-parent shadow backups (plus conflict tree snapshots) before every mutation for instant `tsugi undo`.
-- **Ledger**: SQLite audit trail of every operation for history, rollback safety, and DPO training data.
+- **Guardrail**: Hard-blocks force-push/force-delete on protected branches (`main`, `master`, `release/*` unless `allow_protected_branch_rewrite: true` is configured), rewrites feature-branch `--force` to `--force-with-lease`, blocks non-`git` execution in standard Git mode, and requires `--yes --force-dangerous` before auto-confirming `MutatingDangerous` or `HistoryRewrite` plans.
+- **SafetyVault**: Captures 3-parent shadow backups (plus conflict working trees, `MERGE_HEAD`/rebase metadata, unmerged index stages/modes, and branch tips) before every mutation for instant `tsugi undo`. Uses `git config` directly so snapshots work even in repositories without global `user.name`/`user.email`.
+- **Ledger**: SQLite audit trail of operations, snapshots, and per-repo REPL conversation turns.
 
-## Usage
-
-```bash
-# Interactive conversational Git co-pilot (conversational REPL session)
-tsugi                                     # Bare invocation launches interactive REPL
-tsugi chat                                # Explicit REPL session launch
-
-# Explain any complex Git command or strategy in plain English
-tsugi explain "git rebase --onto main feat-a feat-b"
-tsugi explain "git push --force-with-lease"
-
-# Pre-PR Readiness Audit (conventional commits, WIP commits, secret leaks, linear history)
-tsugi pr-ready                            # Compare against main/master
-tsugi pr-ready --base develop             # Compare against specific base branch
-
-# Reflog & Dangling Object Archaeology (resurrect accidentally lost commits)
-tsugi recover                             # Find lost commits & print recovery branch commands
-tsugi recover --limit 20
-
-# Commit Graph Intelligence Analysis
-tsugi log --analyze                       # Audit conventional commits % & WIP detection
-
-# Diagnose and fix the current Git issue (or interactive conflict resolution)
-tsugi fix "I messed up my rebase"
-tsugi fix                                 # Auto-detect from repo state
-
-# Diagnose without executing (dry run)
-tsugi diagnose
-
-# Undo the last tsugi operation (restores pre-fix state)
-tsugi undo
-
-# Autonomously split messy working tree changes into atomic, logical commits
-tsugi split --dry-run                     # Preview proposed commit clusters
-tsugi split                               # Interactive review & progressive commit
-
-# Automated zero-touch setup (downloads llama-server/llama-cli + fine-tuned tsugi-1.5b & Qwen3-0.6B fallback into ~/.tsugi/)
-tsugi setup
-tsugi setup --stock                       # Explicitly use stock Qwen2.5-Coder-1.5B-Instruct (Q4_K_M, ~1.12 GB)
-tsugi setup --finetuned                   # Explicitly select fine-tuned tsugi-1.5b-q8_0.gguf (~1.65 GB)
-
-# Check system readiness, CPU threading, and daemon status
-tsugi status
-tsugi daemon status
-tsugi daemon stop
-
-# Optional: configure hybrid model escalation for semantic conflicts & repair (never pass raw keys on CLI)
-tsugi config set-escalation --preset ollama
-tsugi config set-escalation --preset anthropic --api-key-env ANTHROPIC_API_KEY
-tsugi config show
-tsugi config test
-tsugi config clear-escalation
-
-# Non-interactive automation (safe commands vs explicit dangerous opt-in)
-tsugi fix --yes "unstage temp.log"
-tsugi fix --yes --force-dangerous "reset hard HEAD~1"
-
-# Install fail-safe Git guard hooks (automatic <15ms snapshots before rebase/merge/checkout)
-tsugi guard install
-tsugi guard status
-
-# Shell failure integration (prints hint when any git command exits non-zero)
-tsugi init powershell | Out-String | Invoke-Expression    # PowerShell
-eval "$(tsugi init bash)"                                 # Bash
-eval "$(tsugi init zsh)"                                  # Zsh
-
-# View operation history
-tsugi history
-```
-
-## Hardware Requirements
-
-| Component | Minimum | Recommended |
-|-----------|---------|-------------|
-| RAM | 8 GB | 16 GB |
-| CPU | Intel Core i3 | Intel Core i5+ |
-| Disk | 1 GB free | 2 GB free |
-| GPU | Not required | Not required |
-
-The primary fine-tuned model ([hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)) uses ~1.65 GB on disk (~1.8–2.0 GB RAM during active inference with `mmap` + `q8_0` KV-cache quantization) and exits automatically after 5 minutes of idle time (the optional `--stock` `Q4_K_M` model uses ~1.12 GB on disk). When free RAM drops below 1.2 GB, `tsugi` automatically selects the `Qwen3-0.6B` (`Q4_K_M`, ~397 MB) low-memory fallback.
+---
 
 ## Models
 
-| Model | Quantization | Size / RAM | Role |
-|-------|-------------|------------|------|
+| Model | Quantization | Size on Disk | Role |
+|-------|-------------|--------------|------|
 | [hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b) (fine-tuned) | `Q8_0` GGUF (`tsugi-1.5b-q8_0.gguf`) | ~1.65 GB | Default Primary (≥ 1.2 GB free RAM) |
-| Qwen2.5-Coder-1.5B-Instruct (`--stock`) | `Q4_K_M` | ~1.12 GB | Stock Primary fallback |
+| Qwen2.5-Coder-1.5B-Instruct (`--stock`) | `Q4_K_M` | ~1.12 GB | Stock Primary option |
 | Qwen3-0.6B | `Q4_K_M` | ~397 MB | Low-memory fallback (< 1.2 GB free RAM) |
+
+---
 
 ## Phase 4: Real-Repo Conflict Mining & Build/Test Benchmark
 
@@ -133,75 +353,87 @@ python training/mine_merge_conflicts.py --repo /path/to/repo --emit-sft-jsonl tr
 python training/eval_merge_bench.py --dataset training/dataset/tsugi_real_conflicts.jsonl --gate --min-verify-pass 80
 ```
 
-## Building
-
-```bash
-# Prerequisites: Rust toolchain (rustup.rs)
-cargo build --release
-
-# The binary is at target/release/tsugi (or tsugi.exe on Windows)
-# Copy to your PATH:
-cp target/release/tsugi ~/.local/bin/
-```
+---
 
 ## Project Structure
 
 ```
 tsugi/
-├── Cargo.toml                    # Workspace root
-├── MODEL_CARD.md                 # Model specifications, safety & benchmarks
-├── .github/workflows/ci.yml      # Cross-platform CI (Windows, Linux, macOS)
+├── Cargo.toml                         # Workspace root (version & dependencies)
+├── CHANGELOG.md                       # Release history
+├── MODEL_CARD.md                      # Model specifications, safety & benchmarks
+├── .github/workflows/                 # CI (Linux, Windows, macOS) & Release workflows
 ├── grammars/
-│   ├── tsugi_plan.gbnf           # GBNF grammar for resolution plans
-│   ├── tsugi_agent_step.gbnf     # GBNF grammar for INSPECT / RESOLVE_CONFLICT / PLAN steps
-│   ├── tsugi_merge.gbnf          # GBNF grammar for 3-way semantic code merges
-│   └── tsugi_split.gbnf          # GBNF grammar for atomic commit splitting
+│   ├── tsugi_agent_step.gbnf          # INSPECT / RESOLVE_CONFLICT / REPLY / PLAN grammar
+│   ├── tsugi_agent_step_post_clarify.gbnf
+│   ├── tsugi_merge.gbnf               # 3-way semantic code merge grammar
+│   ├── tsugi_plan.gbnf                # Resolution plan grammar
+│   └── tsugi_split.gbnf               # Atomic commit split grammar
 ├── crates/
-│   ├── tsugi-core/               # Core library (all 4 layers)
-│   │   └── src/
-│   │       ├── lib.rs            # Module declarations
-│   │       ├── types.rs          # Shared type definitions (RepoState, ConflictHunk, AgentDecision, TsugiConfig)
-│   │       ├── probe.rs          # Layer 1: Advanced Git state probe (hunks, stage blobs, submodules)
-│   │       ├── tier0.rs          # Layer 2: Deterministic fast-path (80+ canonical patterns)
-│   │       ├── daemon.rs         # Layer 3a: Idle-timeout CPU-tuned llama-server daemon manager
-│   │       ├── engine.rs         # Layer 3b: LLM inference bridge with KV prefix caching
-│   │       ├── merge_resolver.rs # 3-way semantic conflict synthesizer with diff preview & verify guard
-│   │       ├── guardrail.rs      # Layer 4a: Safety policy engine & protected branch locks
-│   │       ├── safety_vault.rs   # Layer 4b: Unified 3-parent snapshot & audit ledger
-│   │       ├── coordinator.rs    # Deep engine facade (plan_agentic & execute_with_recovery)
-│   │       ├── config.rs         # Configuration & SHA-256 asset resolution
-│   │       ├── executor.rs       # Chain-aware Git command executor & observers
-│   │       ├── formatter.rs      # ANSI terminal & conflict diff formatter
-│   │       ├── explain.rs        # Static & contextual Git command explainer
-│   │       ├── log_analysis.rs   # Commit graph intelligence analysis
-│   │       ├── split_inference.rs# GBNF-constrained commit splitter
-│   │       └── tier0_split.rs    # Repo-agnostic deterministic commit clustering
-│   └── tsugi-cli/                # CLI binary
+│   ├── tsugi-core/                    # Core library (all 4 layers)
+│   │   ├── src/
+│   │   │   ├── lib.rs                 # Public module exports
+│   │   │   ├── types.rs               # Shared types (RepoState, TsugiConfig, ReadOnlyToolCall)
+│   │   │   ├── probe.rs               # Layer 1: libgit2 repository state probe
+│   │   │   ├── conflict_facts.rs      # Canonical lockfile registry (11 lockfiles) & marker parser
+│   │   │   ├── tier0.rs               # Layer 2: Deterministic fast-path (80+ patterns)
+│   │   │   ├── tier0_split.rs         # Deterministic commit clustering
+│   │   │   ├── daemon.rs              # Idle-timeout CPU-tuned llama-server manager
+│   │   │   ├── engine.rs              # Local LLM inference bridge with KV prefix caching
+│   │   │   ├── backend_client.rs      # Multi-protocol escalated client (OpenAI/Anthropic/Gemini, SSE)
+│   │   │   ├── inference_router.rs    # Hybrid local vs escalated routing policy
+│   │   │   ├── read_tools.rs          # 6 bounded read-only repo tools + repo rules loader
+│   │   │   ├── merge_resolver/        # Transactional batch merge, deterministic rules, synthesis & repair
+│   │   │   │   ├── mod.rs
+│   │   │   │   ├── batch_tx.rs
+│   │   │   │   ├── deterministic.rs
+│   │   │   │   ├── synthesis.rs
+│   │   │   │   ├── verify_and_lockfile.rs
+│   │   │   │   └── tests.rs
+│   │   │   ├── guardrail.rs           # Layer 4a: Safety policy & protected branch locks
+│   │   │   ├── safety_vault.rs        # Layer 4b: 3-parent snapshots & atomic rollback
+│   │   │   ├── ledger.rs              # SQLite audit log & persisted REPL session turns
+│   │   │   ├── coordinator.rs         # Deep engine facade (TsugiEngine)
+│   │   │   ├── config.rs              # Config persistence & SHA-256 asset constants
+│   │   │   ├── executor.rs            # Bounded subprocess & chain-aware Git executor
+│   │   │   ├── formatter.rs           # Terminal & conflict diff formatting
+│   │   │   ├── explain.rs             # Static & contextual Git command explainer
+│   │   │   ├── log_analysis.rs        # Commit graph intelligence analysis
+│   │   │   └── split_inference.rs     # GBNF-constrained commit splitter
+│   │   └── tests/                     # Integration & acceptance test suites
+│   └── tsugi-cli/                     # CLI binaries (tsugi & git-tsugi)
 │       └── src/
-│           ├── lib.rs            # Clap CLI parser & command routing
-│           ├── repl.rs           # Conversational REPL Co-Pilot session
-│           ├── pr_check.rs       # Pre-PR readiness auditor
-│           ├── recover.rs        # Reflog & fsck dangling object archaeology
-│           ├── setup.rs          # Zero-touch automated installer
-│           ├── downloader.rs     # Streaming downloader with SHA-256 verification
-│           ├── guard.rs          # Git guard hooks (<15ms auto-snapshots)
-│           ├── conflict_ui.rs    # Interactive 3-choice conflict resolver
-│           ├── split_ui.rs       # Progressive commit review & UI
-│           ├── shell.rs          # Shell failure integration hooks
-│           └── bin/              # tsugi & git-tsugi entry points
-└── README.md
+│           ├── lib.rs                 # Clap CLI parser & command routing
+│           ├── workflow.rs            # Unified turn, conflict, edit & undo orchestration
+│           ├── repl.rs                # Interactive co-pilot REPL session
+│           ├── pr_check.rs            # Pre-PR readiness auditor
+│           ├── recover.rs             # Reflog & fsck dangling object archaeology
+│           ├── setup.rs               # Zero-touch automated installer
+│           ├── downloader.rs          # Streaming downloader with SHA-256 verification
+│           ├── guard.rs               # Git guard hooks (<15ms auto-snapshots)
+│           ├── conflict_ui.rs         # Interactive conflict resolver UI
+│           ├── split_ui.rs            # Progressive commit review UI
+│           ├── shell.rs               # Shell failure integration hooks
+│           ├── spinner.rs             # Terminal spinner helper
+│           └── bin/                   # tsugi.rs & git-tsugi.rs entry points
+├── scripts/
+│   ├── bump_version.py                # SemVer & changelog parity checker/bumper
+│   └── test_bump_version.py
+└── training/                          # Synthetic/OSS dataset mining, training & eval pipelines
 ```
+
+---
 
 ## Versioning & Releases
 
 - CLI and core crates share `[workspace.package].version` in [Cargo.toml](Cargo.toml) (`tsugi --version`) and track release history in [CHANGELOG.md](CHANGELOG.md).
-- Hugging Face fine-tuned weights ([hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)) are pinned by immutable SHA-256 digest in `crates/tsugi-core/src/config.rs` and [MODEL_CARD.md](MODEL_CARD.md).
-- To verify or bump versions cleanly before tagging (`vX.Y.Z`):
+- Fine-tuned weights ([hassanibnasad/tsugi-1.5b](https://huggingface.co/hassanibnasad/tsugi-1.5b)) are pinned by immutable SHA-256 digest in [crates/tsugi-core/src/config.rs](crates/tsugi-core/src/config.rs) and [MODEL_CARD.md](MODEL_CARD.md).
+- To verify or bump versions before tagging (`vX.Y.Z`):
 
 ```bash
 python scripts/bump_version.py --check
-python scripts/bump_version.py 0.2.0
-git tag -a v0.2.0 -m "Release v0.2.0" && git push origin v0.2.0
+python scripts/bump_version.py 0.4.0
+git tag -a v0.4.0 -m "Release v0.4.0" && git push origin v0.4.0
 ```
 
 ## License
