@@ -6,6 +6,38 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Monorepo targeted verification, SSE streaming & permissioned edit/test mode (`cd41fdc`)**:
+  - Added monorepo targeted verification detection for modified crates/packages, SSE streaming support for escalated backends, and opt-in `--allow-edit` / REPL `edit <request>` mode with verification, bounded repair, and atomic `SafetyVault` rollback (`phase4_edit_mode.rs`).
+- **Expanded read-only perception tools (`622f13a`)**:
+  - Unified the `read_file` schema and added `.gitignore`-aware `list_files` and `search_regex` (`git grep -E`) tools alongside `search_code`, `git_show_commit`, and `list_all_conflicts`.
+- **Persistent REPL session memory & repository rules (`bd92214`)**:
+  - Persisted per-repo REPL conversation turns in SQLite (`session_turns`) with `clear` / `reset-chat` support.
+  - Loaded `TSUGI.md` -> `AGENTS.md` -> `CLAUDE.md` automatically on escalated routes.
+- **DPO/extra-SFT training pipeline & CPU eval tuning (`91dec4a`)**:
+  - Added `--emit-dpo-jsonl` (`mine_merge_conflicts.py`), `--mode dpo` / `--extra-sft-jsonl` / `--dry-run` (`train_unsloth.py`), physical-core CPU tuning in `eval_bench.py`, and `test_eval_bench.py`.
+- **Additional lockfiles & deterministic Rule A1b (`5697c25`, `3aa37fa`)**:
+  - Added `Pipfile.lock` and `uv.lock` to the canonical 11-lockfile registry and `bun.lock` / `bun.lockb` to the Phase 4 conflict miner.
+  - Added deterministic Rule A1b (one-sided change when the other side matches `base` modulo whitespace/blank lines) and `--empty-intent` / timeout handling in `eval_merge_bench.py`.
+- **Phase 4 CI checks & documentation (`964ad72`, `f4d8f3d`)**:
+  - Added Phase 4 scripts and `test_bump_version.py` to CI, aligned `q8_0` setup/benchmark docs, made `tsugi diagnose` read-only, and rewrote `README.md` with from-scratch installation and command reference.
+
+### Changed
+- **Core & CLI architecture refactors (`33c5402`..`32bdec7`)**:
+  - Unified bounded subprocess execution (`executor.rs`), extracted pure `conflict_facts.rs` and `inference_router.rs` leaf modules, split `merge_resolver.rs` into focused submodules, deepened `TsugiEngine` (`coordinator.rs`), and unified `fix`/`chat`/`undo`/`diagnose`/`explain` orchestration through `workflow.rs` (`InteractionAdapter`).
+  - Moved transactional batch conflict tests into `crates/tsugi-core/tests/merge_batch_tx.rs`.
+
+### Fixed
+- **SafetyVault Git identity resolution & cross-platform CI (`e174e11`, `2922bc7`)**:
+  - Switched `SafetyVault::snapshot_git_env` from `libgit2` config lookup to `git config --get-regexp ^user\.(name|email)$` (per-key fallback, last-value-wins) so snapshots succeed even without global `user.name`/`user.email`, plus added `.success` checking on index snapshot commits.
+  - Fixed missing author identity on `git merge` test fixtures, `core.autocrlf` mismatch in `read_tools.rs`, mock HTTP server shutdown deadlock in `merge_batch_tx.rs`, and Unix executable-bit parity in `safety_vault.rs`.
+- **Windows daemon pipe/CWD lock & detached-HEAD rollback (`5697c25`)**:
+  - Spawned detached Windows `llama-server` without inherited handles and pinned its CWD to `~/.tsugi/` so ephemeral worktrees aren't locked; updated detached-HEAD rollback to use `git update-ref --no-deref HEAD`.
+- **Diagnostics & redaction (`d25d09f`, `eeb7c38`, `6b57ff2`)**:
+  - Redacted secrets in HTTP error responses (`backend_client.rs`) and tightened WIP / conventional commit detection across `log_analysis.rs` and `pr_check.rs`.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
