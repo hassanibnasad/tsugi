@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: hassanibnasad.tsugi
+PackageVersion: 0.4.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: tsugi.exe
+    PortableCommandAlias: tsugi
+  - RelativeFilePath: git-tsugi.exe
+    PortableCommandAlias: git-tsugi
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/hassanibnasad/tsugi/releases/download/v0.4.0/tsugi-windows-x86_64.zip
+    InstallerSha256: FD1FF7AA79236F3273B0941C9A61CC59702813F009D447C661CABFA3A624AD27
+ManifestType: installer
+ManifestVersion: 1.6.0

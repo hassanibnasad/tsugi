@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: hassanibnasad.tsugi
+PackageVersion: 0.4.0
+PackageLocale: en-US
+Publisher: hassanibnasad
+PublisherUrl: https://github.com/hassanibnasad
+PublisherSupportUrl: https://github.com/hassanibnasad/tsugi/issues
+PackageName: tsugi
+PackageUrl: https://github.com/hassanibnasad/tsugi
+License: Apache-2.0
+LicenseUrl: https://github.com/hassanibnasad/tsugi/blob/main/LICENSE
+ShortDescription: Local-first, AI-powered terminal Git diagnostic and resolution assistant
+Description: >-
+  Tsugi diagnoses and resolves Git issues using a deterministic state probe,
+  80+ Tier-0 fast-path rules, a grammar-constrained local 1.5B SLM (with
+  optional hybrid escalation), hard safety guardrails, and instant rollback
+  via 3-parent shadow snapshots.
+Tags:
+  - git
+  - ai
+  - cli
+  - llm
+  - terminal
+ReleaseNotesUrl: https://github.com/hassanibnasad/tsugi/releases/tag/v0.4.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

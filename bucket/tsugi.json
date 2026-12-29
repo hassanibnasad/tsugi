@@ -1,0 +1,31 @@
+{
+  "version": "0.4.0",
+  "description": "Local-first, AI-powered terminal Git diagnostic and resolution assistant",
+  "homepage": "https://github.com/hassanibnasad/tsugi",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/hassanibnasad/tsugi/releases/download/v0.4.0/tsugi-windows-x86_64.zip",
+      "hash": "fd1ff7aa79236f3273b0941c9a61cc59702813f009d447c661cabfa3a624ad27"
+    }
+  },
+  "bin": [
+    "tsugi.exe",
+    "git-tsugi.exe"
+  ],
+  "notes": [
+    "Run 'tsugi setup' once to download the local AI model (~2 GB) and llama.cpp binaries if needed.",
+    "Tier-0 fixes, 'tsugi diagnose', 'tsugi pr-ready', 'tsugi recover', and 'tsugi undo' work immediately."
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/hassanibnasad/tsugi/releases/download/v$version/tsugi-windows-x86_64.zip"
+      }
+    },
+    "hash": {
+      "url": "$url.sha256"
+    }
+  }
+}

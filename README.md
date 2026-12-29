@@ -19,11 +19,45 @@
 
 ### 2. Install `tsugi` and `git-tsugi`
 
-Installing both `tsugi` and `git-tsugi` lets you run either `tsugi <command>` or `git tsugi <command>`.
+Both `tsugi` and `git-tsugi` are installed together so you can run either `tsugi <command>` or `git tsugi <command>`.
 
-#### Option A: Download a pre-built release binary
+#### Option A: One-line installer (recommended)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/hassanibnasad/tsugi/releases) (verify with the matching `.sha256` file):
+Automatically detects your OS/CPU, downloads the latest release and `.sha256` from GitHub, verifies the checksum, installs `tsugi` + `git-tsugi` into `~/.local/bin`, updates `PATH` without duplicates (skips download if already up to date), and asks whether to run `tsugi setup` (`[Y/n]`, skipped automatically in CI/non-interactive shells).
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex
+```
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.sh | sh
+```
+
+Optional overrides:
+- Pin a version: `$env:TSUGI_VERSION = "0.4.0"` (PowerShell) or `TSUGI_VERSION=0.4.0` (Unix)
+- Custom install dir: `$env:TSUGI_INSTALL_DIR = "..."` or `TSUGI_INSTALL_DIR=...`
+- Force reinstall: `$env:TSUGI_FORCE = "1"` or `TSUGI_FORCE=1`
+- Control setup prompt: `TSUGI_RUN_SETUP=1` (always run) or `TSUGI_RUN_SETUP=0` (skip)
+- Leave `PATH` untouched: `TSUGI_NO_MODIFY_PATH=1`
+
+#### Option B: Package manager (Scoop, plus Homebrew/WinGet manifests)
+
+**Windows (Scoop):**
+
+```powershell
+scoop bucket add tsugi https://github.com/hassanibnasad/tsugi
+scoop install tsugi
+```
+
+*(Ready-to-submit manifests are also included at `packaging/homebrew/tsugi.rb` and `packaging/winget/manifests/h/hassanibnasad/tsugi/`.)*
+
+#### Option C: Manual release download
+
+Download the matching archive (and optional `.sha256`) from [GitHub Releases](https://github.com/hassanibnasad/tsugi/releases) and extract both binaries into a folder on your `PATH` (e.g. `~/.local/bin` or `%USERPROFILE%\.local\bin`):
 
 | Platform | Archive |
 |----------|---------|
@@ -32,37 +66,7 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 | macOS (Apple Silicon) | `tsugi-macos-arm64.tar.gz` |
 | macOS (Intel) | `tsugi-macos-x86_64.tar.gz` |
 
-**Windows (PowerShell):**
-
-```powershell
-# Extract the downloaded zip into C:\Users\<you>\.local\bin
-$binDir = "$env:USERPROFILE\.local\bin"
-New-Item -ItemType Directory -Force $binDir | Out-Null
-Expand-Archive -Path ".\tsugi-windows-x86_64.zip" -DestinationPath $binDir -Force
-
-# Add to your user PATH if it is not already there, then restart your terminal
-[Environment]::SetEnvironmentVariable(
-  "Path",
-  [Environment]::GetEnvironmentVariable("Path", "User") + ";$binDir",
-  "User"
-)
-```
-
-**macOS / Linux (Bash or Zsh):**
-
-```bash
-mkdir -p ~/.local/bin
-# Replace ARCHIVE with your downloaded filename (e.g. tsugi-linux-x86_64.tar.gz)
-tar -xzf tsugi-linux-x86_64.tar.gz -C ~/.local/bin
-chmod +x ~/.local/bin/tsugi ~/.local/bin/git-tsugi
-
-# Ensure ~/.local/bin is on your PATH (add to ~/.bashrc or ~/.zshrc)
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-*(If a release archive is not available for your OS/architecture yet, use Option B below.)*
-
-#### Option B: Build from source
+#### Option D: Build from source
 
 ```bash
 git clone https://github.com/hassanibnasad/tsugi.git
@@ -70,26 +74,7 @@ cd tsugi
 cargo build --release
 ```
 
-Copy **both** compiled binaries to a directory on your `PATH`:
-
-**Windows (PowerShell):**
-
-```powershell
-$binDir = "$env:USERPROFILE\.local\bin"
-New-Item -ItemType Directory -Force $binDir | Out-Null
-Copy-Item target\release\tsugi.exe $binDir\ -Force
-Copy-Item target\release\git-tsugi.exe $binDir\ -Force
-```
-
-*(Ensure `$env:USERPROFILE\.local\bin` is in your user `PATH`, then open a new terminal.)*
-
-**macOS / Linux:**
-
-```bash
-mkdir -p ~/.local/bin
-cp target/release/tsugi target/release/git-tsugi ~/.local/bin/
-export PATH="$HOME/.local/bin:$PATH"
-```
+Copy both `target/release/tsugi` and `target/release/git-tsugi` (`.exe` on Windows) into a folder on your `PATH` (e.g. `~/.local/bin`).
 
 Verify the installation:
 
@@ -362,6 +347,10 @@ tsugi/
 ├── Cargo.toml                         # Workspace root (version & dependencies)
 ├── CHANGELOG.md                       # Release history
 ├── MODEL_CARD.md                      # Model specifications, safety & benchmarks
+├── install.ps1                        # One-line Windows PowerShell installer
+├── install.sh                         # One-line macOS / Linux POSIX installer
+├── bucket/tsugi.json                  # Scoop bucket manifest
+├── packaging/                         # Homebrew formula & WinGet manifests
 ├── .github/workflows/                 # CI (Linux, Windows, macOS) & Release workflows
 ├── grammars/
 │   ├── tsugi_agent_step.gbnf          # INSPECT / RESOLVE_CONFLICT / REPLY / PLAN grammar
@@ -418,7 +407,8 @@ tsugi/
 │           └── bin/                   # tsugi.rs & git-tsugi.rs entry points
 ├── scripts/
 │   ├── bump_version.py                # SemVer & changelog parity checker/bumper
-│   └── test_bump_version.py
+│   ├── test_bump_version.py
+│   └── update_manifests.py            # Scoop / Homebrew / WinGet manifest generator & checker
 └── training/                          # Synthetic/OSS dataset mining, training & eval pipelines
 ```
 

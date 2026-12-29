@@ -32,6 +32,19 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
 
+      - name: Validate install.ps1 syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+
+      - name: Validate install.sh syntax (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: sh -n install.sh
+
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -61,13 +74,16 @@ jobs:
           python-version: "3.11"
 
       - name: Compile-check Python scripts
-        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py training/mine_merge_conflicts.py training/eval_merge_bench.py training/test_phase4_pipeline.py training/test_eval_bench.py scripts/bump_version.py scripts/test_bump_version.py
+        run: python -m py_compile training/synthetic_generator.py training/train_unsloth.py training/eval_bench.py training/publish_hf.py training/mine_merge_conflicts.py training/eval_merge_bench.py training/test_phase4_pipeline.py training/test_eval_bench.py scripts/bump_version.py scripts/test_bump_version.py scripts/update_manifests.py
 
       - name: Run Python unit tests
         run: python -m unittest training/test_phase4_pipeline.py training/test_eval_bench.py scripts/test_bump_version.py
 
       - name: Verify SemVer & changelog parity
         run: python scripts/bump_version.py --check
+
+      - name: Verify package manager manifest parity
+        run: python scripts/update_manifests.py --check
 
       - name: Run ground-truth sandbox calibration
         run: python training/eval_bench.py --force --all-tasks --eval-ground-truth --sandbox --gate --max-samples 50 --output-md /tmp/ci_bench.md
