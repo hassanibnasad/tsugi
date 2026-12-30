@@ -31,6 +31,12 @@ Automatically detects your OS/CPU, downloads the latest release and `.sha256` fr
 irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex
 ```
 
+**Windows (Command Prompt / `cmd`):**
+
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex"
+```
+
 **macOS / Linux:**
 
 ```bash
