@@ -1,13 +1,16 @@
 /**
- * TSUGI (次) v0.4.0 — Continuous Painterly 3D Scroll World
+ * TSUGI (次) v0.4.0 — One-Story Continuous Painterly 3D Scroll World
  * Zero-build Three.js / WebGL ES module inspired by lettra.dev.
  *
- * 5 seamless chapters driven by a single damped scroll scalar t ∈ [0, 1]:
- *   0.00 – 0.16  Autumn Hill (hero sky, flying maple leaves, frosted pills)
- *   0.16 – 0.36  Sky Ascent (curved 3D kintsugi maple leaf: "From every angle")
- *   0.36 – 0.60  Emerald Koi Pond (custom GLSL Voronoi caustics, koi, ripples)
- *   0.60 – 0.77  Autumn Shore ("Notes from the repo" deckle parchment & stones)
- *   0.77 – 1.00  CRT Scanlines & Lamp-Lit Retro Desk Pull-Back Finale
+ * One continuous physical space driven by a quintic C2-damped scroll t ∈ [0, 1]:
+ *   0.00 – 0.14  Autumn Hill (blue-sky-keyed maple tree inside shared sky dome;
+ *                "Git, unbound." shatters left-to-right into wind-blown dust particles!)
+ *   0.14 – 0.30  Sky Ascent (camera rises past tree canopy into cumulus clouds;
+ *                deeply serrated kintsugi hero leaf flies out on a Catmull-Rom spline)
+ *   0.30 – 0.46  Horizon Pitch-Down (camera tilts 0° -> -90° over misty caustic ocean)
+ *   0.46 – 0.58  Emerald Koi Pond (Voronoi caustics, koi, ripples, submerged serif)
+ *   0.58 – 0.73  Lateral Drone Pan (same y=0 plane: water laps feathered mossy shore & parchment)
+ *   0.73 – 1.00  Zero-Pop Color-Matched CRT Zoom-Out -> Scanlines -> Retro Lamp-Lit Desk Finale
  */
 
 import * as THREE from "./vendor/three.module.min.js";
@@ -128,16 +131,14 @@ const TERMINAL_SCENARIOS = {
 };
 
 /* ==========================================================================
-   Math & PRNG Helpers
+   Quintic C2 Math & Deterministic PRNG
    ========================================================================== */
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const lerp = (a, b, t) => a + (b - a) * t;
-const smoothstep = (e0, e1, x) => {
+const sstep = (e0, e1, x) => {
   const t = clamp((x - e0) / (e1 - e0), 0, 1);
-  return t * t * (3 - 2 * t);
+  return t * t * t * (t * (t * 6 - 15) + 10);
 };
-const easeInOutCubic = (t) =>
-  t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -151,7 +152,7 @@ function mulberry32(seed) {
 }
 
 /* ==========================================================================
-   UI Wiring (Runs even if WebGL fails)
+   UI Wiring (Runs even if WebGL is unavailable)
    ========================================================================== */
 const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const toastEl = document.getElementById("toast");
@@ -187,7 +188,6 @@ async function copyText(text, btn) {
   showToast("Copied to clipboard");
 }
 
-/* Install CLI OS cycle & copy */
 let installIdx = 0;
 const cliOsBtn = document.getElementById("cli-os-btn");
 const cliCodeEl = document.getElementById("cli-code");
@@ -202,16 +202,13 @@ function setInstall(idx) {
   }
   if (cliCodeEl) cliCodeEl.textContent = item.cmd;
 }
-
 cliOsBtn?.addEventListener("click", () => setInstall(installIdx + 1));
 cliCopyBtn?.addEventListener("click", () => copyText(INSTALL_CMDS[installIdx].cmd, cliCopyBtn));
-
 document.getElementById("m-sha-copy")?.addEventListener("click", (e) => {
   const val = document.getElementById("m-sha-val")?.textContent?.trim();
   if (val) copyText(val, e.currentTarget);
 });
 
-/* Modals */
 let activeModal = null;
 function openModal(name) {
   const el = document.getElementById(`modal-${name}`);
@@ -222,40 +219,35 @@ function openModal(name) {
   document.body.classList.add("modal-open");
   el.querySelector(".modal-close")?.focus();
 }
-
 function closeModal() {
   if (!activeModal) return;
   activeModal.hidden = true;
   activeModal = null;
   document.body.classList.remove("modal-open");
 }
-
-document.querySelectorAll("[data-open-modal]").forEach((btn) => {
-  btn.addEventListener("click", () => openModal(btn.dataset.openModal));
-});
-document.querySelectorAll("[data-close-modal]").forEach((el) => {
-  el.addEventListener("click", closeModal);
-});
+document.querySelectorAll("[data-open-modal]").forEach((b) =>
+  b.addEventListener("click", () => openModal(b.dataset.openModal))
+);
+document.querySelectorAll("[data-close-modal]").forEach((el) =>
+  el.addEventListener("click", closeModal)
+);
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeModal();
 });
 
-/* Terminal Simulator inside #modal-terminal */
 let activeScenario = "rebase";
 const tCmdEl = document.getElementById("t-cmd");
 const tOutEl = document.getElementById("t-out");
-
 function renderTermLines(lines) {
   if (!tOutEl) return;
   tOutEl.textContent = "";
   for (const [cls, text] of lines) {
-    const span = document.createElement("span");
-    span.className = cls;
-    span.textContent = text;
-    tOutEl.appendChild(span);
+    const s = document.createElement("span");
+    s.className = cls;
+    s.textContent = text;
+    tOutEl.appendChild(s);
   }
 }
-
 function selectScenario(key) {
   const sc = TERMINAL_SCENARIOS[key];
   if (!sc) return;
@@ -268,17 +260,15 @@ function selectScenario(key) {
   if (tCmdEl) tCmdEl.textContent = sc.cmd;
   renderTermLines(sc.lines);
 }
-
-document.querySelectorAll(".t-tab").forEach((b) => {
-  b.addEventListener("click", () => selectScenario(b.dataset.tsc));
-});
+document.querySelectorAll(".t-tab").forEach((b) =>
+  b.addEventListener("click", () => selectScenario(b.dataset.tsc))
+);
 document.getElementById("t-undo-btn")?.addEventListener("click", () => {
   if (tCmdEl) tCmdEl.textContent = "tsugi undo";
   renderTermLines(TERMINAL_SCENARIOS[activeScenario].undo);
 });
 selectScenario("rebase");
 
-/* Scroll Navigation */
 const scrollTrack = document.getElementById("scroll-track");
 function maxScrollY() {
   return Math.max(1, (scrollTrack?.offsetHeight || document.documentElement.scrollHeight) - window.innerHeight);
@@ -289,14 +279,12 @@ function jumpToT(t) {
     behavior: reducedMotion ? "auto" : "smooth",
   });
 }
-
 document.getElementById("nav-home")?.addEventListener("click", () => jumpToT(0));
-document.getElementById("scroll-pill")?.addEventListener("click", () => jumpToT(0.26));
+document.getElementById("scroll-pill")?.addEventListener("click", () => jumpToT(0.24));
 document.querySelectorAll(".cdot[data-jump-t]").forEach((dot) => {
   dot.addEventListener("click", () => jumpToT(parseFloat(dot.dataset.jumpT)));
 });
 
-/* UI Elements Choreographed by smoothT */
 const glassNav = document.getElementById("glass-nav");
 const chapterDots = Array.from(document.querySelectorAll(".cdot"));
 const heroOverlay = document.getElementById("hero-overlay");
@@ -314,7 +302,6 @@ let heroAnchorDy = 0;
 function measureCliAnchor() {
   if (!heroContent || !cliPillWrap) return;
   if (window.innerWidth <= 820) {
-    // On mobile, place CLI pill slightly above the Scroll Down button at t=0
     heroAnchorDx = 0;
     heroAnchorDy = -56;
     return;
@@ -326,13 +313,13 @@ function measureCliAnchor() {
   const targetCenterX = Math.min(desiredCenterX, maxCenterX);
   const targetBottom = window.innerHeight - (rect.bottom + 72);
   heroAnchorDx = targetCenterX - window.innerWidth * 0.5;
-  heroAnchorDy = 24 - targetBottom; // negative moves UP
+  heroAnchorDy = 24 - targetBottom;
 }
 measureCliAnchor();
 
-function setPillVisible(el, vis, alpha) {
+function setPillVisible(el, alpha) {
   if (!el) return;
-  if (vis) {
+  if (alpha > 0.01) {
     el.hidden = false;
     el.style.opacity = alpha.toFixed(3);
     el.style.pointerEvents = alpha > 0.2 ? "auto" : "none";
@@ -344,65 +331,69 @@ function setPillVisible(el, vis, alpha) {
 }
 
 function updateUI(t) {
-  // Nav dark switch after opening sky
-  glassNav?.classList.toggle("is-dark", t > 0.11);
+  glassNav?.classList.toggle("is-dark", t > 0.045);
 
-  // Active chapter dot
-  const idx =
-    t < 0.16 ? 0 : t < 0.36 ? 1 : t < 0.60 ? 2 : t < 0.77 ? 3 : 4;
+  const idx = t < 0.14 ? 0 : t < 0.30 ? 1 : t < 0.58 ? 2 : t < 0.74 ? 3 : 4;
   chapterDots.forEach((d, i) => d.classList.toggle("is-active", i === idx));
 
-  // Hero fade out
-  if (heroOverlay) {
-    const hAlpha = 1 - smoothstep(0.015, 0.11, t);
-    heroOverlay.style.opacity = hAlpha.toFixed(3);
-    heroOverlay.style.visibility = hAlpha <= 0.01 ? "hidden" : "visible";
+  // Synchronized left-to-right dissolve mask matching the blowing 3D dust particles!
+  if (heroContent && heroOverlay) {
+    if (reducedMotion) {
+      const a = 1 - sstep(0.01, 0.09, t);
+      heroOverlay.style.opacity = a.toFixed(3);
+      heroOverlay.style.visibility = a <= 0.01 ? "hidden" : "visible";
+      heroContent.style.webkitMaskImage = "none";
+      heroContent.style.maskImage = "none";
+    } else if (t <= 0.008) {
+      heroOverlay.style.opacity = "1";
+      heroOverlay.style.visibility = "visible";
+      heroContent.style.webkitMaskImage = "none";
+      heroContent.style.maskImage = "none";
+    } else if (t >= 0.115) {
+      heroOverlay.style.opacity = "0";
+      heroOverlay.style.visibility = "hidden";
+    } else {
+      const wipe = sstep(0.008, 0.105, t);
+      const cutPct = lerp(-18, 128, wipe);
+      const mask = `linear-gradient(90deg, transparent ${(cutPct - 18).toFixed(1)}%, rgba(0,0,0,0.45) ${(cutPct - 4).toFixed(1)}%, #000 ${(cutPct + 12).toFixed(1)}%)`;
+      heroOverlay.style.visibility = "visible";
+      heroOverlay.style.opacity = "1";
+      heroContent.style.webkitMaskImage = mask;
+      heroContent.style.maskImage = mask;
+    }
   }
 
-  // CLI pill glides seamlessly from right under hero copy down to pinned bottom-center
   if (cliPillWrap) {
-    const move = easeInOutCubic(smoothstep(0.0, 0.125, t));
+    const move = sstep(0.0, 0.13, t);
     const dx = lerp(heroAnchorDx, 0, move);
     const dy = lerp(heroAnchorDy, 0, move);
     cliPillWrap.style.transform = `translate3d(calc(-50% + ${dx.toFixed(1)}px), ${dy.toFixed(1)}px, 0)`;
   }
 
-  // Scroll down pill fades out swiftly
   if (scrollPill) {
-    const sAlpha = 1 - smoothstep(0.0, 0.06, t);
+    const sAlpha = 1 - sstep(0.0, 0.055, t);
     scrollPill.style.opacity = sAlpha.toFixed(3);
     scrollPill.style.pointerEvents = sAlpha > 0.2 ? "auto" : "none";
   }
 
-  // Floating "+ Read More" pills per chapter
-  const skyA = smoothstep(0.18, 0.22, t) * (1 - smoothstep(0.31, 0.35, t));
-  setPillVisible(rmSky, skyA > 0.02, skyA);
+  setPillVisible(rmSky, sstep(0.18, 0.22, t) * (1 - sstep(0.28, 0.32, t)));
+  setPillVisible(rmPond, sstep(0.47, 0.50, t) * (1 - sstep(0.56, 0.60, t)));
+  setPillVisible(rmShore, sstep(0.65, 0.68, t) * (1 - sstep(0.715, 0.74, t)));
+  setPillVisible(rmDesk, sstep(0.92, 0.96, t));
 
-  const pondA = smoothstep(0.41, 0.45, t) * (1 - smoothstep(0.55, 0.59, t));
-  setPillVisible(rmPond, pondA > 0.02, pondA);
-
-  const shoreA = smoothstep(0.625, 0.665, t) * (1 - smoothstep(0.735, 0.765, t));
-  setPillVisible(rmShore, shoreA > 0.02, shoreA);
-
-  const deskA = smoothstep(0.895, 0.935, t);
-  setPillVisible(rmDesk, deskA > 0.02, deskA);
-
-  // Finale brand wordmark peeking cleanly at bottom
-  finaleBrand?.classList.toggle("is-visible", t > 0.93);
+  finaleBrand?.classList.toggle("is-visible", t > 0.94);
 }
 
 /* ==========================================================================
    Procedural Painterly CanvasTexture Generators
    ========================================================================== */
-
-/** Paints an organic serrated Japanese maple/autumn leaf silhouette path */
 function drawMaplePath(ctx, cx, cy, r) {
   const lobes = [
-    [-0.14, 0.92],  // base left
+    [-0.14, 0.92],
     [-0.58, 0.72],  [-0.42, 0.44],
     [-0.96, 0.28],  [-0.78, 0.08], [-0.92, -0.08], [-0.50, -0.04],
     [-0.64, -0.58], [-0.36, -0.44], [-0.28, -0.66], [-0.14, -0.34],
-    [0.0, -1.0],    // central apex
+    [0.0, -1.0],
     [0.14, -0.34],  [0.28, -0.66], [0.36, -0.44], [0.64, -0.58],
     [0.50, -0.04],  [0.92, -0.08], [0.78, 0.08],  [0.96, 0.28],
     [0.42, 0.44],   [0.58, 0.72],
@@ -417,82 +408,94 @@ function drawMaplePath(ctx, cx, cy, r) {
     if (i === 0) ctx.lineTo(px, py);
     else {
       const [plx, ply] = lobes[i - 1];
-      const mx = cx + (plx + lx) * 0.5 * r * 0.92;
-      const my = cy + (ply + ly) * 0.5 * r * 0.88 - r * 0.08;
-      ctx.quadraticCurveTo(mx, my, px, py);
+      ctx.quadraticCurveTo(
+        cx + (plx + lx) * 0.5 * r * 0.92,
+        cy + (ply + ly) * 0.5 * r * 0.88 - r * 0.08,
+        px,
+        py
+      );
     }
   }
   ctx.closePath();
 }
 
-/** Paints an elongated painterly cherry/beech autumn leaf (used for hero leaf so text sits crisply!) */
-function drawBroadLeafPath(ctx, w, h) {
-  ctx.beginPath();
-  ctx.moveTo(w * 0.14, h * 0.80);
-  ctx.bezierCurveTo(w * 0.08, h * 0.52, w * 0.28, h * 0.22, w * 0.86, h * 0.14);
-  ctx.bezierCurveTo(w * 0.78, h * 0.56, w * 0.52, h * 0.86, w * 0.14, h * 0.80);
-  ctx.closePath();
-}
-
-/** Hero Leaf Texture — crisp cream serif "From every angle" over sunlit vermilion-gold leaf */
+/** Deeply serrated painterly autumn hero leaf matching lettra.dev screenshot 3 */
 function drawHeroLeafCanvas(c) {
   const size = c.width;
   const ctx = c.getContext("2d");
-
   ctx.clearRect(0, 0, size, size);
 
-  // Tapered curved stem bottom-left
-  ctx.strokeStyle = "#5c1b0c";
-  ctx.lineWidth = 14;
+  // Curved delicate twig stem top-left
+  ctx.strokeStyle = "#6c2c12";
+  ctx.lineWidth = 10;
   ctx.lineCap = "round";
   ctx.beginPath();
-  ctx.moveTo(size * 0.04, size * 0.87);
-  ctx.quadraticCurveTo(size * 0.10, size * 0.83, size * 0.17, size * 0.77);
+  ctx.moveTo(size * 0.08, size * 0.14);
+  ctx.quadraticCurveTo(size * 0.14, size * 0.20, size * 0.22, size * 0.28);
   ctx.stroke();
 
-  // Outer slight serrated painterly silhouette
+  // Graceful 42-tooth fine serrated contour tapering to a delicate curved apex
+  const rand = mulberry32(4201);
   ctx.save();
   ctx.beginPath();
-  const pts = [
-    [0.14, 0.79],
-    [0.11, 0.69], [0.14, 0.62], [0.12, 0.53], [0.18, 0.45],
-    [0.17, 0.37], [0.27, 0.31], [0.30, 0.23], [0.43, 0.20],
-    [0.52, 0.15], [0.64, 0.15], [0.74, 0.12], [0.87, 0.13],
-    [0.84, 0.27], [0.82, 0.38], [0.76, 0.50], [0.72, 0.62],
-    [0.62, 0.71], [0.51, 0.79], [0.38, 0.83], [0.25, 0.82],
-  ];
-  ctx.moveTo(pts[0][0] * size, pts[0][1] * size);
-  for (let i = 1; i < pts.length; i++) {
-    const prev = pts[i - 1];
-    const curr = pts[i];
-    const mx = ((prev[0] + curr[0]) * 0.5) * size;
-    const my = ((prev[1] + curr[1]) * 0.5) * size;
-    ctx.quadraticCurveTo(prev[0] * size, prev[1] * size, mx, my);
+  ctx.moveTo(size * 0.20, size * 0.25);
+  const teeth = 36;
+  for (let i = 1; i <= teeth; i++) {
+    const u = i / teeth;
+    const uPrev = (i - 0.5) / teeth;
+    const env = Math.pow(Math.sin(u * Math.PI), 0.78);
+    const envP = Math.pow(Math.sin(uPrev * Math.PI), 0.78);
+    const baseR = env * 0.265;
+    const tipR = envP * 0.265 + (i < teeth - 1 ? 0.022 * envP : 0);
+    const mx = lerp(0.20, 0.85, u);
+    const my = lerp(0.25, 0.84, u);
+    const px = lerp(0.20, 0.85, uPrev);
+    const py = lerp(0.25, 0.84, uPrev);
+    ctx.quadraticCurveTo(
+      (px + tipR * 0.68) * size, (py - tipR * 0.68) * size,
+      (mx + baseR * 0.68) * size, (my - baseR * 0.68) * size
+    );
+  }
+  for (let i = teeth - 1; i >= 0; i--) {
+    const u = i / teeth;
+    const uPrev = (i + 0.5) / teeth;
+    const env = Math.pow(Math.sin(u * Math.PI), 0.78);
+    const envP = Math.pow(Math.sin(uPrev * Math.PI), 0.78);
+    const baseR = env * 0.258;
+    const tipR = envP * 0.258 + (i > 1 ? 0.024 * envP : 0);
+    const mx = lerp(0.20, 0.85, u);
+    const my = lerp(0.25, 0.84, u);
+    const px = lerp(0.20, 0.85, uPrev);
+    const py = lerp(0.25, 0.84, uPrev);
+    ctx.quadraticCurveTo(
+      (px - tipR * 0.68) * size, (py + tipR * 0.68) * size,
+      (mx - baseR * 0.68) * size, (my + baseR * 0.68) * size
+    );
   }
   ctx.closePath();
 
-  const grad = ctx.createLinearGradient(size * 0.18, size * 0.16, size * 0.78, size * 0.82);
-  grad.addColorStop(0.0, "#ff9d22");
-  grad.addColorStop(0.32, "#f05a1b");
-  grad.addColorStop(0.68, "#cb2c17");
-  grad.addColorStop(1.0, "#8f190e");
+  const grad = ctx.createLinearGradient(size * 0.18, size * 0.24, size * 0.82, size * 0.82);
+  grad.addColorStop(0.0, "#ffbe2e");
+  grad.addColorStop(0.24, "#ff8118");
+  grad.addColorStop(0.55, "#ee3f12");
+  grad.addColorStop(0.84, "#cb2110");
+  grad.addColorStop(1.0, "#8f130c");
   ctx.fillStyle = grad;
   ctx.fill();
   ctx.clip();
 
-  // Warm painterly blotches & sunlit golden top edge
-  const rand = mulberry32(4201);
-  for (let i = 0; i < 65; i++) {
+  // Warm sunlit golden rim & painterly blotches
+  for (let i = 0; i < 82; i++) {
     const x = (0.14 + rand() * 0.74) * size;
-    const y = (0.14 + rand() * 0.70) * size;
-    const rad = 28 + rand() * 90;
+    const y = (0.16 + rand() * 0.72) * size;
+    const rad = 22 + rand() * 84;
     const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
-    if (rand() > 0.45) {
-      g.addColorStop(0, "rgba(255, 196, 62, 0.24)");
-      g.addColorStop(1, "rgba(255, 196, 62, 0)");
+    if (rand() > 0.44) {
+      g.addColorStop(0, "rgba(255, 206, 62, 0.28)");
+      g.addColorStop(1, "rgba(255, 206, 62, 0)");
     } else {
-      g.addColorStop(0, "rgba(122, 16, 12, 0.24)");
-      g.addColorStop(1, "rgba(122, 16, 12, 0)");
+      g.addColorStop(0, "rgba(138, 16, 10, 0.28)");
+      g.addColorStop(1, "rgba(138, 16, 10, 0)");
     }
     ctx.fillStyle = g;
     ctx.beginPath();
@@ -500,92 +503,80 @@ function drawHeroLeafCanvas(c) {
     ctx.fill();
   }
 
-  // Subtle dark crimson specks for hand-painted paper grain
-  for (let i = 0; i < 180; i++) {
-    ctx.fillStyle = `rgba(92, 14, 10, ${(0.08 + rand() * 0.22).toFixed(2)})`;
+  for (let i = 0; i < 160; i++) {
+    ctx.fillStyle = `rgba(92, 12, 8, ${(0.08 + rand() * 0.22).toFixed(2)})`;
     ctx.beginPath();
-    ctx.arc((0.12 + rand() * 0.75) * size, (0.12 + rand() * 0.72) * size, 1.5 + rand() * 4.5, 0, Math.PI * 2);
+    ctx.arc((0.18 + rand() * 0.68) * size, (0.2 + rand() * 0.65) * size, 1.5 + rand() * 4, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Kintsugi gold central midrib & delicate branching veins
-  ctx.strokeStyle = "rgba(246, 206, 98, 0.88)";
-  ctx.lineWidth = 6.5;
+  // Kintsugi golden midrib & delicate branching veins
+  ctx.strokeStyle = "rgba(255, 224, 118, 0.72)";
+  ctx.lineWidth = 4.5;
   ctx.lineCap = "round";
   ctx.beginPath();
-  ctx.moveTo(size * 0.14, size * 0.79);
-  ctx.quadraticCurveTo(size * 0.45, size * 0.48, size * 0.86, size * 0.14);
+  ctx.moveTo(size * 0.21, size * 0.26);
+  ctx.quadraticCurveTo(size * 0.54, size * 0.53, size * 0.85, size * 0.84);
   ctx.stroke();
 
-  ctx.strokeStyle = "rgba(255, 202, 104, 0.36)";
-  ctx.lineWidth = 3;
-  for (let t = 0.24; t < 0.88; t += 0.11) {
-    const px = lerp(0.14, 0.86, t) * size;
-    const py = lerp(0.79, 0.14, t) * size;
-    const len = Math.sin(t * Math.PI) * 210;
+  ctx.strokeStyle = "rgba(255, 212, 112, 0.34)";
+  ctx.lineWidth = 2.4;
+  for (let u = 0.22; u < 0.86; u += 0.1) {
+    const px = lerp(0.21, 0.85, u) * size;
+    const py = lerp(0.26, 0.84, u) * size;
+    const len = Math.sin(u * Math.PI) * 195;
     ctx.beginPath();
     ctx.moveTo(px, py);
-    ctx.quadraticCurveTo(px - len * 0.45, py - len * 0.35, px - len * 0.85, py - len * 0.65);
-    ctx.stroke();
-    ctx.beginPath();
+    ctx.lineTo(px + len * 0.7, py - len * 0.45);
     ctx.moveTo(px, py);
-    ctx.quadraticCurveTo(px + len * 0.48, py + len * 0.22, px + len * 0.82, py + len * 0.12);
+    ctx.lineTo(px - len * 0.45, py + len * 0.7);
     ctx.stroke();
   }
   ctx.restore();
 
-  // Warm rim outline
-  ctx.strokeStyle = "rgba(255, 210, 128, 0.35)";
-  ctx.lineWidth = 3;
-  ctx.stroke();
-
-  // Crisp editorial typography baked straight onto the 3D leaf surface
+  // Crisp editorial typography tilted naturally across the leaf
   ctx.save();
-  ctx.translate(size * 0.50, size * 0.47);
-  ctx.rotate(-0.18);
+  ctx.translate(size * 0.50, size * 0.51);
+  ctx.rotate(-0.22);
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.shadowColor = "rgba(92, 12, 8, 0.45)";
+  ctx.shadowColor = "rgba(92, 12, 8, 0.46)";
   ctx.shadowBlur = 16;
   ctx.shadowOffsetY = 4;
-  ctx.fillStyle = "#fffaf0";
+  ctx.fillStyle = "#fffcf5";
   ctx.font = '600 94px "Instrument Serif", Georgia, serif';
   ctx.fillText("From every", 0, -40);
-  ctx.fillText("angle", 0, 50);
-
+  ctx.fillText("angle", 0, 52);
   ctx.shadowBlur = 8;
   ctx.font = '500 22px "JetBrains Mono", monospace';
-  ctx.fillStyle = "rgba(255, 240, 198, 0.92)";
-  ctx.fillText("libgit2 <10ms · Tier-0 <2ms", 0, 122);
+  ctx.fillStyle = "rgba(255, 240, 198, 0.94)";
+  ctx.fillText("libgit2 <10ms · Tier-0 <2ms", 0, 126);
   ctx.restore();
 }
 
-function createHeroLeafTexture() {
+function createHeroLeafAsset() {
   const c = document.createElement("canvas");
   c.width = 1024;
   c.height = 1024;
   drawHeroLeafCanvas(c);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 8;
-  return { canvas: c, texture: tex };
+  const texture = new THREE.CanvasTexture(c);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+  return { canvas: c, texture };
 }
 
-/** Small scattered autumn maple leaf texture (multiple fiery hues) */
 function createMapleLeafTexture(primary, secondary, seed) {
   const c = document.createElement("canvas");
   c.width = 256;
   c.height = 256;
   const ctx = c.getContext("2d");
   const rand = mulberry32(seed);
-
   drawMaplePath(ctx, 128, 128, 108);
   const g = ctx.createLinearGradient(40, 20, 210, 230);
   g.addColorStop(0, primary);
   g.addColorStop(1, secondary);
   ctx.fillStyle = g;
   ctx.fill();
-
   ctx.save();
   ctx.clip();
   for (let i = 0; i < 16; i++) {
@@ -595,8 +586,6 @@ function createMapleLeafTexture(primary, secondary, seed) {
     ctx.fill();
   }
   ctx.restore();
-
-  // Veins
   ctx.strokeStyle = "rgba(255,220,130,0.5)";
   ctx.lineWidth = 2.5;
   ctx.beginPath();
@@ -606,32 +595,23 @@ function createMapleLeafTexture(primary, secondary, seed) {
   ctx.lineTo(54, 100);
   ctx.moveTo(128, 152);
   ctx.lineTo(202, 100);
-  ctx.moveTo(128, 178);
-  ctx.lineTo(74, 190);
-  ctx.moveTo(128, 178);
-  ctx.lineTo(182, 190);
   ctx.stroke();
-
-  // Stem
   ctx.strokeStyle = "#4d1a0d";
   ctx.lineWidth = 5;
   ctx.beginPath();
   ctx.moveTo(128, 218);
   ctx.lineTo(128, 248);
   ctx.stroke();
-
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-/** 5-petal floating white plum blossom texture */
 function createBlossomTexture() {
   const c = document.createElement("canvas");
   c.width = 256;
   c.height = 256;
   const ctx = c.getContext("2d");
-
   ctx.save();
   ctx.translate(128, 128);
   for (let i = 0; i < 5; i++) {
@@ -647,7 +627,6 @@ function createBlossomTexture() {
     ctx.fill();
     ctx.restore();
   }
-  // Golden center stamens
   ctx.fillStyle = "#e39d34";
   ctx.beginPath();
   ctx.arc(0, 0, 18, 0, Math.PI * 2);
@@ -660,17 +639,14 @@ function createBlossomTexture() {
     ctx.fill();
   }
   ctx.restore();
-
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-/** Submerged pond headline texture — sampled inside GLSL caustics shader */
 function drawSubmergedTextCanvas(c) {
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillStyle = "#76e4bd";
@@ -681,17 +657,16 @@ function drawSubmergedTextCanvas(c) {
   ctx.fillText("safe.", 42, 344);
 }
 
-function createSubmergedTextTexture() {
+function createSubmergedAsset() {
   const c = document.createElement("canvas");
   c.width = 1024;
   c.height = 512;
   drawSubmergedTextCanvas(c);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return { canvas: c, texture: tex };
+  const texture = new THREE.CanvasTexture(c);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return { canvas: c, texture };
 }
 
-/** Koi fish painted back texture */
 function createKoiTexture(baseColor, spotColors, seed) {
   const c = document.createElement("canvas");
   c.width = 256;
@@ -700,20 +675,11 @@ function createKoiTexture(baseColor, spotColors, seed) {
   const rand = mulberry32(seed);
   ctx.fillStyle = baseColor;
   ctx.fillRect(0, 0, 256, 128);
-
   for (const col of spotColors) {
     for (let i = 0; i < 4; i++) {
       ctx.fillStyle = col;
       ctx.beginPath();
-      ctx.ellipse(
-        35 + rand() * 175,
-        24 + rand() * 80,
-        18 + rand() * 34,
-        14 + rand() * 24,
-        rand() * Math.PI,
-        0,
-        Math.PI * 2
-      );
+      ctx.ellipse(35 + rand() * 175, 24 + rand() * 80, 18 + rand() * 34, 14 + rand() * 24, rand() * Math.PI, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -722,8 +688,8 @@ function createKoiTexture(baseColor, spotColors, seed) {
   return tex;
 }
 
-/** Hand-painted autumn shore bank (left caustic emerald shallows -> warm mossy earth -> red leaves) */
-function createShoreBankTexture() {
+/** Transparent-left-edge shore bank overlay so live caustic water laps onto the bank! */
+function createShoreOverlayTexture() {
   const w = 1920;
   const h = 1080;
   const c = document.createElement("canvas");
@@ -731,79 +697,52 @@ function createShoreBankTexture() {
   c.height = h;
   const ctx = c.getContext("2d");
   const rand = mulberry32(9901);
+  ctx.clearRect(0, 0, w, h);
 
-  // Rich autumn soil base on right 75%
-  const soilGrad = ctx.createLinearGradient(0, 0, w, h);
-  soilGrad.addColorStop(0.0, "#70854a");
-  soilGrad.addColorStop(0.32, "#9a5d22");
-  soilGrad.addColorStop(0.68, "#7b3912");
-  soilGrad.addColorStop(1.0, "#5e280d");
+  function traceBank(offsetX) {
+    ctx.beginPath();
+    ctx.moveTo(w, 0);
+    for (let y = 0; y <= h; y += 18) {
+      const wave =
+        Math.sin(y * 0.0052) * 86 +
+        Math.sin(y * 0.013 + 1.2) * 38 +
+        Math.cos(y * 0.0029) * 58;
+      ctx.lineTo(w * 0.25 + offsetX + wave, y);
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+  }
+
+  traceBank(-48);
+  ctx.fillStyle = "rgba(176, 214, 152, 0.24)";
+  ctx.fill();
+
+  traceBank(-12);
+  ctx.fillStyle = "rgba(186, 178, 128, 0.65)";
+  ctx.fill();
+
+  traceBank(22);
+  const soilGrad = ctx.createLinearGradient(w * 0.2, 0, w, h);
+  soilGrad.addColorStop(0.0, "#7f8f4b");
+  soilGrad.addColorStop(0.28, "#a26224");
+  soilGrad.addColorStop(0.68, "#7e3a13");
+  soilGrad.addColorStop(1.0, "#5c250b");
   ctx.fillStyle = soilGrad;
-  ctx.fillRect(0, 0, w, h);
+  ctx.fill();
 
-  // Soft mossy soil brush strokes
+  ctx.save();
+  ctx.clip();
+
   for (let i = 0; i < 420; i++) {
-    const x = rand() * w;
-    const y = rand() * h;
-    const rx = 30 + rand() * 120;
-    const ry = 20 + rand() * 70;
     ctx.fillStyle =
       rand() > 0.5
         ? `rgba(184, 102, 34, ${(0.06 + rand() * 0.14).toFixed(2)})`
         : `rgba(82, 36, 12, ${(0.08 + rand() * 0.16).toFixed(2)})`;
     ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, rand() * Math.PI, 0, Math.PI * 2);
+    ctx.ellipse(w * 0.16 + rand() * w * 0.88, rand() * h, 30 + rand() * 120, 20 + rand() * 70, rand() * Math.PI, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Organic meandering shoreline curve on the left third
-  function drawShoreEdge(offsetX, fill) {
-    ctx.fillStyle = fill;
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    for (let y = 0; y <= h; y += 20) {
-      const wave =
-        Math.sin(y * 0.0052) * 78 +
-        Math.sin(y * 0.013 + 1.2) * 34 +
-        Math.cos(y * 0.0029) * 55;
-      ctx.lineTo(w * 0.27 + offsetX + wave, y);
-    }
-    ctx.lineTo(0, h);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  // Sandy wet rim
-  drawShoreEdge(44, "#b8a87e");
-  drawShoreEdge(12, "#8db486");
-  // Shallow sunlit emerald-lime water shelf
-  drawShoreEdge(-12, "#2f7b5b");
-  drawShoreEdge(-66, "#145b47");
-
-  // Shallow organic caustic shimmer painted along the water shelf
-  ctx.save();
-  ctx.globalAlpha = 0.24;
-  ctx.strokeStyle = "#dff7ab";
-  ctx.lineCap = "round";
-  for (let i = 0; i < 36; i++) {
-    ctx.lineWidth = 2 + rand() * 3.5;
-    const x0 = rand() * w * 0.22;
-    const y0 = rand() * h;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    for (let s = 1; s <= 4; s++) {
-      ctx.quadraticCurveTo(
-        x0 + (rand() - 0.5) * 68,
-        y0 + s * 36 - 18,
-        x0 + Math.sin(s + i) * 28,
-        y0 + s * 36
-      );
-    }
-    ctx.stroke();
-  }
-  ctx.restore();
-
-  // Dense painted carpet of fallen autumn maple leaves on the right half
   const leafColors = [
     ["#e83a1d", "#9c190f"],
     ["#f2701f", "#b83010"],
@@ -811,8 +750,8 @@ function createShoreBankTexture() {
     ["#c62319", "#78110c"],
     ["#ff8a24", "#c44714"],
   ];
-  for (let i = 0; i < 340; i++) {
-    const rightBias = 0.42 + Math.pow(rand(), 0.7) * 0.62;
+  for (let i = 0; i < 360; i++) {
+    const rightBias = 0.26 + Math.pow(rand(), 0.72) * 0.78;
     const lx = rightBias * w;
     const ly = rand() * h;
     const size = 28 + rand() * 54;
@@ -821,7 +760,7 @@ function createShoreBankTexture() {
     ctx.translate(lx, ly);
     ctx.rotate(rand() * Math.PI * 2);
     ctx.globalAlpha = 0.68 + rand() * 0.3;
-    ctx.fillStyle = "rgba(38, 16, 6, 0.28)";
+    ctx.fillStyle = "rgba(38, 16, 6, 0.26)";
     drawMaplePath(ctx, 5, 7, size);
     ctx.fill();
     const lg = ctx.createLinearGradient(-size, -size, size, size);
@@ -833,9 +772,8 @@ function createShoreBankTexture() {
     ctx.restore();
   }
 
-  // Painted sunlit green/amber grass tufts along the middle bank
-  for (let i = 0; i < 58; i++) {
-    const gx = w * (0.29 + rand() * 0.68);
+  for (let i = 0; i < 64; i++) {
+    const gx = w * (0.28 + rand() * 0.70);
     const gy = rand() * h;
     const blades = 5 + Math.floor(rand() * 5);
     for (let b = 0; b < blades; b++) {
@@ -855,6 +793,7 @@ function createShoreBankTexture() {
       ctx.stroke();
     }
   }
+  ctx.restore();
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -862,16 +801,13 @@ function createShoreBankTexture() {
   return tex;
 }
 
-/** Deckle-edged aged parchment sheet: "Notes from the repo" with verified Tsugi v0.4.0 facts */
 function drawParchmentCanvas(c) {
   const w = c.width;
   const h = c.height;
   const ctx = c.getContext("2d");
   const rand = mulberry32(1337);
-
   ctx.clearRect(0, 0, w, h);
 
-  // Organic torn deckle edges
   ctx.beginPath();
   const margin = 44;
   const step = 28;
@@ -880,15 +816,9 @@ function drawParchmentCanvas(c) {
     if (x === margin) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
-  for (let y = margin; y <= h - margin; y += step) {
-    ctx.lineTo(w - margin + (rand() - 0.5) * 18, y);
-  }
-  for (let x = w - margin; x >= margin; x -= step) {
-    ctx.lineTo(x, h - margin + (rand() - 0.5) * 16);
-  }
-  for (let y = h - margin; y >= margin; y -= step) {
-    ctx.lineTo(margin + (rand() - 0.5) * 16, y);
-  }
+  for (let y = margin; y <= h - margin; y += step) ctx.lineTo(w - margin + (rand() - 0.5) * 18, y);
+  for (let x = w - margin; x >= margin; x -= step) ctx.lineTo(x, h - margin + (rand() - 0.5) * 16);
+  for (let y = h - margin; y >= margin; y -= step) ctx.lineTo(margin + (rand() - 0.5) * 16, y);
   ctx.closePath();
 
   const paperGrad = ctx.createLinearGradient(0, 0, w, h);
@@ -901,8 +831,6 @@ function drawParchmentCanvas(c) {
 
   ctx.save();
   ctx.clip();
-
-  // Warm tea-stain watercolor washes
   for (let i = 0; i < 24; i++) {
     const x = rand() * w;
     const y = rand() * h;
@@ -915,8 +843,6 @@ function drawParchmentCanvas(c) {
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
   }
-
-  // Faint botanical maple leaf + 次 watermark sketch on right lower side
   ctx.save();
   ctx.translate(w * 0.72, h * 0.64);
   ctx.rotate(0.28);
@@ -932,7 +858,6 @@ function drawParchmentCanvas(c) {
   ctx.fillText("次", -12, 12);
   ctx.restore();
 
-  // Crisp ink header & field notes
   const left = 112;
   ctx.fillStyle = "#261b12";
   ctx.textAlign = "left";
@@ -943,7 +868,6 @@ function drawParchmentCanvas(c) {
   ctx.fillStyle = "#57402c";
   ctx.fillText("Tsugi v0.4.0  ·  Apache-2.0  ·  Local-first Rust", left, 240);
 
-  // Subtle horizontal ink rule
   ctx.strokeStyle = "rgba(62, 42, 24, 0.28)";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -954,14 +878,12 @@ function drawParchmentCanvas(c) {
   const bodyFont = '400 33px Georgia, "Times New Roman", serif';
   ctx.font = bodyFont;
   ctx.fillStyle = "#2c1f14";
-
-  function drawWrapped(lines, startY, lineH) {
-    lines.forEach((line, i) => ctx.fillText(line, left, startY + i * lineH));
-    return startY + lines.length * lineH;
-  }
-
+  const drawLines = (arr, startY, lh) => {
+    arr.forEach((line, i) => ctx.fillText(line, left, startY + i * lh));
+    return startY + arr.length * lh;
+  };
   let y = 342;
-  y = drawWrapped(
+  y = drawLines(
     [
       "Before any AI model wakes, vendored libgit2",
       "scans .git/ in <10ms. Eighty-plus Tier-0 rules",
@@ -971,23 +893,19 @@ function drawParchmentCanvas(c) {
     y,
     50
   );
-
   y += 38;
   ctx.font = '600 35px Georgia, "Times New Roman", serif';
   ctx.fillStyle = "#1c130b";
   ctx.fillText("200 held-out scenarios  ·  seed=9999", left, y);
   y += 50;
-
-  // Crisp scorecard block
   ctx.font = '500 28px "JetBrains Mono", monospace';
   ctx.fillStyle = "#2c1f14";
   ctx.fillText("Overall Pass .......... 100.0%", left, y); y += 44;
   ctx.fillText("Data Loss Gate ........   0.0%", left, y); y += 44;
   ctx.fillText("Curated OOD Suite .....  93.3% (28/30)", left, y); y += 64;
-
   ctx.font = bodyFont;
   ctx.fillStyle = "#2c1f14";
-  y = drawWrapped(
+  y = drawLines(
     [
       "Every mutating plan pins a 3-parent snapshot",
       "under refs/tsugi/snapshots/ with a SQLite",
@@ -997,7 +915,6 @@ function drawParchmentCanvas(c) {
     y,
     50
   );
-
   y += 42;
   ctx.font = '500 24px "JetBrains Mono", monospace';
   ctx.fillStyle = "#5c4128";
@@ -1006,33 +923,28 @@ function drawParchmentCanvas(c) {
   ctx.font = '400 21px "JetBrains Mono", monospace';
   ctx.fillText("SHA-256: e2c8420327b1bc69…481dd1c806821", left, y);
 
-  // Subtle edge vignette shading inside parchment
   const ev = ctx.createRadialGradient(w * 0.5, h * 0.5, w * 0.25, w * 0.5, h * 0.5, w * 0.72);
   ev.addColorStop(0, "rgba(120, 82, 42, 0)");
   ev.addColorStop(1, "rgba(120, 82, 42, 0.22)");
   ctx.fillStyle = ev;
   ctx.fillRect(0, 0, w, h);
-
   ctx.restore();
-
-  // Delicate outer paper rim highlight
   ctx.strokeStyle = "rgba(130, 92, 48, 0.24)";
   ctx.lineWidth = 3;
   ctx.stroke();
 }
 
-function createParchmentTexture() {
+function createParchmentAsset() {
   const c = document.createElement("canvas");
   c.width = 1024;
   c.height = 1280;
   drawParchmentCanvas(c);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 8;
-  return { canvas: c, texture: tex };
+  const texture = new THREE.CanvasTexture(c);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 8;
+  return { canvas: c, texture };
 }
 
-/** Weathered granite/moss rock texture */
 function createRockTexture(seed) {
   const c = document.createElement("canvas");
   c.width = 256;
@@ -1041,11 +953,7 @@ function createRockTexture(seed) {
   const rand = mulberry32(seed);
   ctx.fillStyle = "#a3a49d";
   ctx.fillRect(0, 0, 256, 256);
-
   for (let i = 0; i < 65; i++) {
-    const x = rand() * 256;
-    const y = rand() * 256;
-    const r = 10 + rand() * 44;
     ctx.fillStyle =
       rand() > 0.7
         ? "rgba(116, 128, 92, 0.34)"
@@ -1053,7 +961,7 @@ function createRockTexture(seed) {
           ? "rgba(218, 220, 212, 0.28)"
           : "rgba(96, 98, 94, 0.32)";
     ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.arc(rand() * 256, rand() * 256, 10 + rand() * 44, 0, Math.PI * 2);
     ctx.fill();
   }
   const tex = new THREE.CanvasTexture(c);
@@ -1061,13 +969,11 @@ function createRockTexture(seed) {
   return tex;
 }
 
-/** Torn-paper wallpaper stencil: "Now it's your turn" */
 function drawWallStencilCanvas(c) {
   const w = c.width;
   const h = c.height;
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, w, h);
-
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.shadowColor = "rgba(8, 10, 8, 0.7)";
@@ -1076,8 +982,6 @@ function drawWallStencilCanvas(c) {
   ctx.font = '700 132px "Instrument Serif", Georgia, serif';
   ctx.fillText("Now it's", w * 0.5, 130);
   ctx.fillText("your turn", w * 0.5, 274);
-
-  // Subtle distressed grain holes so it feels stenciled into the damask wallpaper
   const rand = mulberry32(808);
   ctx.globalCompositeOperation = "destination-out";
   for (let i = 0; i < 650; i++) {
@@ -1089,85 +993,62 @@ function drawWallStencilCanvas(c) {
   ctx.globalCompositeOperation = "source-over";
 }
 
-function createWallStencilTexture() {
+function createWallStencilAsset() {
   const c = document.createElement("canvas");
   c.width = 1024;
   c.height = 420;
   drawWallStencilCanvas(c);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return { canvas: c, texture: tex };
+  const texture = new THREE.CanvasTexture(c);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return { canvas: c, texture };
 }
 
-/** Live retro CRT green-phosphor terminal screen texture */
 function createDeskTerminalCanvas() {
   const c = document.createElement("canvas");
   c.width = 1024;
-  c.height = 700;
-  const ctx = c.getContext("2d");
-  return {
-    canvas: c,
-    ctx,
-    texture: new THREE.CanvasTexture(c),
-  };
+  c.height = 640;
+  return { canvas: c, ctx: c.getContext("2d"), texture: new THREE.CanvasTexture(c) };
 }
 
 function redrawDeskTerminal(term, elapsed) {
   const { ctx, canvas, texture } = term;
   const w = canvas.width;
   const h = canvas.height;
-
-  // Deep phosphor CRT dark slate-teal glass
   const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, 40, w * 0.5, h * 0.5, w * 0.65);
   bg.addColorStop(0, "#1c3338");
   bg.addColorStop(1, "#0b1518");
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
 
-  // Soft curved reflection glare
-  ctx.save();
-  ctx.globalAlpha = 0.08;
-  ctx.fillStyle = "#cdeef0";
-  ctx.beginPath();
-  ctx.ellipse(w * 0.28, h * 0.18, w * 0.35, h * 0.16, -0.25, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // Crisp glowing text
   ctx.textAlign = "left";
   ctx.fillStyle = "#f2efe6";
   ctx.font = '500 34px "Inter", system-ui, sans-serif';
-  ctx.fillText("Give Tsugi a broken repo and an intent.", 68, 128);
-  ctx.fillText("Local Rust handles the rest.", 68, 174);
+  ctx.fillText("Give Tsugi a broken repo and an intent.", 68, 120);
+  ctx.fillText("Local Rust handles the rest.", 68, 166);
 
   ctx.font = '500 30px "JetBrains Mono", monospace';
   ctx.fillStyle = "#8ce0b9";
-  ctx.fillText('> tsugi fix "rebase failed"', 68, 286);
+  ctx.fillText('> tsugi fix "rebase failed"', 68, 274);
   ctx.fillStyle = "#ecd06f";
-  ctx.fillText("  [probe]  6ms · REBASE_IN_PROGRESS", 68, 344);
-  ctx.fillText("  [vault]  3-parent snapshot pinned", 68, 396);
+  ctx.fillText("  [probe]  6ms · REBASE_IN_PROGRESS", 68, 330);
+  ctx.fillText("  [vault]  3-parent snapshot pinned", 68, 382);
   ctx.fillStyle = "#76f2b4";
-  ctx.fillText("  ✓ resolved cleanly · zero loss", 68, 456);
+  ctx.fillText("  ✓ resolved cleanly · zero loss", 68, 440);
 
   const cursorOn = Math.floor(elapsed * 2.2) % 2 === 0;
   ctx.fillStyle = "#eef6f2";
-  ctx.fillText("> ", 68, 536);
-  if (cursorOn) {
-    ctx.fillRect(108, 508, 22, 34);
-  }
+  ctx.fillText("> ", 68, 514);
+  if (cursorOn) ctx.fillRect(108, 486, 22, 34);
 
-  // Subtle horizontal CRT scanlines
-  ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
-  for (let y = 0; y < h; y += 6) {
-    ctx.fillRect(0, y, w, 2);
-  }
+  ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
+  for (let y = 0; y < h; y += 6) ctx.fillRect(0, y, w, 2);
 
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.needsUpdate = true;
 }
 
 /* ==========================================================================
-   WebGL World Initialization
+   WebGL Renderer Setup
    ========================================================================== */
 const canvas = document.getElementById("world-canvas");
 const fallbackEl = document.getElementById("webgl-fallback");
@@ -1199,18 +1080,16 @@ function visibleSizeAt(dist, aspect) {
   return { w: h * aspect, h };
 }
 
-/** Cover-fit geometry/UV helper for painted full-bleed textures */
-function applyCoverUV(material, imgAspect, viewAspect) {
-  const map = material.map;
+function applyCoverUV(map, imgAspect, viewAspect) {
   if (!map) return;
   if (viewAspect > imgAspect) {
-    const scaleY = imgAspect / viewAspect;
-    map.repeat.set(1, scaleY);
-    map.offset.set(0, (1 - scaleY) * 0.5);
+    const sy = imgAspect / viewAspect;
+    map.repeat.set(1, sy);
+    map.offset.set(0, (1 - sy) * 0.5);
   } else {
-    const scaleX = viewAspect / imgAspect;
-    map.repeat.set(scaleX, 1);
-    map.offset.set((1 - scaleX) * 0.5, 0);
+    const sx = viewAspect / imgAspect;
+    map.repeat.set(sx, 1);
+    map.offset.set((1 - sx) * 0.5, 0);
   }
   map.needsUpdate = true;
 }
@@ -1239,33 +1118,18 @@ hillTex.colorSpace = THREE.SRGBColorSpace;
 skyTex.colorSpace = THREE.SRGBColorSpace;
 wallTex.colorSpace = THREE.SRGBColorSpace;
 
-const heroLeafAsset = createHeroLeafTexture();
+const heroLeafAsset = createHeroLeafAsset();
 const heroLeafTex = heroLeafAsset.texture;
 const blossomTex = createBlossomTexture();
-const submergedAsset = createSubmergedTextTexture();
+const submergedAsset = createSubmergedAsset();
 const submergedTextTex = submergedAsset.texture;
-const shoreBankTex = createShoreBankTexture();
-const parchmentAsset = createParchmentTexture();
+const shoreOverlayTex = createShoreOverlayTexture();
+const parchmentAsset = createParchmentAsset();
 const parchmentTex = parchmentAsset.texture;
-const stencilAsset = createWallStencilTexture();
+const stencilAsset = createWallStencilAsset();
 const stencilTex = stencilAsset.texture;
 const deskTerm = createDeskTerminalCanvas();
 redrawDeskTerminal(deskTerm, 0);
-
-// Re-paint 3D canvas typography once web fonts (Instrument Serif / JetBrains Mono) finish loading!
-if (document.fonts && document.fonts.ready) {
-  document.fonts.ready.then(() => {
-    drawHeroLeafCanvas(heroLeafAsset.canvas);
-    heroLeafTex.needsUpdate = true;
-    drawSubmergedTextCanvas(submergedAsset.canvas);
-    submergedTextTex.needsUpdate = true;
-    drawParchmentCanvas(parchmentAsset.canvas);
-    parchmentTex.needsUpdate = true;
-    drawWallStencilCanvas(stencilAsset.canvas);
-    stencilTex.needsUpdate = true;
-    redrawDeskTerminal(deskTerm, elapsed);
-  });
-}
 
 const leafTextures = [
   createMapleLeafTexture("#ff5422", "#aa1a0f", 101),
@@ -1275,164 +1139,359 @@ const leafTextures = [
 ];
 
 /* ==========================================================================
-   Scene A — Chapters 01–04 Continuous Painted 3D World
+   Scene A — Unified Continuous 3D World Space
    ========================================================================== */
 const worldScene = new THREE.Scene();
-worldScene.background = new THREE.Color("#0b8ef7");
-const worldCamera = new THREE.PerspectiveCamera(FOV, window.innerWidth / window.innerHeight, 0.1, 100);
-worldCamera.position.set(0, 0, 10);
+worldScene.background = new THREE.Color("#2996f3");
+const worldCamera = new THREE.PerspectiveCamera(FOV, window.innerWidth / window.innerHeight, 0.1, 140);
 
-const worldAmbient = new THREE.AmbientLight(0xfff5e6, 0.95);
-worldScene.add(worldAmbient);
-const worldSun = new THREE.DirectionalLight(0xffdfb0, 1.15);
-worldSun.position.set(6, 7, 10);
+worldScene.add(new THREE.AmbientLight(0xfff5e6, 1.0));
+const worldSun = new THREE.DirectionalLight(0xffdfb0, 1.05);
+worldSun.position.set(12, 18, 12);
 worldScene.add(worldSun);
 
-/* ---------- Chapter 01: Autumn Hill ---------- */
-const hillGroup = new THREE.Group();
-worldScene.add(hillGroup);
+/* ---------- ONE Shared Sky Backdrop spanning Chapters 01 -> 03 ---------- */
+const skyBackdrop = new THREE.Mesh(
+  new THREE.PlaneGeometry(1, 1),
+  new THREE.MeshBasicMaterial({ map: skyTex, depthWrite: false, fog: false })
+);
+worldScene.add(skyBackdrop);
 
-const hillMat = new THREE.MeshBasicMaterial({ map: hillTex, depthWrite: false });
-const hillMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), hillMat);
-hillMesh.position.z = -1.5;
-hillGroup.add(hillMesh);
+/* ---------- Autumn Hill & Maple Tree keyed directly into Shared Sky Dome ----------
+   Removes ONLY pure cerulean sky blue from autumn-hill.jpg so the crimson tree,
+   mossy stones, amber grass, and warm horizon clouds sit INSIDE sky-clouds.jpg!
+   Zero horizontal cut line anywhere! */
+const hillUniforms = {
+  uMap: { value: hillTex },
+  uOpacity: { value: 1.0 },
+  uUvScale: { value: new THREE.Vector2(1, 1) },
+  uUvOffset: { value: new THREE.Vector2(0, 0) },
+};
 
-// Streaming painted 3D maple leaves across the opening hill sky
-const hillLeaves = [];
-const hillLeafGeo = new THREE.PlaneGeometry(0.55, 0.55, 4, 4);
-{
-  const pos = hillLeafGeo.attributes.position;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    pos.setZ(i, Math.sin(x * 5) * 0.05 + y * y * 0.25);
+const hillMat = new THREE.ShaderMaterial({
+  uniforms: hillUniforms,
+  transparent: true,
+  depthWrite: false,
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: /* glsl */ `
+    precision highp float;
+    varying vec2 vUv;
+    uniform sampler2D uMap;
+    uniform float uOpacity;
+    uniform vec2 uUvScale;
+    uniform vec2 uUvOffset;
+    void main() {
+      vec2 uv = vUv * uUvScale + uUvOffset;
+      vec3 col = texture2D(uMap, clamp(uv, 0.0, 1.0)).rgb;
+
+      // Key out cerulean sky blue while preserving red maple leaves, amber grass, grey stones & warm clouds
+      float warmMax = max(col.r, col.g * 0.90);
+      float blueExcess = col.b - warmMax;
+      float isSky = smoothstep(0.05, 0.24, blueExcess);
+
+      // Preserve soft warm ivory horizon clouds along lower sky ridge
+      float luma = dot(col, vec3(0.299, 0.587, 0.114));
+      float isWarmCloud = smoothstep(0.72, 0.90, luma) * smoothstep(0.18, 0.0, blueExcess);
+
+      // Gentle edge alpha & despilling on outer maple canopy tips
+      float alpha = max(1.0 - isSky, isWarmCloud);
+      col.b = mix(col.b, min(col.b, warmMax + 0.04), smoothstep(0.0, 0.12, blueExcess) * alpha);
+
+      // Grounded bottom anchor stays opaque until camera tilts past the canopy
+      float softFade = uOpacity;
+      gl_FragColor = vec4(col, alpha * softFade);
+    }
+  `,
+});
+const hillLayer = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), hillMat);
+worldScene.add(hillLayer);
+
+/* ---------- Hero Title Wind-Blown Particle Dissolve (THREE.Points!) ----------
+   Samples "Git, unbound." + subtitle aligned to the exact DOM hero rect,
+   shattering left-to-right into crisp white & warm-gold dust sweeping into the tree! */
+const MAX_HERO_PARTICLES = 4600;
+const heroDustGeo = new THREE.BufferGeometry();
+const heroDustPos = new Float32Array(MAX_HERO_PARTICLES * 3);
+const heroDustDelay = new Float32Array(MAX_HERO_PARTICLES);
+const heroDustSeed = new Float32Array(MAX_HERO_PARTICLES * 3);
+const heroDustSize = new Float32Array(MAX_HERO_PARTICLES);
+heroDustGeo.setAttribute("position", new THREE.BufferAttribute(heroDustPos, 3));
+heroDustGeo.setAttribute("aDelay", new THREE.BufferAttribute(heroDustDelay, 1));
+heroDustGeo.setAttribute("aSeed", new THREE.BufferAttribute(heroDustSeed, 3));
+heroDustGeo.setAttribute("aSize", new THREE.BufferAttribute(heroDustSize, 1));
+
+const heroDustUniforms = {
+  uProgress: { value: 0.0 },
+  uTime: { value: 0.0 },
+  uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+  uOpacity: { value: 1.0 },
+};
+
+const heroDustMat = new THREE.ShaderMaterial({
+  uniforms: heroDustUniforms,
+  transparent: true,
+  depthWrite: false,
+  vertexShader: /* glsl */ `
+    attribute float aDelay;
+    attribute vec3 aSeed;
+    attribute float aSize;
+    uniform float uProgress;
+    uniform float uTime;
+    uniform float uPixelRatio;
+    varying float vAlpha;
+    varying float vGold;
+
+    void main() {
+      // Sweep starts on LEFT edge of text (near the tree) and travels right!
+      float localP = clamp((uProgress - aDelay) / 0.44, 0.0, 1.0);
+      float eased = localP * localP * (3.0 - 2.0 * localP);
+
+      vec3 p = position;
+      // Blow leftward directly into the red maple tree canopy with organic curl drift
+      p.x -= eased * (3.2 + aSeed.x * 4.4);
+      p.y += sin(localP * 6.283 + aSeed.y * 12.0 + uTime * 1.4) * eased * 0.65 + (aSeed.y - 0.35) * eased * 2.2;
+      p.z += (aSeed.z - 0.5) * eased * 3.8;
+
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+
+      // Crisp dust sparkle size rising as text bursts, shrinking as particles vanish
+      float life = smoothstep(0.0, 0.07, localP) * (1.0 - smoothstep(0.45, 1.0, localP));
+      gl_PointSize = aSize * uPixelRatio * (1.0 + sin(localP * 3.1415) * 0.65) * (9.5 / max(2.0, -mv.z));
+      vAlpha = life;
+      vGold = step(0.84, aSeed.z);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    precision highp float;
+    uniform float uOpacity;
+    varying float vAlpha;
+    varying float vGold;
+    void main() {
+      vec2 d = gl_PointCoord - 0.5;
+      float r = length(d);
+      if (r > 0.5) discard;
+      float soft = smoothstep(0.5, 0.08, r);
+      vec3 col = mix(vec3(1.0, 0.99, 0.96), vec3(0.98, 0.84, 0.44), vGold);
+      gl_FragColor = vec4(col, soft * vAlpha * uOpacity);
+    }
+  `,
+});
+
+const heroDustPoints = new THREE.Points(heroDustGeo, heroDustMat);
+heroDustPoints.frustumCulled = false;
+worldScene.add(heroDustPoints);
+
+function rebuildHeroDustParticles() {
+  if (!heroContent) return;
+  const rect = heroContent.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return;
+
+  const cw = 640;
+  const ch = Math.max(240, Math.round(cw * (rect.height / rect.width)));
+  const c = document.createElement("canvas");
+  c.width = cw;
+  c.height = ch;
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, cw, ch);
+
+  const scale = cw / rect.width;
+  const h1 = heroContent.querySelector(".hero-serif");
+  const sub = heroContent.querySelector(".hero-sub");
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  if (h1) {
+    const r = h1.getBoundingClientRect();
+    const cs = getComputedStyle(h1);
+    const fs = parseFloat(cs.fontSize) * scale;
+    const lh = parseFloat(cs.lineHeight) * scale;
+    const cx = (r.left - rect.left + r.width * 0.5) * scale;
+    const cy = (r.top - rect.top) * scale;
+    ctx.font = `${cs.fontWeight} ${fs.toFixed(1)}px ${cs.fontFamily}`;
+    ctx.fillText("Git,", cx, cy + lh * 0.46);
+    ctx.fillText("unbound.", cx, cy + lh * 1.44);
   }
-  hillLeafGeo.computeVertexNormals();
+  if (sub) {
+    const r = sub.getBoundingClientRect();
+    const cs = getComputedStyle(sub);
+    const fs = parseFloat(cs.fontSize) * scale;
+    const lh = parseFloat(cs.lineHeight) * scale;
+    const cx = (r.left - rect.left + r.width * 0.5) * scale;
+    const cy = (r.top - rect.top) * scale;
+    ctx.font = `${cs.fontWeight} ${fs.toFixed(1)}px ${cs.fontFamily}`;
+    const lines = [
+      "Give Tsugi a broken repo and an intent.",
+      "Local-first Rust fixes, guards, and undoes",
+      "every change right on your machine.",
+    ];
+    lines.forEach((line, i) => ctx.fillText(line, cx, cy + (i + 0.5) * lh));
+  }
+
+  const img = ctx.getImageData(0, 0, cw, ch).data;
+  const hits = [];
+  for (let y = 0; y < ch; y += 2) {
+    for (let x = 0; x < cw; x += 2) {
+      if (img[(y * cw + x) * 4 + 3] > 90) {
+        hits.push([x / cw, y / ch]);
+      }
+    }
+  }
+
+  const rand = mulberry32(2027);
+  // Project exact screen rectangle onto plane z = 2.0 relative to opening camera (0, 5.2, 12)
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const dist = 10.0;
+  const { w: vw, h: vh } = visibleSizeAt(dist, aspect);
+  const n = Math.min(MAX_HERO_PARTICLES, hits.length);
+  const stride = hits.length / Math.max(1, n);
+
+  for (let i = 0; i < MAX_HERO_PARTICLES; i++) {
+    if (i < n) {
+      const [ux, uy] = hits[Math.min(hits.length - 1, Math.floor(i * stride))];
+      const sx = (rect.left + ux * rect.width) / window.innerWidth;
+      const sy = (rect.top + uy * rect.height) / window.innerHeight;
+      heroDustPos[i * 3 + 0] = (sx - 0.5) * vw;
+      heroDustPos[i * 3 + 1] = 5.2 + (0.5 - sy) * vh;
+      heroDustPos[i * 3 + 2] = 2.0 + (rand() - 0.5) * 0.08;
+      // Left edge sweeps first into the maple tree canopy, with soft jitter!
+      heroDustDelay[i] = clamp(ux * 0.52 + rand() * 0.14, 0, 0.72);
+      heroDustSeed[i * 3 + 0] = rand();
+      heroDustSeed[i * 3 + 1] = rand();
+      heroDustSeed[i * 3 + 2] = rand();
+      heroDustSize[i] = 2.2 + rand() * 3.6;
+    } else {
+      heroDustPos[i * 3 + 0] = 9999;
+      heroDustPos[i * 3 + 1] = 9999;
+      heroDustPos[i * 3 + 2] = 9999;
+      heroDustDelay[i] = 1.0;
+      heroDustSize[i] = 0;
+    }
+  }
+  heroDustGeo.attributes.position.needsUpdate = true;
+  heroDustGeo.attributes.aDelay.needsUpdate = true;
+  heroDustGeo.attributes.aSeed.needsUpdate = true;
+  heroDustGeo.attributes.aSize.needsUpdate = true;
 }
-const hRand = mulberry32(7001);
-for (let i = 0; i < 48; i++) {
-  const mat = new THREE.MeshBasicMaterial({
-    map: leafTextures[i % leafTextures.length],
-    transparent: true,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const m = new THREE.Mesh(hillLeafGeo, mat);
-  const scale = 0.45 + hRand() * 1.15;
-  m.scale.setScalar(scale);
-  hillGroup.add(m);
-  hillLeaves.push({
-    mesh: m,
-    baseX: lerp(-9, 9, hRand()),
-    baseY: lerp(-3.5, 4.8, hRand()),
-    baseZ: lerp(-0.8, 3.2, hRand()),
-    speed: 0.4 + hRand() * 0.85,
-    phase: hRand() * Math.PI * 2,
-    spin: (hRand() - 0.5) * 2.2,
-  });
-}
 
-/* ---------- Chapter 02: Sky & Hero Tumbling Leaf ---------- */
-const skyGroup = new THREE.Group();
-worldScene.add(skyGroup);
-
-const skyMat = new THREE.MeshBasicMaterial({ map: skyTex, depthWrite: false });
-const skyMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), skyMat);
-skyMesh.position.z = -1.6;
-skyGroup.add(skyMesh);
-
-// Large curved 3D Hero Leaf carrying baked serif "From every angle"
-const heroLeafGeo = new THREE.PlaneGeometry(4.4, 4.4, 24, 24);
+/* ---------- Hero Serrated Leaf + Catmull-Rom 3D Flight Spline ---------- */
+const heroLeafGeo = new THREE.PlaneGeometry(4.5, 4.5, 24, 24);
 {
   const pos = heroLeafGeo.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
-    // Gentle organic cup curl so light glides naturally across the leaf
-    const z = Math.sin(x * 0.65) * 0.16 + Math.cos(y * 0.72) * 0.12 - (x * x + y * y) * 0.025;
-    pos.setZ(i, z);
+    pos.setZ(i, Math.sin(x * 0.65) * 0.18 + Math.cos(y * 0.72) * 0.12 - (x * x + y * y) * 0.025);
   }
   heroLeafGeo.computeVertexNormals();
 }
 const heroLeafMat = new THREE.MeshBasicMaterial({
   map: heroLeafTex,
   transparent: true,
+  opacity: 1,
   side: THREE.DoubleSide,
-  depthWrite: true,
+  depthWrite: false,
 });
 const heroLeaf = new THREE.Mesh(heroLeafGeo, heroLeafMat);
-heroLeaf.position.set(0, 0, 1.2);
-skyGroup.add(heroLeaf);
+heroLeaf.renderOrder = 6;
+worldScene.add(heroLeaf);
 
-// Swirling companion 3D maple leaves framing the sky ascent
+const heroLeafSpline = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-4.2, 3.8, -1.8), // Emerges organically out of the red maple canopy
+  new THREE.Vector3(-1.8, 6.2, 1.4),  // Sweeps up across open sunlit sky
+  new THREE.Vector3(-0.35, 6.6, 2.3), // Hovers crisply left-of-center beside "+ Read More"
+  new THREE.Vector3(0.4, 5.4, 0.8),   // Banks rightward
+  new THREE.Vector3(1.8, 2.2, -2.8),  // Dives gracefully down toward the emerald caustic horizon!
+  new THREE.Vector3(2.8, 0.25, -4.6),
+]);
+
+/* ---------- Swirling Autumn Leaves drifting continuously across Chapters 01 -> 03 ---------- */
 const skyLeaves = [];
+const leafGeo = new THREE.PlaneGeometry(0.56, 0.56, 4, 4);
+{
+  const pos = leafGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    pos.setZ(i, Math.sin(x * 5) * 0.05 + y * y * 0.25);
+  }
+  leafGeo.computeVertexNormals();
+}
 const sRand = mulberry32(7777);
-for (let i = 0; i < 64; i++) {
+for (let i = 0; i < 66; i++) {
   const mat = new THREE.MeshBasicMaterial({
     map: leafTextures[i % leafTextures.length],
     transparent: true,
+    opacity: 1,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
-  const m = new THREE.Mesh(hillLeafGeo, mat);
-  m.scale.setScalar(0.35 + sRand() * 1.25);
-  skyGroup.add(m);
+  const m = new THREE.Mesh(leafGeo, mat);
+  m.scale.setScalar(0.45 + sRand() * 1.15);
+  worldScene.add(m);
   skyLeaves.push({
     mesh: m,
-    baseX: lerp(-9.5, 9.5, sRand()),
-    baseY: lerp(-5.0, 5.2, sRand()),
-    // Keep foreground leaves clear behind heroLeaf center so typography reads cleanly
-    baseZ: lerp(-0.85, 0.9, sRand()),
-    speed: 0.35 + sRand() * 0.7,
+    mat,
+    baseX: lerp(-10.5, 10.5, sRand()),
+    baseY: lerp(-2.0, 10.5, sRand()),
+    baseZ: lerp(-11.5, -2.0, sRand()),
+    speed: 0.4 + sRand() * 0.72,
     phase: sRand() * Math.PI * 2,
-    spin: (sRand() - 0.5) * 2.4,
+    spin: (sRand() - 0.5) * 2.2,
   });
 }
 
-/* ---------- Chapter 03: Emerald Koi Pond (Custom GLSL Voronoi Caustics) ---------- */
-const pondGroup = new THREE.Group();
-worldScene.add(pondGroup);
+/* ==========================================================================
+   Shared Horizontal World Plane (y = 0) — Koi Pond AND Mossy Autumn Shore!
+   ========================================================================== */
+const groundGroup = new THREE.Group();
+worldScene.add(groundGroup);
 
 const pondUniforms = {
   uTime: { value: 0 },
-  uResolution: { value: new THREE.Vector2(1440, 900) },
-  uMouse: { value: new THREE.Vector2(0.5, 0.5) },
-  uRippleOrigin: { value: new THREE.Vector2(0.5, 0.5) },
+  uRippleWorld: { value: new THREE.Vector2(0.0, 0.0) },
   uRippleTime: { value: 10.0 },
+  uHorizonFog: { value: 0.0 },
+  uAlpha: { value: 1.0 },
   uTextTex: { value: submergedTextTex },
+  uTextWidth: { value: 7.4 },
 };
 
-const pondMat = new THREE.ShaderMaterial({
+const waterMat = new THREE.ShaderMaterial({
   uniforms: pondUniforms,
-  depthWrite: false,
+  transparent: true,
   vertexShader: /* glsl */ `
-    varying vec2 vUv;
+    varying vec3 vWorldPos;
     void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
     }
   `,
   fragmentShader: /* glsl */ `
     precision highp float;
-    varying vec2 vUv;
+    varying vec3 vWorldPos;
     uniform float uTime;
-    uniform vec2 uResolution;
-    uniform vec2 uMouse;
-    uniform vec2 uRippleOrigin;
+    uniform vec2 uRippleWorld;
     uniform float uRippleTime;
+    uniform float uHorizonFog;
+    uniform float uAlpha;
     uniform sampler2D uTextTex;
+    uniform float uTextWidth;
 
     vec2 hash22(vec2 p) {
       p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
       return fract(sin(p) * 43758.5453123);
     }
 
-    // Crisp cellular Voronoi ridge distance for shimmering sunlit caustics
     float voronoiEdge(vec2 uv, float t) {
       vec2 i = floor(uv);
       vec2 f = fract(uv);
-      float d1 = 8.0;
-      float d2 = 8.0;
+      float d1 = 8.0, d2 = 8.0;
       for (int y = -1; y <= 1; y++) {
         for (int x = -1; x <= 1; x++) {
           vec2 n = vec2(float(x), float(y));
@@ -1448,293 +1507,263 @@ const pondMat = new THREE.ShaderMaterial({
     }
 
     void main() {
-      float aspect = uResolution.x / max(1.0, uResolution.y);
-      vec2 p = (vUv - 0.5) * vec2(aspect, 1.0);
+      vec2 p = vWorldPos.xz * 0.135;
 
-      // Interactive concentric ripple bending water UVs
-      vec2 rp = (vUv - uRippleOrigin) * vec2(aspect, 1.0);
+      vec2 rp = vWorldPos.xz - uRippleWorld;
       float rDist = length(rp);
-      float rippleWave = sin(rDist * 38.0 - uRippleTime * 6.5) * exp(-rDist * 3.8) * exp(-uRippleTime * 1.15);
+      float rippleWave = sin(rDist * 4.2 - uRippleTime * 6.4) * exp(-rDist * 0.45) * exp(-uRippleTime * 1.15);
       vec2 rDir = normalize(rp + vec2(1e-4));
-      vec2 wUv = vUv + rDir * rippleWave * 0.016;
+      vec2 wp = vWorldPos.xz + rDir * rippleWave * 0.18;
 
-      // Organic multi-wave liquid warp so caustics ripple like sunlit dappled water
       vec2 warp = vec2(
         sin(p.y * 6.4 + sin(p.x * 4.2 + uTime * 0.38) * 1.45 + uTime * 0.52),
         cos(p.x * 5.8 - sin(p.y * 4.8 - uTime * 0.34) * 1.35 - uTime * 0.44)
       ) * 0.088;
 
-      // Dual-layer Voronoi caustics matching lettra.dev vibrant lime-emerald water lace
       float e1 = voronoiEdge((p + warp) * 4.6 + vec2(uTime * 0.08, -uTime * 0.05), uTime * 0.72);
       float e2 = voronoiEdge((p - warp * 0.65) * 7.8 + vec2(-uTime * 0.1, uTime * 0.07), uTime * 0.96 + 1.8);
-      float web1 = pow(clamp(1.0 - e1 * 4.2, 0.0, 1.0), 2.8);
-      float web2 = pow(clamp(1.0 - e2 * 4.8, 0.0, 1.0), 3.1) * 0.68;
-      float caustic = clamp(web1 + web2, 0.0, 1.0);
+      float caustic = clamp(
+        pow(clamp(1.0 - e1 * 4.2, 0.0, 1.0), 2.8) +
+        pow(clamp(1.0 - e2 * 4.8, 0.0, 1.0), 3.1) * 0.68,
+        0.0,
+        1.0
+      );
 
-      // Deep emerald pond gradient, warmer sunlit upper-right corner
       vec3 deepCol = vec3(0.02, 0.21, 0.17);
       vec3 midCol  = vec3(0.042, 0.35, 0.26);
-      vec3 shallow = vec3(0.11, 0.54, 0.34);
-      float sunSpot = smoothstep(1.35, 0.0, length(p - vec2(aspect * 0.36, 0.26)));
-      float poolDepth = smoothstep(-0.6, 0.7, vUv.x * 0.65 + vUv.y * 0.35);
-      vec3 water = mix(deepCol, midCol, poolDepth);
-      water = mix(water, shallow, sunSpot * 0.55);
+      vec3 shallow = vec3(0.11, 0.56, 0.36);
+      float shoreGlow = smoothstep(2.0, 10.5, vWorldPos.x);
+      float sunSpot = smoothstep(10.0, 0.0, length(vWorldPos.xz - vec2(4.2, -2.5)));
+      vec3 water = mix(deepCol, midCol, clamp(0.4 + shoreGlow * 0.45, 0.0, 1.0));
+      water = mix(water, shallow, sunSpot * 0.55 + shoreGlow * 0.22);
 
-      // Subtle darker botanical riverbed patches beneath water
       float patchVal = sin(p.x * 3.1 + 0.5) * cos(p.y * 3.6 - 0.8) * 0.5 + 0.5;
       water *= mix(0.76, 1.08, patchVal);
 
-      // Sample submerged "Make it safe." in aspect-locked coordinates (zero squashing on mobile!)
-      vec2 pw = (wUv - 0.5) * vec2(aspect, 1.0);
-      float txtW = aspect < 0.85 ? min(aspect * 0.78, 0.52) : 0.78;
-      float txtH = txtW * 0.5;
-      vec2 txtOrigin = aspect < 0.85 ? vec2(-txtW * 0.5, -txtH * 0.34) : vec2(-0.64, -0.22);
-      vec2 tUv = (pw - txtOrigin) / vec2(txtW, txtH);
-      tUv.x += sin(wUv.y * 22.0 + uTime * 1.3) * 0.008;
-      tUv.y += cos(wUv.x * 16.0 - uTime * 1.1) * 0.006;
+      float txtH = uTextWidth * 0.5;
+      float cx = uTextWidth < 5.0 ? 0.0 : -2.6;
+      vec2 tUv = vec2(
+        (wp.x - (cx - uTextWidth * 0.5)) / uTextWidth,
+        1.0 - (wp.y - (-txtH * 0.5)) / txtH
+      );
+      tUv.x += sin(wp.y * 2.2 + uTime * 1.3) * 0.008;
+      tUv.y += cos(wp.x * 1.8 - uTime * 1.1) * 0.006;
       if (tUv.x > 0.0 && tUv.x < 1.0 && tUv.y > 0.0 && tUv.y < 1.0) {
         vec4 txt = texture2D(uTextTex, tUv);
-        vec3 submerged = mix(txt.rgb, water, 0.12);
-        water = mix(water, submerged, txt.a * 0.94);
+        water = mix(water, mix(txt.rgb, water, 0.12), txt.a * 0.94);
       }
 
-      // Layer bright sunlit lime-chartreuse caustics OVER water and submerged text
-      vec3 limeGlow = mix(vec3(0.46, 0.85, 0.28), vec3(0.84, 0.99, 0.46), sunSpot * 0.65 + 0.18);
-      water += limeGlow * caustic * (0.46 + sunSpot * 0.42);
-
-      // Ripple specular glint ring
+      vec3 limeGlow = mix(vec3(0.46, 0.86, 0.28), vec3(0.86, 1.0, 0.48), sunSpot * 0.55 + 0.2 + shoreGlow * 0.2);
+      water += limeGlow * caustic * (0.44 + sunSpot * 0.42);
       water += vec3(0.55, 0.95, 0.72) * max(0.0, rippleWave) * 0.42;
 
-      gl_FragColor = vec4(water, 1.0);
+      // Soft alpha fade into the actual painted sky-clouds.jpg clouds (ZERO hard horizon line!)
+      float wavyZ = vWorldPos.z + sin(vWorldPos.x * 0.14) * 2.4;
+      float mist = smoothstep(2.0, -24.0, wavyZ) * uHorizonFog;
+      float alphaFade = (1.0 - smoothstep(-2.0, -26.0, wavyZ) * uHorizonFog) * uAlpha;
+      vec3 softBlue = vec3(0.56, 0.85, 0.98);
+      water = mix(water, softBlue, mist * 0.65);
+
+      // Keep hand-tuned sRGB water palette identical on direct screen AND shoreRT -> CRT glass!
+      gl_FragColor = vec4(pow(max(water, vec3(0.0)), vec3(2.2)), clamp(alphaFade, 0.0, 1.0));
+      #include <colorspace_fragment>
     }
   `,
 });
 
-const pondMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), pondMat);
-pondMesh.position.z = -1.2;
-pondGroup.add(pondMesh);
+const waterPlane = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), waterMat);
+waterPlane.rotation.x = -Math.PI * 0.5;
+waterPlane.position.set(6, 0, -10);
+groundGroup.add(waterPlane);
 
-// 5 articulated swimming Koi fish
 function buildKoi(baseCol, spots, seed, scale) {
   const g = new THREE.Group();
   const bodyTex = createKoiTexture(baseCol, spots, seed);
   const bodyMat = new THREE.MeshBasicMaterial({ map: bodyTex });
   const finMat = new THREE.MeshBasicMaterial({
-    color: baseCol,
-    transparent: true,
-    opacity: 0.72,
-    side: THREE.DoubleSide,
+    color: baseCol, transparent: true, opacity: 0.72, side: THREE.DoubleSide,
   });
-
-  // Soft shadow underneath koi
   const sh = new THREE.Mesh(
-    new THREE.CircleGeometry(0.45, 20),
-    new THREE.MeshBasicMaterial({ color: 0x021712, transparent: true, opacity: 0.38, depthWrite: false })
+    new THREE.CircleGeometry(0.48, 20),
+    new THREE.MeshBasicMaterial({ color: 0x021712, transparent: true, opacity: 0.36, depthWrite: false })
   );
+  sh.rotation.x = -Math.PI * 0.5;
   sh.scale.set(1.5, 0.42, 1);
-  sh.position.set(0.06, -0.09, -0.08);
+  sh.position.set(0.06, -0.02, 0.08);
   g.add(sh);
 
-  // Tapered teardrop body
   const bodyGeo = new THREE.SphereGeometry(0.32, 18, 12);
-  bodyGeo.scale(1.9, 0.56, 0.32);
-  const body = new THREE.Mesh(bodyGeo, bodyMat);
-  g.add(body);
+  bodyGeo.scale(1.9, 0.28, 0.56);
+  g.add(new THREE.Mesh(bodyGeo, bodyMat));
 
-  // Soft tapered organic pectoral fins
   const pFinShape = new THREE.Shape();
   pFinShape.moveTo(0, 0);
   pFinShape.quadraticCurveTo(0.22, 0.16, 0.02, 0.28);
   pFinShape.quadraticCurveTo(-0.14, 0.14, -0.06, 0);
   pFinShape.closePath();
   const pFinGeo = new THREE.ShapeGeometry(pFinShape);
+  pFinGeo.rotateX(-Math.PI * 0.5);
   const finL = new THREE.Mesh(pFinGeo, finMat);
-  finL.position.set(0.14, 0.14, -0.02);
-  finL.rotation.z = -0.35;
+  finL.position.set(0.14, 0.01, -0.14);
   g.add(finL);
   const finR = new THREE.Mesh(pFinGeo, finMat);
-  finR.scale.y = -1;
-  finR.position.set(0.14, -0.14, -0.02);
-  finR.rotation.z = 0.35;
+  finR.scale.z = -1;
+  finR.position.set(0.14, 0.01, 0.14);
   g.add(finR);
 
-  // Swaying tail pivot
   const tailPivot = new THREE.Group();
-  tailPivot.position.set(-0.52, 0, 0);
+  tailPivot.position.set(-0.52, 0.01, 0);
   const tailShape = new THREE.Shape();
   tailShape.moveTo(0, 0);
   tailShape.lineTo(-0.46, 0.28);
   tailShape.quadraticCurveTo(-0.28, 0, -0.46, -0.28);
   tailShape.closePath();
-  const tail = new THREE.Mesh(new THREE.ShapeGeometry(tailShape), finMat);
-  tailPivot.add(tail);
+  const tGeo = new THREE.ShapeGeometry(tailShape);
+  tGeo.rotateX(-Math.PI * 0.5);
+  tailPivot.add(new THREE.Mesh(tGeo, finMat));
   g.add(tailPivot);
 
   g.scale.setScalar(scale);
   return { group: g, tailPivot };
 }
 
-const koiSpecs = [
-  { base: "#f5efe6", spots: ["#d94322", "#1e1b18"], seed: 11, scale: 1.0, rx: 3.8, ry: 2.3, spd: 0.24, ph: 0.4 },
-  { base: "#de5a28", spots: ["#fff6ec", "#2b1710"], seed: 22, scale: 0.92, rx: 4.5, ry: 2.0, spd: 0.20, ph: 2.2 },
-  { base: "#e6b84c", spots: ["#2b2218", "#f7edd7"], seed: 33, scale: 0.85, rx: 3.2, ry: 2.6, spd: -0.22, ph: 3.8 },
-  { base: "#f7f3ed", spots: ["#c73222"], seed: 44, scale: 0.78, rx: 5.0, ry: 2.4, spd: 0.17, ph: 5.1 },
-  { base: "#c89f68", spots: ["#4e3f2a", "#ebdcb9"], seed: 55, scale: 0.70, rx: 4.1, ry: 1.8, spd: -0.19, ph: 1.2 },
-];
-const kois = koiSpecs.map((sp) => {
+const kois = [
+  { base: "#f5efe6", spots: ["#d94322", "#1e1b18"], seed: 11, scale: 1.08, rx: 4.5, rz: 2.8, spd: 0.24, ph: 0.4, cx: 0.2 },
+  { base: "#de5a28", spots: ["#fff6ec", "#2b1710"], seed: 22, scale: 0.98, rx: 5.2, rz: 2.3, spd: 0.20, ph: 2.2, cx: -0.4 },
+  { base: "#e6b84c", spots: ["#2b2218", "#f7edd7"], seed: 33, scale: 0.92, rx: 3.6, rz: 3.0, spd: -0.22, ph: 3.8, cx: 1.0 },
+  { base: "#f7f3ed", spots: ["#c73222"], seed: 44, scale: 0.85, rx: 5.6, rz: 2.7, spd: 0.17, ph: 5.1, cx: 0.4 },
+  { base: "#c89f68", spots: ["#4e3f2a", "#ebdcb9"], seed: 55, scale: 0.78, rx: 4.2, rz: 2.1, spd: -0.19, ph: 1.2, cx: 1.4 },
+].map((sp) => {
   const k = buildKoi(sp.base, sp.spots, sp.seed, sp.scale);
-  k.group.position.z = -0.35;
-  pondGroup.add(k.group);
+  k.group.position.y = 0.04;
+  groundGroup.add(k.group);
   return { ...k, ...sp };
 });
 
-// Floating white 5-petal plum blossoms on the pond surface
 const blossoms = [];
 const bRand = mulberry32(3141);
-const blossomGeo = new THREE.PlaneGeometry(0.68, 0.68);
-const blossomMat = new THREE.MeshBasicMaterial({
-  map: blossomTex,
-  transparent: true,
-  depthWrite: false,
-});
-for (let i = 0; i < 8; i++) {
+const blossomGeo = new THREE.PlaneGeometry(0.75, 0.75);
+blossomGeo.rotateX(-Math.PI * 0.5);
+const blossomMat = new THREE.MeshBasicMaterial({ map: blossomTex, transparent: true, depthWrite: false });
+for (let i = 0; i < 14; i++) {
   const b = new THREE.Mesh(blossomGeo, blossomMat);
-  const bx = lerp(-5.8, 5.8, bRand());
-  const by = lerp(-3.0, 3.0, bRand());
-  b.position.set(bx, by, 0.1);
-  b.scale.setScalar(0.75 + bRand() * 0.45);
-  pondGroup.add(b);
-  blossoms.push({ mesh: b, bx, by, ph: bRand() * Math.PI * 2, spin: (bRand() - 0.5) * 0.28 });
+  const bx = lerp(-5.5, 11.2, bRand());
+  const bz = lerp(-4.2, 4.2, bRand());
+  b.position.set(bx, 0.09, bz);
+  b.scale.setScalar(0.72 + bRand() * 0.42);
+  groundGroup.add(b);
+  blossoms.push({ mesh: b, bx, bz, ph: bRand() * Math.PI * 2, spin: (bRand() - 0.5) * 0.25 });
 }
 
-// Fallen red/amber maple leaves resting on the pond lower edge
-const pondLeaves = [];
-const pLeafData = [
-  { x: 1.3, y: -1.8, s: 2.1, r: 0.4, ti: 0 },
-  { x: 2.9, y: -2.0, s: 2.35, r: -0.6, ti: 1 },
-  { x: 5.1, y: -2.1, s: 2.2, r: 0.9, ti: 2 },
-  { x: 5.5, y: 2.2, s: 1.4, r: -1.1, ti: 3 },
-  { x: -4.8, y: 2.1, s: 1.25, r: 0.6, ti: 1 },
-];
-pLeafData.forEach((d, i) => {
-  const lm = new THREE.Mesh(
-    new THREE.PlaneGeometry(d.s, d.s),
-    new THREE.MeshBasicMaterial({
-      map: leafTextures[d.ti],
-      transparent: true,
-      depthWrite: false,
-    })
-  );
-  lm.position.set(d.x, d.y, 0.22);
-  lm.rotation.z = d.r;
-  pondGroup.add(lm);
-  pondLeaves.push({ mesh: lm, bx: d.x, by: d.y, br: d.r, ph: i * 1.4 });
+const pondLeaves = [
+  { x: 1.4, z: 2.2, s: 2.15, r: 0.4, ti: 0 },
+  { x: 3.1, z: 2.4, s: 2.45, r: -0.6, ti: 1 },
+  { x: 5.5, z: 2.1, s: 2.25, r: 0.9, ti: 2 },
+  { x: 5.8, z: -2.6, s: 1.45, r: -1.1, ti: 3 },
+  { x: -4.9, z: -2.4, s: 1.35, r: 0.6, ti: 1 },
+  { x: 7.4, z: -0.8, s: 1.5, r: 1.2, ti: 0 },
+  { x: 8.6, z: 1.6, s: 1.65, r: -0.4, ti: 2 },
+].map((d, i) => {
+  const g = new THREE.PlaneGeometry(d.s, d.s);
+  g.rotateX(-Math.PI * 0.5);
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: leafTextures[d.ti], transparent: true, depthWrite: false }));
+  m.position.set(d.x, 0.11, d.z);
+  m.rotation.y = d.r;
+  groundGroup.add(m);
+  return { mesh: m, bx: d.x, bz: d.z, br: d.r, ph: i * 1.4 };
 });
 
-/* ---------- Chapter 04: Autumn Shore Bank & Parchment ---------- */
-const shoreGroup = new THREE.Group();
-worldScene.add(shoreGroup);
+/* ---------- Autumn Shore Bank, Rocks & Parchment directly on y = 0 at x = +14.5 ---------- */
+const SHORE_X = 14.5;
+const shoreGeo = new THREE.PlaneGeometry(18.5, 10.6);
+shoreGeo.rotateX(-Math.PI * 0.5);
+const shoreOverlay = new THREE.Mesh(
+  shoreGeo,
+  new THREE.MeshBasicMaterial({ map: shoreOverlayTex, transparent: true, depthWrite: false })
+);
+shoreOverlay.position.set(SHORE_X, 0.05, 0);
+groundGroup.add(shoreOverlay);
 
-const shoreMat = new THREE.MeshBasicMaterial({ map: shoreBankTex, depthWrite: false });
-const shoreMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), shoreMat);
-shoreMesh.position.z = -1.1;
-shoreGroup.add(shoreMesh);
-
-// Angled weathered parchment sheet ("Notes from the repo") with gentle curl
 const parchmentGeo = new THREE.PlaneGeometry(4.65, 5.82, 22, 22);
+parchmentGeo.rotateX(-Math.PI * 0.5);
 {
   const pos = parchmentGeo.attributes.position;
   for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    pos.setZ(i, Math.sin(x * 0.45) * 0.06 + Math.cos(y * 0.4) * 0.04);
+    pos.setY(i, Math.sin(pos.getX(i) * 0.45) * 0.04 + Math.cos(pos.getZ(i) * 0.4) * 0.03);
   }
   parchmentGeo.computeVertexNormals();
 }
+const parchmentShadowGeo = new THREE.PlaneGeometry(4.78, 5.95);
+parchmentShadowGeo.rotateX(-Math.PI * 0.5);
 const parchmentShadow = new THREE.Mesh(
-  new THREE.PlaneGeometry(4.78, 5.95),
-  new THREE.MeshBasicMaterial({ color: 0x261005, transparent: true, opacity: 0.32, depthWrite: false })
+  parchmentShadowGeo,
+  new THREE.MeshBasicMaterial({ color: 0x261005, transparent: true, opacity: 0.3, depthWrite: false })
 );
-parchmentShadow.position.set(0.14, -0.18, -0.18);
-parchmentShadow.rotation.z = 0.22;
-shoreGroup.add(parchmentShadow);
+parchmentShadow.position.set(SHORE_X + 0.14, 0.08, 0.16);
+parchmentShadow.rotation.y = 0.22;
+groundGroup.add(parchmentShadow);
 
 const parchmentMesh = new THREE.Mesh(
   parchmentGeo,
   new THREE.MeshBasicMaterial({ map: parchmentTex, transparent: true, depthWrite: true })
 );
-parchmentMesh.position.set(0.05, 0.0, -0.05);
-parchmentMesh.rotation.z = 0.22;
-shoreGroup.add(parchmentMesh);
+parchmentMesh.position.set(SHORE_X + 0.05, 0.14, 0);
+parchmentMesh.rotation.y = 0.22;
+groundGroup.add(parchmentMesh);
 
-// Faceted painted 3D river rocks framing the parchment (clear of title ink!)
-const rockSpecs = [
-  { x: -2.18, y: 2.58, sx: 0.85, sy: 0.56, sz: 0.48, rot: 0.5, seed: 501 },
-  { x: 2.52, y: 1.52, sx: 1.12, sy: 0.78, sz: 0.65, rot: -0.4, seed: 502 },
-  { x: 3.55, y: -1.55, sx: 1.18, sy: 0.74, sz: 0.68, rot: 0.8, seed: 503 },
-  { x: -3.28, y: 1.55, sx: 0.62, sy: 0.44, sz: 0.36, rot: 1.1, seed: 504 },
-  { x: 2.95, y: -3.15, sx: 1.05, sy: 0.68, sz: 0.55, rot: 0.2, seed: 505 },
-];
-rockSpecs.forEach((rk) => {
-  const geo = new THREE.IcosahedronGeometry(0.75, 1);
-  const mat = new THREE.MeshStandardMaterial({
-    map: createRockTexture(rk.seed),
-    roughness: 0.9,
-    metalness: 0.02,
-    flatShading: true,
-  });
-  const m = new THREE.Mesh(geo, mat);
-  m.position.set(rk.x, rk.y, 0.25);
+[
+  { x: -2.25, z: -2.65, sx: 0.85, sy: 0.52, sz: 0.56, rot: 0.5, seed: 501 },
+  { x: 2.58, z: -1.52, sx: 1.12, sy: 0.65, sz: 0.78, rot: -0.4, seed: 502 },
+  { x: 3.65, z: 1.55, sx: 1.18, sy: 0.68, sz: 0.74, rot: 0.8, seed: 503 },
+  { x: -3.35, z: -1.55, sx: 0.62, sy: 0.36, sz: 0.44, rot: 1.1, seed: 504 },
+  { x: 3.0, z: 3.15, sx: 1.05, sy: 0.55, sz: 0.68, rot: 0.2, seed: 505 },
+].forEach((rk) => {
+  const m = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.75, 1),
+    new THREE.MeshStandardMaterial({ map: createRockTexture(rk.seed), roughness: 0.9, metalness: 0.02, flatShading: true })
+  );
+  m.position.set(SHORE_X + rk.x, 0.22, rk.z);
   m.scale.set(rk.sx, rk.sy, rk.sz);
-  m.rotation.set(0.25, rk.rot, rk.rot * 0.4);
-  shoreGroup.add(m);
+  m.rotation.set(0.15, rk.rot, 0.1);
+  groundGroup.add(m);
 
-  // Soft contact shadow oval
+  const shGeo = new THREE.CircleGeometry(0.75, 18);
+  shGeo.rotateX(-Math.PI * 0.5);
   const sh = new THREE.Mesh(
-    new THREE.CircleGeometry(0.75, 18),
+    shGeo,
     new THREE.MeshBasicMaterial({ color: 0x241206, transparent: true, opacity: 0.28, depthWrite: false })
   );
-  sh.position.set(rk.x + 0.14, rk.y - 0.18, -0.02);
-  sh.scale.set(rk.sx * 1.05, rk.sy * 1.05, 1);
-  shoreGroup.add(sh);
+  sh.position.set(SHORE_X + rk.x + 0.14, 0.09, rk.z + 0.18);
+  sh.scale.set(rk.sx * 1.05, 1, rk.sz * 1.05);
+  groundGroup.add(sh);
 });
 
-// Floating accent blossoms on left shallows + maple leaves framing parchment cleanly
-const shoreAccents = [
-  { x: -4.9, y: -2.2, s: 0.68, map: blossomTex, r: 0.2 },
-  { x: -3.6, y: -0.4, s: 0.58, map: blossomTex, r: 0.9 },
-  { x: 1.55, y: -2.75, s: 1.45, map: leafTextures[0], r: 0.55 },
-  { x: -2.78, y: 2.02, s: 1.08, map: leafTextures[2], r: -0.8 },
-  { x: -4.1, y: -1.1, s: 1.05, map: leafTextures[1], r: 0.4 },
-];
-shoreAccents.forEach((a) => {
-  const m = new THREE.Mesh(
-    new THREE.PlaneGeometry(a.s, a.s),
-    new THREE.MeshBasicMaterial({ map: a.map, transparent: true, depthWrite: false })
-  );
-  m.position.set(a.x, a.y, 0.12);
-  m.rotation.z = a.r;
-  shoreGroup.add(m);
+[
+  { x: -4.9, z: 2.2, s: 0.72, map: blossomTex, r: 0.2 },
+  { x: -3.8, z: 0.4, s: 0.62, map: blossomTex, r: 0.9 },
+  { x: 1.65, z: 2.85, s: 1.45, map: leafTextures[0], r: 0.55 },
+  { x: -2.85, z: -2.02, s: 1.12, map: leafTextures[2], r: -0.8 },
+].forEach((a) => {
+  const g = new THREE.PlaneGeometry(a.s, a.s);
+  g.rotateX(-Math.PI * 0.5);
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: a.map, transparent: true, depthWrite: false }));
+  m.position.set(SHORE_X + a.x, 0.18, a.z);
+  m.rotation.y = a.r;
+  groundGroup.add(m);
 });
 
 /* ==========================================================================
-   Offscreen Render Target for Shore -> Center CRT Screen Seamless Pull-Back
+   Offscreen RenderTarget + Lamp-Lit Retro CRT Desk Scene
    ========================================================================== */
-const rtW = 1280;
-const rtH = 860;
-const shoreRT = new THREE.WebGLRenderTarget(rtW, rtH, {
+const shoreRT = new THREE.WebGLRenderTarget(1440, 900, {
   minFilter: THREE.LinearFilter,
   magFilter: THREE.LinearFilter,
 });
 
-/* ==========================================================================
-   Scene B — Chapter 05: Lamp-Lit Retro CRT Desk Pull-Back Finale
-   ========================================================================== */
 const deskScene = new THREE.Scene();
 deskScene.background = new THREE.Color("#070907");
 const deskCamera = new THREE.PerspectiveCamera(FOV, window.innerWidth / window.innerHeight, 0.1, 100);
 
-// Warm cozy lamp lighting
 deskScene.add(new THREE.AmbientLight(0x463d2d, 0.85));
 const keyLamp = new THREE.PointLight(0xffcb82, 42, 18, 1.5);
 keyLamp.position.set(-4.2, 1.8, 3.6);
@@ -1746,17 +1775,13 @@ const frontFill = new THREE.DirectionalLight(0xd8e8dc, 0.55);
 frontFill.position.set(0, 2, 8);
 deskScene.add(frontFill);
 
-// Botanical damask back wall
-const wallMat = new THREE.MeshStandardMaterial({
-  map: wallTex,
-  roughness: 0.92,
-  metalness: 0.02,
-});
-const wallMesh = new THREE.Mesh(new THREE.PlaneGeometry(34, 18), wallMat);
+const wallMesh = new THREE.Mesh(
+  new THREE.PlaneGeometry(34, 18),
+  new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.92, metalness: 0.02 })
+);
 wallMesh.position.set(0, 2.0, -3.2);
 deskScene.add(wallMesh);
 
-// Torn-paper stencil wall text: "Now it's your turn" — positioned cleanly between nav & CRT stack
 const stencilMesh = new THREE.Mesh(
   new THREE.PlaneGeometry(6.6, 2.55),
   new THREE.MeshBasicMaterial({ map: stencilTex, transparent: true, depthWrite: false })
@@ -1764,7 +1789,6 @@ const stencilMesh = new THREE.Mesh(
 stencilMesh.position.set(0.0, 3.28, -3.02);
 deskScene.add(stencilMesh);
 
-// Warm dark wooden desk tabletop slab
 const deskSlab = new THREE.Mesh(
   new THREE.BoxGeometry(34, 0.5, 8),
   new THREE.MeshStandardMaterial({ color: 0x16120e, roughness: 0.86, metalness: 0.08 })
@@ -1772,38 +1796,32 @@ const deskSlab = new THREE.Mesh(
 deskSlab.position.set(0, -2.02, 0.5);
 deskScene.add(deskSlab);
 
-// Builder helper for chunky vintage CRT monitors
 function buildCRT(opts) {
-  const { w, h, d, bodyCol, screenMat, tiltY = 0, tiltZ = 0 } = opts;
+  const { w, h, d, bodyCol, screenMat, scrW, scrH, tiltY = 0, tiltZ = 0 } = opts;
   const g = new THREE.Group();
-
-  // Outer wooden/plastic cabinet
   const cab = new THREE.Mesh(
     new THREE.BoxGeometry(w, h, d),
     new THREE.MeshStandardMaterial({ color: bodyCol, roughness: 0.68, metalness: 0.08 })
   );
   cab.position.z = -d * 0.5;
   g.add(cab);
-
-  // Dark inner recessed bezel frame
   const bezel = new THREE.Mesh(
-    new THREE.PlaneGeometry(w * 0.88, h * 0.84),
+    new THREE.PlaneGeometry(scrW + 0.24, scrH + 0.24),
     new THREE.MeshStandardMaterial({ color: 0x0e1010, roughness: 0.72 })
   );
   bezel.position.z = 0.012;
   g.add(bezel);
-
-  // Glowing screen glass
-  const scr = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.82, h * 0.76), screenMat);
+  const scr = new THREE.Mesh(new THREE.PlaneGeometry(scrW, scrH), screenMat);
   scr.position.z = 0.025;
   g.add(scr);
-
   g.rotation.y = tiltY;
   g.rotation.z = tiltZ;
   return { group: g, screen: scr };
 }
 
-// CENTER HERO CRT SCREEN SHADER: live shoreRT + CRT scanlines + smooth crossfade into live Tsugi Terminal!
+const CENTER_SCR_W = 4.48;
+const CENTER_SCR_H = 2.80; // exact 1.60 aspect matching 1440×900!
+
 const crtUniforms = {
   uShoreTex: { value: shoreRT.texture },
   uTermTex: { value: deskTerm.texture },
@@ -1815,10 +1833,7 @@ const centerScreenMat = new THREE.ShaderMaterial({
   uniforms: crtUniforms,
   vertexShader: /* glsl */ `
     varying vec2 vUv;
-    void main() {
-      vUv = uv;
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
   `,
   fragmentShader: /* glsl */ `
     precision highp float;
@@ -1829,96 +1844,61 @@ const centerScreenMat = new THREE.ShaderMaterial({
     uniform float uTermFade;
 
     void main() {
-      // Gentle curved CRT barrel distortion when pulling back
       vec2 centered = vUv * 2.0 - 1.0;
-      float bend = uScanAmt * 0.04;
+      float bend = uScanAmt * 0.036;
       vec2 uv = vUv + centered * dot(centered, centered) * bend;
 
       vec3 shore = texture2D(uShoreTex, clamp(uv, 0.0, 1.0)).rgb;
       vec3 term  = texture2D(uTermTex, clamp(uv, 0.0, 1.0)).rgb;
       vec3 col = mix(shore, term, uTermFade);
 
-      // Horizontal CRT scanlines & faint luminous aperture vignette
       float scan = 0.5 + 0.5 * sin(uv.y * 540.0);
-      col *= mix(1.0, 0.87 + 0.13 * scan, uScanAmt);
+      col *= mix(1.0, 0.86 + 0.14 * scan, uScanAmt);
 
-      float vig = smoothstep(1.48, 0.42, length(centered));
-      col *= mix(1.0, mix(0.78, 1.08, vig), uScanAmt);
+      float vig = smoothstep(1.52, 0.42, length(centered));
+      col *= mix(1.0, mix(0.76, 1.05, vig), uScanAmt);
 
-      // Subtle cool glass rim glare upper-left
       float glare = smoothstep(0.55, 0.0, length(centered - vec2(-0.42, 0.48))) * 0.07 * uScanAmt;
       col += vec3(0.75, 0.9, 0.85) * glare;
 
       gl_FragColor = vec4(col, 1.0);
+      #include <colorspace_fragment>
     }
   `,
 });
 
-const CENTER_W = 4.35;
-const CENTER_H = 3.55;
-const CENTER_SCR_W = CENTER_W * 0.82;
-const CENTER_SCR_H = CENTER_H * 0.76;
-
 const centerCRT = buildCRT({
-  w: CENTER_W,
-  h: CENTER_H,
-  d: 1.5,
-  bodyCol: 0x5c361d, // warm vintage walnut wood cabinet
-  screenMat: centerScreenMat,
+  w: CENTER_SCR_W + 0.65, h: CENTER_SCR_H + 0.62, d: 1.5,
+  scrW: CENTER_SCR_W, scrH: CENTER_SCR_H,
+  bodyCol: 0x5c361d, screenMat: centerScreenMat,
 });
 centerCRT.group.position.set(0, -0.02, 0.15);
 deskScene.add(centerCRT.group);
 
-// Flanking Retro CRT Monitors replaying earlier chapters
 const skyCRT = buildCRT({
-  w: 2.55,
-  h: 2.15,
-  d: 1.15,
-  bodyCol: 0x453526,
-  screenMat: new THREE.MeshBasicMaterial({ map: skyTex }),
-  tiltY: 0.22,
-  tiltZ: 0.04,
+  w: 2.55, h: 2.15, d: 1.15, scrW: 2.08, scrH: 1.62,
+  bodyCol: 0x453526, screenMat: new THREE.MeshBasicMaterial({ map: skyTex }),
+  tiltY: 0.22, tiltZ: 0.04,
 });
-skyCRT.group.position.set(-3.45, -0.78, -0.55);
+skyCRT.group.position.set(-3.95, -0.78, -0.55);
 deskScene.add(skyCRT.group);
 
 const topLeftCRT = buildCRT({
-  w: 2.1,
-  h: 1.65,
-  d: 1.05,
-  bodyCol: 0xb7a78d, // retro beige plastic
-  screenMat: new THREE.MeshBasicMaterial({ map: shoreBankTex }),
-  tiltY: 0.16,
-  tiltZ: -0.06,
+  w: 2.1, h: 1.65, d: 1.05, scrW: 1.72, scrH: 1.24,
+  bodyCol: 0xb7a78d, screenMat: new THREE.MeshBasicMaterial({ map: shoreRT.texture }),
+  tiltY: 0.16, tiltZ: -0.06,
 });
-topLeftCRT.group.position.set(-2.05, 1.55, -1.45);
+topLeftCRT.group.position.set(-2.35, 1.48, -1.45);
 deskScene.add(topLeftCRT.group);
 
 const topRightCRT = buildCRT({
-  w: 2.15,
-  h: 1.65,
-  d: 1.05,
-  bodyCol: 0xb83822, // terracotta red CRT
-  screenMat: new THREE.MeshBasicMaterial({ map: hillTex }),
-  tiltY: -0.18,
-  tiltZ: 0.03,
+  w: 2.15, h: 1.65, d: 1.05, scrW: 1.76, scrH: 1.24,
+  bodyCol: 0xb83822, screenMat: new THREE.MeshBasicMaterial({ map: hillTex }),
+  tiltY: -0.18, tiltZ: 0.03,
 });
-topRightCRT.group.position.set(2.35, 1.48, -1.35);
+topRightCRT.group.position.set(2.45, 1.48, -1.35);
 deskScene.add(topRightCRT.group);
 
-// Right wide charcoal monitor replaying animated caustic pond shader
-const rightPondCRT = buildCRT({
-  w: 3.15,
-  h: 2.25,
-  d: 1.18,
-  bodyCol: 0x26211c,
-  screenMat: new THREE.MeshBasicMaterial({ color: 0x0f5d47 }),
-  tiltY: -0.22,
-});
-rightPondCRT.group.position.set(3.75, -0.68, -0.45);
-deskScene.add(rightPondCRT.group);
-
-// Assign live pond shader clone onto right CRT (without giant text)
 const miniPondMat = new THREE.ShaderMaterial({
   uniforms: { uTime: pondUniforms.uTime },
   vertexShader: /* glsl */ `
@@ -1939,46 +1919,43 @@ const miniPondMat = new THREE.ShaderMaterial({
     }
   `,
 });
-rightPondCRT.screen.material = miniPondMat;
+const rightPondCRT = buildCRT({
+  w: 3.15, h: 2.25, d: 1.18, scrW: 2.58, scrH: 1.72,
+  bodyCol: 0x26211c, screenMat: miniPondMat, tiltY: -0.22,
+});
+rightPondCRT.group.position.set(4.15, -0.68, -0.45);
+deskScene.add(rightPondCRT.group);
 
-// Stacked vintage books beneath top-right red CRT
-const bookColors = [0xd8c8a8, 0x3b4d4f, 0x6b2c20];
-bookColors.forEach((col, i) => {
+[0xd8c8a8, 0x3b4d4f, 0x6b2c20].forEach((col, i) => {
   const bk = new THREE.Mesh(
     new THREE.BoxGeometry(2.35 - i * 0.12, 0.34, 1.4),
     new THREE.MeshStandardMaterial({ color: col, roughness: 0.88 })
   );
-  bk.position.set(2.35, -0.05 + i * 0.34, -1.25);
+  bk.position.set(2.45, -0.05 + i * 0.34, -1.25);
   deskScene.add(bk);
 });
 
-// Vintage mechanical keyboard directly in front of center CRT
 const kbGroup = new THREE.Group();
-kbGroup.position.set(1.55, -1.62, 1.58);
+kbGroup.position.set(1.65, -1.62, 1.58);
 kbGroup.rotation.x = 0.16;
 kbGroup.rotation.y = -0.06;
-const kbBase = new THREE.Mesh(
+kbGroup.add(new THREE.Mesh(
   new THREE.BoxGeometry(3.25, 0.24, 1.12),
   new THREE.MeshStandardMaterial({ color: 0xa79a82, roughness: 0.8 })
-);
-kbGroup.add(kbBase);
+));
 const keyMatLight = new THREE.MeshStandardMaterial({ color: 0xe6dcc8, roughness: 0.7 });
 const keyMatDark = new THREE.MeshStandardMaterial({ color: 0x6d6658, roughness: 0.75 });
 const keyMatAccent = new THREE.MeshStandardMaterial({ color: 0xd94e2a, roughness: 0.65 });
 const keyGeo = new THREE.BoxGeometry(0.16, 0.08, 0.16);
 for (let r = 0; r < 4; r++) {
   for (let c = 0; c < 13; c++) {
-    const isEsc = r === 0 && c === 0;
-    const isEdge = c === 0 || c === 12;
-    const km = isEsc ? keyMatAccent : isEdge ? keyMatDark : keyMatLight;
-    const key = new THREE.Mesh(keyGeo, km);
+    const key = new THREE.Mesh(keyGeo, r === 0 && c === 0 ? keyMatAccent : c === 0 || c === 12 ? keyMatDark : keyMatLight);
     key.position.set(-1.32 + c * 0.22, 0.14, -0.34 + r * 0.22);
     kbGroup.add(key);
   }
 }
 deskScene.add(kbGroup);
 
-// Vintage red desk lamp (left) & brass lamp (right)
 function buildLamp(colorHex, x, side) {
   const g = new THREE.Group();
   const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.42, metalness: 0.35 });
@@ -1996,45 +1973,40 @@ function buildLamp(colorHex, x, side) {
   shade.position.set(side * 0.25, 2.38, 0.12);
   shade.rotation.z = side * -0.68;
   g.add(shade);
-  const bulb = new THREE.Mesh(
-    new THREE.SphereGeometry(0.14, 12, 12),
-    new THREE.MeshBasicMaterial({ color: 0xfff3cb })
-  );
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 12), new THREE.MeshBasicMaterial({ color: 0xfff3cb }));
   bulb.position.set(side * 0.34, 2.24, 0.12);
   g.add(bulb);
   g.position.set(x, -1.78, 1.15);
   return g;
 }
-deskScene.add(buildLamp(0xa92e1b, -5.35, 1));
-deskScene.add(buildLamp(0xb8a369, 5.55, -1));
+deskScene.add(buildLamp(0xa92e1b, -5.65, 1));
+deskScene.add(buildLamp(0xb8a369, 5.85, -1));
 
-// Ceramic mug left & wooden pencil cup right
 const mug = new THREE.Mesh(
   new THREE.CylinderGeometry(0.28, 0.25, 0.62, 18),
   new THREE.MeshStandardMaterial({ color: 0x8f5b3c, roughness: 0.78 })
 );
-mug.position.set(-4.15, -1.46, 1.35);
+mug.position.set(-4.55, -1.46, 1.35);
 deskScene.add(mug);
 
 const cup = new THREE.Mesh(
   new THREE.CylinderGeometry(0.26, 0.22, 0.56, 14),
   new THREE.MeshStandardMaterial({ color: 0xb08050, roughness: 0.85 })
 );
-cup.position.set(4.55, -1.49, 1.25);
+cup.position.set(4.85, -1.49, 1.25);
 deskScene.add(cup);
-const pencilColors = [0xd94e2a, 0xecd06f, 0x2c6e58, 0x5c361d];
-pencilColors.forEach((col, i) => {
+[0xd94e2a, 0xecd06f, 0x2c6e58, 0x5c361d].forEach((col, i) => {
   const pen = new THREE.Mesh(
     new THREE.CylinderGeometry(0.032, 0.032, 0.92, 6),
     new THREE.MeshStandardMaterial({ color: col, roughness: 0.7 })
   );
-  pen.position.set(4.46 + i * 0.06, -1.16, 1.25 + (i % 2) * 0.06);
+  pen.position.set(4.76 + i * 0.06, -1.16, 1.25 + (i % 2) * 0.06);
   pen.rotation.z = -0.18 + i * 0.12;
   deskScene.add(pen);
 });
 
 /* ==========================================================================
-   Layout / Resize Synchronization
+   Layout / Resize & Web Font Ready Repaint
    ========================================================================== */
 function syncLayout() {
   const w = window.innerWidth;
@@ -2047,37 +2019,51 @@ function syncLayout() {
   deskCamera.aspect = aspect;
   deskCamera.updateProjectionMatrix();
 
-  pondUniforms.uResolution.value.set(w, h);
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  shoreRT.setSize(clamp(Math.round(w * dpr), 640, 1600), clamp(Math.round(h * dpr), 640, 1200));
+  heroDustUniforms.uPixelRatio.value = Math.min(window.devicePixelRatio || 1, 2);
 
-  // Full-bleed planes covering viewport at z = -1.5/-1.6/-1.2/-1.1
-  const hillSz = visibleSizeAt(11.5, aspect);
-  hillMesh.scale.set(hillSz.w * 1.08, hillSz.h * 1.08, 1);
-  applyCoverUV(hillMat, 16 / 9, aspect);
+  applyCoverUV(skyTex, 16 / 9, aspect);
 
-  const skySz = visibleSizeAt(11.6, aspect);
-  skyMesh.scale.set(skySz.w * 1.08, skySz.h * 1.08, 1);
-  applyCoverUV(skyMat, 16 / 9, aspect);
+  if (aspect > 16 / 9) {
+    const sy = (16 / 9) / aspect;
+    hillUniforms.uUvScale.value.set(1, sy);
+    hillUniforms.uUvOffset.value.set(0, (1 - sy) * 0.5);
+  } else {
+    const sx = aspect / (16 / 9);
+    hillUniforms.uUvScale.value.set(sx, 1);
+    hillUniforms.uUvOffset.value.set((1 - sx) * 0.5, 0);
+  }
 
-  const pondSz = visibleSizeAt(11.2, aspect);
-  pondMesh.scale.set(pondSz.w * 1.06, pondSz.h * 1.06, 1);
-
-  const shoreSz = visibleSizeAt(11.1, aspect);
-  shoreMesh.scale.set(shoreSz.w * 1.12, shoreSz.h * 1.12, 1);
-  applyCoverUV(shoreMat, 16 / 9, aspect);
-
-  // Scale hero leaf & parchment slightly smaller on narrow mobile portrait viewports
-  const narrowScale = aspect < 0.85 ? 0.68 : aspect < 1.15 ? 0.85 : 1.0;
-  heroLeaf.scale.setScalar(narrowScale);
-  parchmentMesh.scale.setScalar(narrowScale * 0.94);
-  parchmentShadow.scale.setScalar(narrowScale * 0.94);
+  const narrow = aspect < 0.85;
+  pondUniforms.uTextWidth.value = narrow ? 4.2 : aspect < 1.15 ? 5.8 : 7.6;
+  heroLeaf.scale.setScalar(narrow ? 0.64 : aspect < 1.15 ? 0.84 : 1.0);
+  parchmentMesh.scale.setScalar(narrow ? 0.72 : aspect < 1.15 ? 0.88 : 1.0);
+  parchmentShadow.scale.setScalar(narrow ? 0.72 : aspect < 1.15 ? 0.88 : 1.0);
 
   measureCliAnchor();
+  rebuildHeroDustParticles();
 }
 window.addEventListener("resize", syncLayout);
 syncLayout();
 
+if (document.fonts && document.fonts.ready) {
+  document.fonts.ready.then(() => {
+    drawHeroLeafCanvas(heroLeafAsset.canvas);
+    heroLeafTex.needsUpdate = true;
+    drawSubmergedTextCanvas(submergedAsset.canvas);
+    submergedTextTex.needsUpdate = true;
+    drawParchmentCanvas(parchmentAsset.canvas);
+    parchmentTex.needsUpdate = true;
+    drawWallStencilCanvas(stencilAsset.canvas);
+    stencilTex.needsUpdate = true;
+    redrawDeskTerminal(deskTerm, elapsed);
+    rebuildHeroDustParticles();
+  });
+}
+
 /* ==========================================================================
-   Input Tracking (Scroll, Pointer Parallax, Interactive Pond Ripples)
+   Input Tracking (Scroll, Pointer Parallax, World-Space Pond Ripples)
    ========================================================================== */
 let targetT = 0;
 let smoothT = 0;
@@ -2085,6 +2071,10 @@ let pointerX = 0;
 let pointerY = 0;
 let smoothPX = 0;
 let smoothPY = 0;
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const waterHitPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const hitPt = new THREE.Vector3();
 
 function readScroll() {
   targetT = clamp(window.scrollY / maxScrollY(), 0, 1);
@@ -2096,37 +2086,36 @@ readScroll();
 window.addEventListener(
   "pointermove",
   (e) => {
-    const nx = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
-    const ny = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
-    pointerX = nx;
-    pointerY = ny;
-    pondUniforms.uMouse.value.set(
-      e.clientX / Math.max(1, window.innerWidth),
-      1 - e.clientY / Math.max(1, window.innerHeight)
-    );
+    pointerX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+    pointerY = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
   },
   { passive: true }
 );
 
 window.addEventListener("pointerdown", (e) => {
   if (activeModal) return;
-  if (smoothT > 0.34 && smoothT < 0.62) {
-    pondUniforms.uRippleOrigin.value.set(
-      e.clientX / Math.max(1, window.innerWidth),
-      1 - e.clientY / Math.max(1, window.innerHeight)
+  if (smoothT > 0.40 && smoothT < 0.64) {
+    ndc.set(
+      (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1,
+      -(e.clientY / Math.max(1, window.innerHeight)) * 2 + 1
     );
-    pondUniforms.uRippleTime.value = 0.0;
+    raycaster.setFromCamera(ndc, worldCamera);
+    if (raycaster.ray.intersectPlane(waterHitPlane, hitPt)) {
+      pondUniforms.uRippleWorld.value.set(hitPt.x, hitPt.z);
+      pondUniforms.uRippleTime.value = 0.0;
+    }
   }
 });
 
 /* ==========================================================================
-   Main Animation Loop (Paused When Tab Hidden)
+   Main Render Loop — One Continuous 3D Camera Story
    ========================================================================== */
 let lastTime = performance.now();
 let elapsed = 0;
 let lastTermDraw = -1;
 let rafId = 0;
 let paused = document.hidden;
+const tmpPos = new THREE.Vector3();
 
 function renderFrame(now) {
   if (paused) return;
@@ -2136,188 +2125,182 @@ function renderFrame(now) {
   lastTime = now;
   elapsed += dt;
 
-  // Exponential damping for silky scroll inertia
   if (reducedMotion) {
     smoothT = targetT;
     smoothPX = 0;
     smoothPY = 0;
   } else {
-    const k = 1 - Math.exp(-8.5 * dt);
+    const k = 1 - Math.exp(-5.0 * dt);
     smoothT += (targetT - smoothT) * k;
-    smoothPX += (pointerX - smoothPX) * (1 - Math.exp(-5 * dt));
-    smoothPY += (pointerY - smoothPY) * (1 - Math.exp(-5 * dt));
+    smoothPX += (pointerX - smoothPX) * (1 - Math.exp(-4.5 * dt));
+    smoothPY += (pointerY - smoothPY) * (1 - Math.exp(-4.5 * dt));
   }
 
   const t = smoothT;
   const aspect = window.innerWidth / Math.max(1, window.innerHeight);
 
-  // Sync frosted spatial UI
   updateUI(t);
 
-  // Animate pond shader time & ripple ring decay
   pondUniforms.uTime.value = elapsed;
   pondUniforms.uRippleTime.value += dt;
+  heroDustUniforms.uTime.value = elapsed;
 
-  // Periodic crisp blinking terminal cursor inside the desk CRT
-  if (t > 0.80 && Math.floor(elapsed * 2.2) !== lastTermDraw) {
+  if (t > 0.85 && Math.floor(elapsed * 2.2) !== lastTermDraw) {
     lastTermDraw = Math.floor(elapsed * 2.2);
     redrawDeskTerminal(deskTerm, elapsed);
   }
 
   /* ----------------------------------------------------------------------
-     Chapter Positioning & Seamless Camera Choreography (worldScene)
+     Unified Continuous Camera Choreography (t ∈ [0, 0.73])
      ---------------------------------------------------------------------- */
-  const vw = visibleSizeAt(10, aspect).w;
-  const vh = visibleSizeAt(10, aspect).h;
+  const rise = sstep(0.05, 0.24, t);               // Lift upward past maple canopy inside shared sky
+  const pitchDown = sstep(0.28, 0.46, t);          // Tilt 0° -> -90° from sky horizon to emerald pond
+  const shorePan = sstep(0.57, 0.72, t);           // Lateral drone pan across ONE y=0 water+shore plane
+  const parallaxAmt = 1 - sstep(0.68, 0.725, t);   // Smoothly damp to exact 0 before CRT handoff!
 
-  // 01 Hill -> slides down out of view as camera climbs into sky (t: 0.12 -> 0.24)
-  const hillOut = easeInOutCubic(smoothstep(0.11, 0.23, t));
-  hillGroup.visible = t < 0.26;
-  if (hillGroup.visible) {
-    hillGroup.position.set(-smoothPX * 0.18, -hillOut * vh * 1.16 + smoothPY * 0.12, 0);
-    for (let i = 0; i < hillLeaves.length; i++) {
-      const l = hillLeaves[i];
-      const u = ((l.baseX + elapsed * l.speed * 1.35 + 10) % 20) - 10;
-      l.mesh.position.set(
-        u,
-        l.baseY + Math.sin(elapsed * 1.4 + l.phase) * 0.55 + (u + 10) * 0.12,
-        l.baseZ
-      );
-      l.mesh.rotation.set(
-        Math.sin(elapsed * 1.6 + l.phase) * 0.7,
-        elapsed * l.spin * 0.7,
-        Math.cos(elapsed * 1.1 + l.phase) * 0.9
-      );
-    }
+  const camX =
+    lerp(0.0, SHORE_X, shorePan) +
+    smoothPX * 0.34 * parallaxAmt * (1 - 0.55 * shorePan);
+  const camY =
+    lerp(lerp(5.2 + rise * 2.0, 11.4, pitchDown), 10.6, shorePan) +
+    Math.sin(shorePan * Math.PI) * 1.0 -
+    smoothPY * 0.14 * parallaxAmt;
+  const camZ = lerp(lerp(12.0, 0.08, pitchDown), 0.06, shorePan);
+
+  const lookX = lerp(0.0, SHORE_X, shorePan);
+  const lookY = lerp(lerp(5.2 + rise * 2.6, 0.0, pitchDown), 0.0, shorePan);
+  const lookZ = lerp(lerp(-18.0, 0.0, pitchDown), 0.0, shorePan);
+
+  worldCamera.position.set(camX, camY, camZ);
+  worldCamera.lookAt(lookX, lookY, lookZ);
+
+  // Shared sky backdrop stands behind hill, maple canopy, AND misty ocean horizon!
+  skyBackdrop.visible = t < 0.48;
+  if (skyBackdrop.visible) {
+    skyBackdrop.position.set(0, lerp(5.2 + rise * 2.4, 8.2, pitchDown), -24);
+    const skySz = visibleSizeAt(Math.max(12, camZ + 24), aspect);
+    skyBackdrop.scale.set(skySz.w * 1.42, skySz.h * 1.42, 1);
   }
 
-  // 02 Sky -> slides down into place (0.11->0.23), then glides up (0.31->0.43)
-  const skyIn = easeInOutCubic(smoothstep(0.11, 0.23, t));
-  const skyOut = easeInOutCubic(smoothstep(0.32, 0.43, t));
-  skyGroup.visible = t > 0.09 && t < 0.45;
-  if (skyGroup.visible) {
-    skyGroup.position.set(
-      -smoothPX * 0.22,
-      (1 - skyIn) * vh * 1.16 + skyOut * vh * 1.15 + smoothPY * 0.14,
-      0
-    );
-    // Hero leaf swoops gracefully into dead center, tilting gently with scroll & pointer
-    const leafSettle = smoothstep(0.15, 0.26, t);
+  // Chroma-keyed maple tree & hill fade smoothly behind cumulus ridge BEFORE water appears (zero overlap!)
+  const hillFade = 1 - sstep(0.145, 0.225, t);
+  hillLayer.visible = hillFade > 0.004;
+  if (hillLayer.visible) {
+    hillUniforms.uOpacity.value = hillFade;
+    hillLayer.position.set(0, 5.2 - rise * 1.35, 1.0);
+    hillLayer.rotation.set(0, 0, 0);
+    const hillSz = visibleSizeAt(11.0, aspect);
+    hillLayer.scale.set(hillSz.w * 1.12, hillSz.h * 1.12, 1);
+  }
+
+  // Wind-blown hero title dust particles sweep straight into the maple canopy!
+  const dustActive = !reducedMotion && t > 0.004 && t < 0.165;
+  heroDustPoints.visible = dustActive;
+  if (dustActive) {
+    heroDustUniforms.uProgress.value = sstep(0.006, 0.145, t);
+    heroDustUniforms.uOpacity.value = sstep(0.004, 0.018, t) * (1 - sstep(0.125, 0.165, t));
+  }
+
+  // Deeply serrated hero maple leaf rides a single Catmull-Rom 3D spline from tree -> center -> pond!
+  const leafT = sstep(0.13, 0.44, t);
+  heroLeaf.visible = t > 0.135 && t < 0.455;
+  if (heroLeaf.visible) {
+    heroLeafSpline.getPoint(leafT, tmpPos);
+    heroLeafMat.opacity = sstep(0.135, 0.18, t) * (1 - sstep(0.39, 0.45, t));
     heroLeaf.position.set(
-      lerp(-1.2, 0, leafSettle) + Math.sin(elapsed * 0.65) * 0.12,
-      lerp(1.4, -0.05, leafSettle) + Math.cos(elapsed * 0.55) * 0.1,
-      lerp(0.2, 1.35, leafSettle)
+      tmpPos.x + Math.sin(elapsed * 0.65) * 0.1,
+      tmpPos.y + Math.cos(elapsed * 0.55) * 0.08,
+      tmpPos.z
     );
-    heroLeaf.rotation.set(
-      lerp(0.42, 0.05, leafSettle) + smoothPY * 0.16 + Math.sin(elapsed * 0.7) * 0.04,
-      lerp(-0.48, 0.08, leafSettle) + smoothPX * 0.24 + Math.cos(elapsed * 0.5) * 0.05,
-      lerp(-0.36, -0.06, leafSettle) + smoothstep(0.26, 0.36, t) * 0.25
-    );
-    for (let i = 0; i < skyLeaves.length; i++) {
-      const l = skyLeaves[i];
-      const u = ((l.baseY - elapsed * l.speed * 0.6 + 6) % 12) - 6;
-      l.mesh.position.set(
-        l.baseX + Math.sin(elapsed * 0.9 + l.phase) * 0.7,
-        u,
-        l.baseZ
-      );
-      l.mesh.rotation.set(
-        elapsed * l.spin * 0.55,
-        Math.sin(elapsed + l.phase) * 0.9,
-        elapsed * l.spin * 0.45
-      );
-    }
+    heroLeaf.lookAt(worldCamera.position);
+    const diveBank = sstep(0.28, 0.43, t);
+    heroLeaf.rotateX(lerp(0.28, 0.0, sstep(0.09, 0.22, t)) + diveBank * 0.95 + smoothPY * 0.12);
+    heroLeaf.rotateY(lerp(-0.32, 0.0, sstep(0.09, 0.22, t)) + smoothPX * 0.18);
+    heroLeaf.rotateZ(lerp(-0.22, -0.05, sstep(0.09, 0.22, t)) + diveBank * 0.48);
   }
 
-  // 03 Koi Pond -> dives in from bottom (0.32->0.43), then pans left toward shore (0.56->0.66)
-  const pondIn = easeInOutCubic(smoothstep(0.32, 0.43, t));
-  const pondOut = easeInOutCubic(smoothstep(0.56, 0.66, t));
-  pondGroup.visible = t > 0.30 && t < 0.68;
-  if (pondGroup.visible) {
-    pondGroup.position.set(
-      -pondOut * vw * 1.08 - smoothPX * 0.14,
-      -(1 - pondIn) * vh * 1.15 + smoothPY * 0.1,
-      0
+  // Continuous autumn leaves swirl off the tree into the sky and drift down toward the pond
+  const skyLeafVis = 1 - sstep(0.36, 0.45, t);
+  for (let i = 0; i < skyLeaves.length; i++) {
+    const l = skyLeaves[i];
+    l.mesh.visible = skyLeafVis > 0.01;
+    if (!l.mesh.visible) continue;
+    l.mat.opacity = skyLeafVis;
+    const ux = ((l.baseX + elapsed * l.speed * 1.2 + 11) % 22) - 11;
+    l.mesh.position.set(
+      ux,
+      l.baseY + Math.sin(elapsed * 1.2 + l.phase) * 0.5 + (ux + 11) * 0.08 - pitchDown * 2.5,
+      l.baseZ
     );
+    l.mesh.rotation.set(
+      Math.sin(elapsed * 1.4 + l.phase) * 0.7,
+      elapsed * l.spin * 0.65,
+      Math.cos(elapsed * 1.1 + l.phase) * 0.9
+    );
+  }
+
+  // Horizontal y=0 pond + mossy shore fade gently in as sky clears, with zero horizon cut!
+  pondUniforms.uHorizonFog.value = 1 - sstep(0.37, 0.47, t);
+  pondUniforms.uAlpha.value = sstep(0.255, 0.315, t);
+  groundGroup.visible = t > 0.255;
+  if (groundGroup.visible) {
     for (let i = 0; i < kois.length; i++) {
       const k = kois[i];
       const a = elapsed * k.spd + k.ph;
-      const nx = Math.cos(a) * k.rx;
-      const ny = Math.sin(a * 1.15) * k.ry;
+      const nx = k.cx + Math.cos(a) * k.rx;
+      const nz = Math.sin(a * 1.15) * k.rz;
       const dx = -Math.sin(a) * k.rx * k.spd;
-      const dy = Math.cos(a * 1.15) * k.ry * 1.15 * k.spd;
+      const dz = Math.cos(a * 1.15) * k.rz * 1.15 * k.spd;
       k.group.position.x = nx;
-      k.group.position.y = ny;
-      k.group.rotation.z = Math.atan2(dy, dx);
-      k.tailPivot.rotation.z = Math.sin(elapsed * 6.2 + k.ph) * 0.36;
+      k.group.position.z = nz;
+      k.group.rotation.y = -Math.atan2(dz, dx);
+      k.tailPivot.rotation.y = Math.sin(elapsed * 6.2 + k.ph) * 0.36;
     }
     for (let i = 0; i < blossoms.length; i++) {
       const b = blossoms[i];
       b.mesh.position.x = b.bx + Math.sin(elapsed * 0.45 + b.ph) * 0.16;
-      b.mesh.position.y = b.by + Math.cos(elapsed * 0.38 + b.ph) * 0.12;
-      b.mesh.rotation.z = b.ph + elapsed * b.spin;
+      b.mesh.position.z = b.bz + Math.cos(elapsed * 0.38 + b.ph) * 0.12;
+      b.mesh.rotation.y = b.ph + elapsed * b.spin;
     }
     for (let i = 0; i < pondLeaves.length; i++) {
       const pl = pondLeaves[i];
       pl.mesh.position.x = pl.bx + Math.sin(elapsed * 0.32 + pl.ph) * 0.14;
-      pl.mesh.position.y = pl.by + Math.cos(elapsed * 0.28 + pl.ph) * 0.08;
-      pl.mesh.rotation.z = pl.br + Math.sin(elapsed * 0.4 + pl.ph) * 0.06;
+      pl.mesh.position.z = pl.bz + Math.cos(elapsed * 0.28 + pl.ph) * 0.08;
+      pl.mesh.rotation.y = pl.br + Math.sin(elapsed * 0.4 + pl.ph) * 0.06;
     }
   }
 
-  // 04 Autumn Shore -> glides in from right (0.56->0.66), stays active as source for CRT screen!
-  const shoreIn = easeInOutCubic(smoothstep(0.56, 0.66, t));
-  shoreGroup.visible = t > 0.54;
-  if (shoreGroup.visible) {
-    shoreGroup.position.set(
-      (1 - shoreIn) * vw * 1.08 - (t < 0.74 ? smoothPX * 0.1 : 0),
-      t < 0.74 ? smoothPY * 0.08 : 0,
-      0
-    );
-  }
-
   /* ----------------------------------------------------------------------
-     Rendering Path: Direct worldScene OR Seamless CRT Pull-Back (deskScene)
+     Zero-Pop Color-Matched CRT Glass Pull-Back (t >= 0.73)
      ---------------------------------------------------------------------- */
-  if (t < 0.74) {
+  if (t < 0.73) {
     renderer.setRenderTarget(null);
     renderer.render(worldScene, worldCamera);
   } else {
-    // 1. Render live shore scene directly into offscreen render target mapped to center CRT
-    const savedVis = [hillGroup.visible, skyGroup.visible, pondGroup.visible];
-    hillGroup.visible = false;
-    skyGroup.visible = false;
-    pondGroup.visible = false;
-    shoreGroup.visible = true;
-    shoreGroup.position.set(0, 0, 0);
-
-    const prevAspect = worldCamera.aspect;
-    worldCamera.aspect = CENTER_SCR_W / CENTER_SCR_H;
-    worldCamera.updateProjectionMatrix();
+    skyBackdrop.visible = false;
+    hillLayer.visible = false;
+    heroLeaf.visible = false;
+    heroDustPoints.visible = false;
     renderer.setRenderTarget(shoreRT);
     renderer.render(worldScene, worldCamera);
     renderer.setRenderTarget(null);
 
-    worldCamera.aspect = prevAspect;
-    worldCamera.updateProjectionMatrix();
-    [hillGroup.visible, skyGroup.visible, pondGroup.visible] = savedVis;
-
-    // 2. Compute exact camera pull-back distance: starts full-screen inside center CRT glass!
-    const zMatch = 0.175 + CENTER_SCR_H / (2 * Math.tan(FOV_RAD * 0.5));
+    const zMatchH = CENTER_SCR_H / (2 * Math.tan(FOV_RAD * 0.5));
+    const zMatchW = CENTER_SCR_W / (2 * Math.tan(FOV_RAD * 0.5) * aspect);
+    const zMatch = 0.175 + Math.min(zMatchH, zMatchW) * 0.996;
     const zFinal = aspect < 0.85 ? 16.5 : aspect < 1.15 ? 13.8 : 12.2;
-    const pull = easeInOutCubic(smoothstep(0.79, 0.96, t));
 
-    crtUniforms.uScanAmt.value = smoothstep(0.74, 0.82, t);
-    crtUniforms.uTermFade.value = smoothstep(0.84, 0.91, t);
+    const pull = sstep(0.75, 0.955, t);
+    crtUniforms.uScanAmt.value = sstep(0.73, 0.815, t);
+    crtUniforms.uTermFade.value = sstep(0.88, 0.945, t);
 
     deskCamera.position.set(
       smoothPX * 0.42 * pull,
-      lerp(-0.02, 0.25, pull) - smoothPY * 0.2 * pull,
+      lerp(-0.02, 0.25, pull) + Math.sin(pull * Math.PI) * 0.35 - smoothPY * 0.2 * pull,
       lerp(zMatch, zFinal, pull)
     );
     deskCamera.lookAt(0, lerp(-0.02, -0.45, pull), 0);
 
-    // Subtle organic warm lamp breath
     keyLamp.intensity = 40 + Math.sin(elapsed * 1.9) * 2.5;
     rightLamp.intensity = 36 + Math.cos(elapsed * 1.5) * 2.0;
 
