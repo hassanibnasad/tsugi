@@ -90,13 +90,14 @@
       scrollRailFill.style.width = `${pct.toFixed(2)}%`;
     }
 
-    // Active chapter & polarity detection near upper third of viewport
-    const probeY = window.innerHeight * 0.28;
+    // Active chapter & polarity detection behind the fixed top corner chrome
+    const probeY = 36;
     let activeChapter = chapters[0] || null;
     for (let i = 0; i < chapters.length; i++) {
       const rect = chapters[i].getBoundingClientRect();
-      if (rect.top <= probeY && rect.bottom > probeY * 0.5) {
+      if (rect.top <= probeY && rect.bottom > probeY) {
         activeChapter = chapters[i];
+        break;
       }
     }
 
@@ -166,14 +167,42 @@
      ------------------------------------------------------------------------ */
   const indexTrigger = document.getElementById("index-trigger");
   const indexDrawer = document.getElementById("index-drawer");
+  const indexDrawerPanel = indexDrawer ? indexDrawer.querySelector(".index-drawer-panel") : null;
   const indexBackdrop = document.getElementById("index-backdrop");
   const indexClose = document.getElementById("index-close");
   const drawerCloseLinks = Array.from(document.querySelectorAll("[data-close-drawer]"));
+  const backgroundRegions = [
+    document.getElementById("corner-chrome"),
+    document.getElementById("main"),
+    document.querySelector(".peripheral-rail"),
+  ].filter(Boolean);
+
+  function getDrawerFocusable() {
+    if (!indexDrawerPanel) return [];
+    return Array.from(
+      indexDrawerPanel.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => {
+      if (el.hasAttribute("hidden")) return false;
+      const st = window.getComputedStyle(el);
+      return st.display !== "none" && st.visibility !== "hidden";
+    });
+  }
+
+  function setBackgroundInert(isInert) {
+    backgroundRegions.forEach((el) => {
+      if ("inert" in el) {
+        el.inert = isInert;
+      }
+    });
+  }
 
   function openDrawer() {
     if (!indexDrawer || !indexTrigger) return;
     indexDrawer.hidden = false;
     indexTrigger.setAttribute("aria-expanded", "true");
+    setBackgroundInert(true);
     if (indexClose) indexClose.focus();
   }
 
@@ -182,6 +211,7 @@
     if (indexDrawer.hidden) return;
     indexDrawer.hidden = true;
     indexTrigger.setAttribute("aria-expanded", "false");
+    setBackgroundInert(false);
     indexTrigger.focus();
   }
 
@@ -196,8 +226,30 @@
   drawerCloseLinks.forEach((el) => el.addEventListener("click", closeDrawer));
 
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && indexDrawer && !indexDrawer.hidden) {
+    if (!indexDrawer || indexDrawer.hidden) return;
+
+    if (ev.key === "Escape") {
       closeDrawer();
+      return;
+    }
+
+    if (ev.key === "Tab") {
+      const focusable = getDrawerFocusable();
+      if (!focusable.length) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (ev.shiftKey) {
+        if (document.activeElement === first || !indexDrawerPanel.contains(document.activeElement)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !indexDrawerPanel.contains(document.activeElement)) {
+        ev.preventDefault();
+        first.focus();
+      }
     }
   });
 
@@ -602,12 +654,23 @@
       codeEl.textContent = JSON.stringify(sc.json, null, 2);
     }
     if (simVaultOutput) {
-      simVaultOutput.innerHTML = sc.vault
-        .map(
-          (cell) =>
-            `<div class="vault-cell"><span class="vault-cell-label">${cell.label}</span><div class="vault-cell-val">${cell.val}</div></div>`
-        )
-        .join("");
+      simVaultOutput.textContent = "";
+      sc.vault.forEach((cell) => {
+        const box = document.createElement("div");
+        box.className = "vault-cell";
+
+        const labelEl = document.createElement("span");
+        labelEl.className = "vault-cell-label";
+        labelEl.textContent = cell.label;
+
+        const valEl = document.createElement("div");
+        valEl.className = "vault-cell-val";
+        valEl.textContent = cell.val;
+
+        box.appendChild(labelEl);
+        box.appendChild(valEl);
+        simVaultOutput.appendChild(box);
+      });
     }
 
     renderTerminalLines(showUndo ? sc.undoLines : sc.lines);
@@ -759,7 +822,12 @@
       if (archTitle) archTitle.textContent = item.title;
       if (archDesc) archDesc.textContent = item.desc;
       if (archBullets) {
-        archBullets.innerHTML = item.bullets.map((b) => `<li>${b}</li>`).join("");
+        archBullets.textContent = "";
+        item.bullets.forEach((b) => {
+          const li = document.createElement("li");
+          li.textContent = b;
+          archBullets.appendChild(li);
+        });
       }
     });
   });
@@ -869,12 +937,30 @@
   function renderCommands(filterKey) {
     if (!cmdGrid) return;
     const list = filterKey === "all" ? COMMANDS : COMMANDS.filter((c) => c.cat === filterKey);
-    cmdGrid.innerHTML = "";
+    cmdGrid.textContent = "";
     list.forEach((item) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "cmd-card";
-      btn.innerHTML = `<div class="cmd-card-head"><code>${item.cmd}</code><span class="cmd-cat">${item.cat}</span></div><p>${item.desc}</p>`;
+
+      const head = document.createElement("div");
+      head.className = "cmd-card-head";
+
+      const code = document.createElement("code");
+      code.textContent = item.cmd;
+
+      const cat = document.createElement("span");
+      cat.className = "cmd-cat";
+      cat.textContent = item.cat;
+
+      head.appendChild(code);
+      head.appendChild(cat);
+
+      const desc = document.createElement("p");
+      desc.textContent = item.desc;
+
+      btn.appendChild(head);
+      btn.appendChild(desc);
       btn.addEventListener("click", () => copyText(item.cmd, item.cmd));
       cmdGrid.appendChild(btn);
     });
