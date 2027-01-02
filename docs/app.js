@@ -320,7 +320,11 @@
     root.dataset.grid = on ? "on" : "off";
     if (gridToggle) gridToggle.setAttribute("aria-pressed", String(on));
     if (gridToggleState) gridToggleState.textContent = on ? "ON" : "OFF";
-    if (heroGridBtn) heroGridBtn.textContent = on ? "HIDE X-RAY GRID" : "TOGGLE X-RAY GRID";
+    if (heroGridBtn) {
+      heroGridBtn.innerHTML = on
+        ? 'Hide 12-col X-ray grid <kbd>G</kbd>'
+        : 'Toggle 12-col X-ray grid <kbd>G</kbd>';
+    }
   }
 
   function toggleGrid() {
@@ -372,8 +376,8 @@
     if (modeToggleLabel) modeToggleLabel.textContent = isChaos ? "CHAOS" : "GUARDRAILS";
     if (heroStatusText) {
       heroStatusText.textContent = isChaos
-        ? "FRACTURE DETECTED · CONFLICTS UNGUARDED"
-        : "SYSTEM ALIGNED · GUARDRAILS ACTIVE";
+        ? "CHAOS VIEW · UNGUARDED"
+        : "APACHE-2.0 · NO CLOUD DEFAULT";
     }
     if (withFlash && !isChaos) {
       triggerRepairFlash();
