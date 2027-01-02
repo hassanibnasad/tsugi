@@ -19,6 +19,8 @@
   let height = 0;
   let dpr = 1;
   let rafId = null;
+  let isHeroIntersecting = true;
+  let isTabVisible = !document.hidden;
 
   const pointer = {
     x: 0.5,
@@ -351,13 +353,15 @@
       drawPartialPolyline(seam.pts, localProgress, -pxOffset * 0.35, -pyOffset * 0.35);
     }
 
-    if (!reducedMotion) {
+    if (!reducedMotion && isHeroIntersecting && isTabVisible) {
       rafId = window.requestAnimationFrame(drawFrame);
+    } else {
+      rafId = null;
     }
   }
 
   function handlePointerMove(e) {
-    if (reducedMotion) return;
+    if (reducedMotion || !isHeroIntersecting || !isTabVisible) return;
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     pointer.targetX = (e.clientX - rect.left) / rect.width;
@@ -373,17 +377,48 @@
     scrollFraction = Math.max(0, Math.min(1, -rect.top / h));
   }
 
-  function startLoop() {
+  function stopLoop() {
     if (rafId) {
       window.cancelAnimationFrame(rafId);
       rafId = null;
     }
+  }
+
+  function startLoop() {
+    stopLoop();
     if (reducedMotion) {
       drawFrame(performance.now());
-    } else {
+    } else if (isHeroIntersecting && isTabVisible) {
       rafId = window.requestAnimationFrame(drawFrame);
     }
   }
+
+  const heroTarget = document.getElementById("chapter-00") || canvas;
+  if ("IntersectionObserver" in window && heroTarget) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        isHeroIntersecting = entry.isIntersecting;
+        if (isHeroIntersecting && isTabVisible) {
+          startLoop();
+        } else {
+          stopLoop();
+        }
+      },
+      { threshold: 0.01 }
+    );
+    observer.observe(heroTarget);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    isTabVisible = !document.hidden;
+    if (isTabVisible && isHeroIntersecting) {
+      startLoop();
+    } else {
+      stopLoop();
+    }
+  });
 
   window.addEventListener("resize", resize);
   window.addEventListener("pointermove", handlePointerMove, { passive: true });
