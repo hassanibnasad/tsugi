@@ -960,3 +960,532 @@ html[data-polarity="light"] .peripheral-chapter {
     animation: none;
   }
 }
+
+/* ==========================================================================
+   CHAPTER 01 — EDITORIAL REPAIR NARRATIVE
+   ========================================================================== */
+
+.narrative-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: clamp(2rem, 4.5vw, 4rem);
+  align-items: start;
+}
+
+.narrative-diagram-col {
+  position: sticky;
+  top: calc(var(--rail-clearance) + 1rem);
+}
+
+.narrative-diagram-frame {
+  border: 1px solid var(--hairline-dark-strong);
+  background: var(--obsidian);
+  padding: 1.15rem;
+}
+
+.narrative-diagram-head,
+.narrative-diagram-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted-light);
+}
+
+.narrative-diagram-head {
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--hairline-dark);
+}
+
+.narrative-diagram-foot {
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--hairline-dark);
+}
+
+.narrative-diagram-foot strong {
+  color: var(--ink-light);
+}
+
+.narrative-diagram-foot .gold-text,
+.narrative-pct {
+  color: var(--gold);
+}
+
+.fracture-svg {
+  width: 100%;
+  height: auto;
+  margin: 0.75rem 0;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark);
+}
+
+.fracture-shard {
+  transition: transform 220ms var(--ease-architectural);
+}
+
+.fracture-shard--left {
+  transform: translate(calc((1 - var(--p, 0)) * -10px), calc((1 - var(--p, 0)) * -6px));
+}
+
+.fracture-shard--right {
+  transform: translate(calc((1 - var(--p, 0)) * 10px), calc((1 - var(--p, 0)) * 6px));
+}
+
+.narrative-acts {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.narrative-act {
+  padding: 1.65rem;
+  border: 1px solid var(--hairline-dark);
+  border-left: 3px solid var(--hairline-dark-strong);
+  background: var(--obsidian);
+  transition: border-color 220ms var(--ease-architectural), background-color 220ms var(--ease-architectural);
+}
+
+.narrative-act.is-active {
+  border-color: var(--hairline-dark-strong);
+  border-left-color: var(--gold);
+  background: #10100e;
+}
+
+.act-index {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  color: var(--gold);
+  margin-bottom: 0.55rem;
+}
+
+.act-title {
+  margin: 0 0 0.75rem;
+  font-size: clamp(1.3rem, 2.1vw, 1.65rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.act-body {
+  margin: 0;
+  color: var(--ink-muted-light);
+  line-height: 1.65;
+}
+
+.act-body code {
+  color: var(--ink-light);
+  font-size: 0.88em;
+}
+
+/* ==========================================================================
+   CHAPTER 03 — BONE ARCHITECTURE, GRAMMARS, MODELS, LOCKFILES & RISK TIERS
+   ========================================================================== */
+
+.arch-matrix {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  border: 1px solid var(--hairline-light-strong);
+  background: var(--bone-alt);
+  margin-bottom: 2.5rem;
+}
+
+.arch-layers {
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--hairline-light-strong);
+}
+
+.arch-layer-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  width: 100%;
+  min-height: 76px;
+  padding: 1.15rem 1.25rem;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--hairline-light);
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease-architectural), border-left-color 160ms var(--ease-architectural);
+}
+
+.arch-layer-btn:last-child {
+  border-bottom: 0;
+}
+
+.arch-layer-btn:hover {
+  background: rgba(10, 10, 10, 0.04);
+}
+
+.arch-layer-btn.is-active {
+  background: var(--bone);
+  border-left-color: var(--gold-deep);
+}
+
+.layer-num {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--gold-deep);
+  padding-top: 0.15rem;
+}
+
+.layer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.layer-name {
+  font-weight: 600;
+  font-size: 1rem;
+  color: var(--ink-dark);
+}
+
+.layer-file {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted-dark);
+}
+
+.arch-detail {
+  padding: clamp(1.35rem, 2.5vw, 2.25rem);
+  background: var(--bone);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.arch-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--hairline-light);
+}
+
+.arch-latency-badge {
+  padding: 0.25rem 0.6rem;
+  background: var(--ink-dark);
+  color: var(--gold);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.arch-detail-title {
+  margin: 0;
+  font-size: clamp(1.35rem, 2.2vw, 1.85rem);
+  letter-spacing: -0.03em;
+}
+
+.arch-detail-desc {
+  margin: 0;
+  color: var(--ink-muted-dark);
+  line-height: 1.65;
+}
+
+.arch-detail-bullets {
+  margin: 0.25rem 0 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  color: var(--ink-dark);
+}
+
+/* Blueprint Split (GBNF + Models) */
+.blueprint-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  margin-bottom: 2rem;
+}
+
+.blueprint-card {
+  border: 1px solid var(--hairline-light-strong);
+  background: var(--bone-alt);
+  padding: clamp(1.15rem, 2.2vw, 1.75rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.blueprint-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.blueprint-title {
+  margin: 0.25rem 0 0;
+  font-size: 1.25rem;
+  letter-spacing: -0.02em;
+}
+
+.btn--sm {
+  min-height: 44px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.72rem;
+}
+
+.gbnf-code {
+  margin: 0;
+  padding: 1rem;
+  background: var(--obsidian);
+  color: var(--ink-light);
+  border: 1px solid var(--ink-dark);
+  font-size: 0.76rem;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.grammar-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.grammar-pills span {
+  padding: 0.3rem 0.6rem;
+  border: 1px solid var(--hairline-light-strong);
+  background: var(--bone);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.blueprint-note {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--ink-muted-dark);
+  line-height: 1.55;
+}
+
+.blueprint-note code {
+  color: var(--ink-dark);
+  font-size: 0.9em;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.model-row {
+  padding: 0.95rem;
+  background: var(--bone);
+  border: 1px solid var(--hairline-light);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.model-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.4rem 0.75rem;
+}
+
+.model-row-top strong {
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.model-badge {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  color: var(--gold-deep);
+  font-weight: 600;
+}
+
+.model-sub {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-muted-dark);
+}
+
+.sha-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.65rem;
+  padding-top: 0.35rem;
+  border-top: 1px solid var(--hairline-light);
+}
+
+.sha-row .sha-digest {
+  font-size: 0.72rem;
+  color: var(--ink-dark);
+}
+
+.sha-copy-btn {
+  min-height: 44px;
+  padding: 0.4rem 0.75rem;
+  background: var(--bone-alt);
+  border: 1px solid var(--hairline-light-strong);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sha-copy-btn:hover {
+  border-color: var(--gold-deep);
+  color: var(--gold-deep);
+}
+
+/* Lockfiles Band */
+.lockfile-band,
+.risk-section {
+  border: 1px solid var(--hairline-light-strong);
+  background: var(--bone-alt);
+  padding: clamp(1.15rem, 2.2vw, 1.75rem);
+  margin-bottom: 2rem;
+}
+
+.risk-section {
+  margin-bottom: 0;
+}
+
+.lockfile-head,
+.risk-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 0.75rem 1.5rem;
+  margin-bottom: 1.15rem;
+}
+
+.lockfile-note {
+  margin: 0;
+  max-width: 54ch;
+  font-size: 0.88rem;
+  color: var(--ink-muted-dark);
+}
+
+.lockfile-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.55rem;
+}
+
+.lockfile-grid li {
+  padding: 0.65rem 0.8rem;
+  background: var(--bone);
+  border: 1px solid var(--hairline-light);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+/* Risk Tiers */
+.risk-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1.15rem;
+}
+
+.risk-tab {
+  min-height: 44px;
+  padding: 0.55rem 1rem;
+  background: var(--bone);
+  border: 1px solid var(--hairline-light-strong);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.risk-tab.is-active {
+  background: var(--ink-dark);
+  color: var(--gold);
+  border-color: var(--ink-dark);
+}
+
+.risk-panel {
+  background: var(--bone);
+  border: 1px solid var(--hairline-light);
+  padding: 1.25rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 1.5rem;
+}
+
+.risk-panel-title {
+  margin: 0.35rem 0 0.5rem;
+  font-size: 1.2rem;
+}
+
+.risk-panel-desc {
+  margin: 0;
+  color: var(--ink-muted-dark);
+}
+
+.risk-policy-grid {
+  margin: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.risk-policy-grid div {
+  padding-bottom: 0.65rem;
+  border-bottom: 1px solid var(--hairline-light);
+}
+
+.risk-policy-grid div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.risk-policy-grid dt {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  color: var(--gold-deep);
+  font-weight: 600;
+}
+
+.risk-policy-grid dd {
+  margin: 0.2rem 0 0;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 960px) {
+  .narrative-grid,
+  .arch-matrix,
+  .blueprint-split,
+  .risk-panel {
+    grid-template-columns: 1fr;
+  }
+
+  .narrative-diagram-col {
+    position: static;
+  }
+
+  .arch-layers {
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline-light-strong);
+  }
+}

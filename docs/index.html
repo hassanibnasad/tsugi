@@ -174,9 +174,277 @@
         </dl>
       </div>
     </section>
-    <section class="chapter chapter--charcoal" id="chapter-01" data-chapter="[01] REPAIR" data-polarity="dark"></section>
+    <section class="chapter chapter--charcoal" id="chapter-01" data-chapter="[01] REPAIR" data-polarity="dark">
+      <div class="shell">
+        <div class="chapter-head">
+          <div>
+            <span class="eyebrow">01 · EDITORIAL THESIS &amp; REPAIR NARRATIVE</span>
+            <h2 class="chapter-title">Git is a state machine.<br />Not a guessing game.</h2>
+          </div>
+          <p class="chapter-lead">
+            Free-form shell agents hallucinate flags and destroy untracked work. Tsugi treats every broken repository like ceramic kintsugi: inspect the fracture deterministically, join only along verified seams, and seal an atomic snapshot before touching a single ref.
+          </p>
+        </div>
+
+        <div class="narrative-grid" id="narrative-stage" style="--p: 0;">
+          <div class="narrative-diagram-col">
+            <div class="narrative-diagram-frame">
+              <div class="narrative-diagram-head">
+                <span class="mono-tag">KINTSUGI JOINERY TELEMETRY</span>
+                <span class="mono-tag narrative-pct" id="narrative-pct">00%</span>
+              </div>
+              <svg class="fracture-svg" id="fracture-svg" viewBox="0 0 600 420" role="img" aria-label="Scroll-linked kintsugi fracture repair diagram">
+                <g stroke="rgba(244, 242, 236, 0.08)" stroke-width="1">
+                  <line x1="150" y1="0" x2="150" y2="420" />
+                  <line x1="300" y1="0" x2="300" y2="420" />
+                  <line x1="450" y1="0" x2="450" y2="420" />
+                  <line x1="0" y1="140" x2="600" y2="140" />
+                  <line x1="0" y1="280" x2="600" y2="280" />
+                </g>
+                <polygon class="fracture-shard fracture-shard--left" points="48,54 278,34 316,174 218,224 266,368 62,384" fill="rgba(244,242,236,0.03)" stroke="rgba(244,242,236,0.18)" stroke-width="1" />
+                <polygon class="fracture-shard fracture-shard--right" points="286,34 548,68 534,376 274,368 228,224 326,174" fill="rgba(244,242,236,0.02)" stroke="rgba(244,242,236,0.18)" stroke-width="1" />
+                <polyline class="fracture-base-line" points="282,34 321,174 223,224 270,368" fill="none" stroke="rgba(244,242,236,0.2)" stroke-width="1.5" stroke-dasharray="5 5" />
+                <polyline id="fracture-gold-seam" points="282,34 321,174 223,224 270,368" fill="none" stroke="#ecd06f" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter" />
+                <polyline id="fracture-gold-branch" points="321,174 446,138 538,162" fill="none" stroke="#ecd06f" stroke-width="1.75" stroke-linecap="square" stroke-linejoin="miter" />
+              </svg>
+              <div class="narrative-diagram-foot">
+                <span>STATE: <strong id="narrative-state-label">01 / PROBE</strong></span>
+                <span>SEAM: <strong class="gold-text">REFS/TSUGI/SNAPSHOTS</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="narrative-acts">
+            <article class="narrative-act is-active" data-act="0">
+              <span class="act-index">ACT 01 · FRACTURE</span>
+              <h3 class="act-title">Deterministic Probe (&lt;10ms)</h3>
+              <p class="act-body">
+                Before any model runs, <code>probe.rs</code> inspects <code>.git/</code> via vendored <code>libgit2</code> (<code>git2 = "0.21"</code>). It extracts HEAD topology, ongoing merge/rebase/cherry-pick/revert/bisect/mailbox state, conflict hunks with <code>:1:</code>/<code>:2:</code>/<code>:3:</code> index blobs, tracking divergence, linked worktrees, submodules, and shallow clone depth into a compact <code>RepoState</code> fact sheet.
+              </p>
+            </article>
+
+            <article class="narrative-act" data-act="1">
+              <span class="act-index">ACT 02 · JOINERY</span>
+              <h3 class="act-title">Tier-0 Fast-Path &amp; GBNF Grammars</h3>
+              <p class="act-body">
+                <code>tier0.rs</code> resolves 80+ canonical scenarios in under 2ms with zero LLM invocation — including Rule A1b whitespace no-ops, non-colliding import order, and 11 canonical lockfiles. When reasoning is required, local <code>llama-server</code> (<code>b4800</code>) or explicit hybrid escalation emits strictly constrained JSON across 5 GBNF grammars and 6 bounded read-only codebase tools.
+              </p>
+            </article>
+
+            <article class="narrative-act" data-act="2">
+              <span class="act-index">ACT 03 · PERMANENCE</span>
+              <h3 class="act-title">Guardrail + 3-Parent SafetyVault</h3>
+              <p class="act-body">
+                <code>guardrail.rs</code> blocks force-push/force-delete on <code>main</code>, <code>master</code>, and <code>release/*</code>, rewrites feature <code>--force</code> to <code>--force-with-lease</code>, and gates dangerous operations behind <code>--yes --force-dangerous</code>. <code>safety_vault.rs</code> pins 3-parent shadow commits under <code>refs/tsugi/snapshots/</code> plus <code>refs/heads/*</code> branch tips and records an audit row in <code>~/.tsugi/ledger.sqlite</code> for atomic <code>tsugi undo</code>.
+              </p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
     <section class="chapter chapter--dark" id="chapter-02" data-chapter="[02] SIMULATOR" data-polarity="dark"></section>
-    <section class="chapter chapter--bone" id="chapter-03" data-chapter="[03] ARCHITECTURE" data-polarity="light"></section>
+    <section class="chapter chapter--bone" id="chapter-03" data-chapter="[03] ARCHITECTURE" data-polarity="light">
+      <div class="shell">
+        <div class="chapter-head">
+          <div>
+            <span class="eyebrow">03 · FOUR-LAYER ARCHITECTURE &amp; GRAMMARS</span>
+            <h2 class="chapter-title">Four layers.<br />Zero unverified leaps.</h2>
+          </div>
+          <p class="chapter-lead">
+            Every command crosses deterministic perception, fast-path pattern synthesis, grammar-locked inference, and transactional shadow-snapshot guardrails.
+          </p>
+        </div>
+
+        <!-- Interactive 4-Layer Matrix -->
+        <div class="arch-matrix" id="arch-matrix">
+          <div class="arch-layers" role="tablist" aria-label="Architecture layers">
+            <button type="button" class="arch-layer-btn is-active" role="tab" aria-selected="true" data-layer="0">
+              <span class="layer-num">01</span>
+              <span class="layer-meta">
+                <span class="layer-name">Deterministic Context Collector</span>
+                <span class="layer-file">probe.rs · &lt;10ms</span>
+              </span>
+            </button>
+            <button type="button" class="arch-layer-btn" role="tab" aria-selected="false" data-layer="1">
+              <span class="layer-num">02</span>
+              <span class="layer-meta">
+                <span class="layer-name">Tier-0 Fast-Path Engine</span>
+                <span class="layer-file">tier0.rs · &lt;2ms</span>
+              </span>
+            </button>
+            <button type="button" class="arch-layer-btn" role="tab" aria-selected="false" data-layer="2">
+              <span class="layer-num">03</span>
+              <span class="layer-meta">
+                <span class="layer-name">Local Daemon &amp; Hybrid Escalation</span>
+                <span class="layer-file">daemon.rs + engine.rs · ~0.4s</span>
+              </span>
+            </button>
+            <button type="button" class="arch-layer-btn" role="tab" aria-selected="false" data-layer="3">
+              <span class="layer-num">04</span>
+              <span class="layer-meta">
+                <span class="layer-name">Guardrail + SafetyVault + Ledger</span>
+                <span class="layer-file">guardrail.rs + safety_vault.rs · ATOMIC</span>
+              </span>
+            </button>
+          </div>
+
+          <div class="arch-detail" id="arch-detail" role="tabpanel">
+            <div class="arch-detail-head">
+              <span class="mono-tag" id="arch-detail-module">CRATES/TSUGI-CORE/SRC/PROBE.RS</span>
+              <span class="arch-latency-badge" id="arch-detail-latency">&lt;10ms</span>
+            </div>
+            <h3 class="arch-detail-title" id="arch-detail-title">Vendored libgit2 State Fact Sheet</h3>
+            <p class="arch-detail-desc" id="arch-detail-desc">
+              Directly queries Git object databases and index stages without spawning fragile shell pipelines. Produces a bounded RepoState summary covering ongoing operations, unmerged stage blobs (:1:/:2:/:3:), branch divergence, worktrees, submodules, shallow clones, and large staged files.
+            </p>
+            <ul class="arch-detail-bullets" id="arch-detail-bullets">
+              <li>Zero-LLM read-only snapshot used by both Tier-0 and escalated models.</li>
+              <li>Extracts ancestor (:1:), ours (:2:), and theirs (:3:) hunks for 3-way merge reasoning.</li>
+              <li>Feeds deterministic facts to prevent clean-tree hallucinations.</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Side-by-Side Blueprint: GBNF Grammar & Local Models -->
+        <div class="blueprint-split">
+          <div class="blueprint-card">
+            <div class="blueprint-card-head">
+              <div>
+                <span class="mono-tag">GRAMMARS/TSUGI_PLAN.GBNF</span>
+                <h3 class="blueprint-title">5 Compiled GBNF Grammars</h3>
+              </div>
+              <button type="button" class="btn btn--ghost btn--sm" id="copy-gbnf">COPY GBNF</button>
+            </div>
+            <pre class="gbnf-code" id="gbnf-code"><code># GBNF grammar for tsugi resolution plan JSON
+root ::= "{" ws "\"root_cause\"" ws ":" ws string "," ws "\"risk_tier\"" ws ":" ws risk-tier "," ws "\"execution_steps\"" ws ":" ws "[" ws step ("," ws step)* ws "]" "," ws "\"rollback_cmd\"" ws ":" ws string ("," ws "\"confidence\"" ws ":" ws number)? ws "}"
+step ::= "{" ws "\"cmd\"" ws ":" ws string "," ws "\"explanation\"" ws ":" ws string ("," ws "\"requires_confirmation\"" ws ":" ws boolean)? ws "}"
+risk-tier ::= "\"READ_ONLY\"" | "\"MUTATING_SAFE\"" | "\"MUTATING_DANGEROUS\"" | "\"HISTORY_REWRITE\""</code></pre>
+            <div class="grammar-pills">
+              <span>tsugi_plan.gbnf</span>
+              <span>tsugi_agent_step.gbnf</span>
+              <span>tsugi_agent_step_post_clarify.gbnf</span>
+              <span>tsugi_merge.gbnf</span>
+              <span>tsugi_split.gbnf</span>
+            </div>
+            <p class="blueprint-note">
+              Runtime defaults: <code>max_context_tokens: 2048</code>, <code>max_generation_tokens: 512</code>, <code>max_agent_steps: 4</code>, <code>daemon_port: 8089</code>, <code>daemon_idle_timeout_secs: 300</code>, <code>enable_kv_cache_quant: true</code> (<code>q8_0</code>). Optional escalation (<code>OpenAiCompatible</code> / <code>Anthropic</code> / <code>Gemini</code>) unlocks <code>32768</code> ctx, <code>2..=4</code> repair iterations (default <code>3</code>), and <code>TSUGI.md → AGENTS.md → CLAUDE.md</code> rule loading.
+            </p>
+          </div>
+
+          <div class="blueprint-card">
+            <div class="blueprint-card-head">
+              <div>
+                <span class="mono-tag">PINNED GGUF WEIGHTS · ~/.TSUGI/MODELS/</span>
+                <h3 class="blueprint-title">Local Models &amp; SHA-256</h3>
+              </div>
+              <span class="mono-tag">NO GPU REQUIRED</span>
+            </div>
+
+            <div class="model-list">
+              <div class="model-row">
+                <div class="model-row-top">
+                  <strong>tsugi-1.5b-q8_0.gguf</strong>
+                  <span class="model-badge">DEFAULT · Q8_0 · ~1.65 GB</span>
+                </div>
+                <p class="model-sub">Fine-tuned from Qwen2.5-Coder-1.5B-Instruct (1,646,570,496 bytes)</p>
+                <div class="sha-row">
+                  <code class="sha-digest">e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821</code>
+                  <button type="button" class="sha-copy-btn" data-copy-sha="e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821">COPY SHA</button>
+                </div>
+              </div>
+
+              <div class="model-row">
+                <div class="model-row-top">
+                  <strong>qwen2.5-coder-1.5b-instruct-q4_k_m.gguf</strong>
+                  <span class="model-badge">--STOCK · Q4_K_M · ~1.12 GB</span>
+                </div>
+                <p class="model-sub">Stock Qwen2.5-Coder-1.5B-Instruct option via <code>tsugi setup --stock</code></p>
+                <div class="sha-row">
+                  <code class="sha-digest">cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046</code>
+                  <button type="button" class="sha-copy-btn" data-copy-sha="cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046">COPY SHA</button>
+                </div>
+              </div>
+
+              <div class="model-row">
+                <div class="model-row-top">
+                  <strong>Qwen3-0.6B-Q4_K_M.gguf</strong>
+                  <span class="model-badge">FALLBACK · &lt;1.2 GB FREE RAM · ~397 MB</span>
+                </div>
+                <p class="model-sub">Automatic low-memory fallback (<code>unsloth/Qwen3-0.6B-GGUF</code>) when free RAM &lt; <code>1_200_000_000</code> bytes</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 11 Canonical Lockfiles & Rule A1b -->
+        <div class="lockfile-band">
+          <div class="lockfile-head">
+            <div>
+              <span class="mono-tag">DETERMINISTIC CONFLICT PRE-RESOLUTION · LAYER 2</span>
+              <h3 class="blueprint-title">11 Canonical Lockfiles + Rule A1b</h3>
+            </div>
+            <p class="lockfile-note">
+              Lockfile conflicts, horizontal whitespace/blank-line one-sided no-ops (Rule A1b), and non-colliding import orders resolve deterministically without invoking an LLM.
+            </p>
+          </div>
+          <ul class="lockfile-grid" aria-label="11 canonical lockfiles">
+            <li>Cargo.lock</li>
+            <li>package-lock.json</li>
+            <li>pnpm-lock.yaml</li>
+            <li>yarn.lock</li>
+            <li>bun.lock</li>
+            <li>bun.lockb</li>
+            <li>poetry.lock</li>
+            <li>Pipfile.lock</li>
+            <li>uv.lock</li>
+            <li>go.sum</li>
+            <li>Gemfile.lock</li>
+          </ul>
+        </div>
+
+        <!-- Interactive 4 Risk Tiers -->
+        <div class="risk-section" id="risk-tiers">
+          <div class="risk-head">
+            <div>
+              <span class="mono-tag">GUARDRAIL.RS · RISK CLASSIFICATION POLICY</span>
+              <h3 class="blueprint-title">4 Enforced Risk Tiers</h3>
+            </div>
+            <p class="lockfile-note">Inspect how Tsugi gates execution and confirmation requirements across every GBNF risk tier.</p>
+          </div>
+
+          <div class="risk-tabs" role="tablist" aria-label="Risk tiers">
+            <button type="button" class="risk-tab is-active" role="tab" aria-selected="true" data-risk="READ_ONLY">READ_ONLY</button>
+            <button type="button" class="risk-tab" role="tab" aria-selected="false" data-risk="MUTATING_SAFE">MUTATING_SAFE</button>
+            <button type="button" class="risk-tab" role="tab" aria-selected="false" data-risk="MUTATING_DANGEROUS">MUTATING_DANGEROUS</button>
+            <button type="button" class="risk-tab" role="tab" aria-selected="false" data-risk="HISTORY_REWRITE">HISTORY_REWRITE</button>
+          </div>
+
+          <div class="risk-panel" id="risk-panel" role="tabpanel">
+            <div class="risk-panel-col">
+              <span class="mono-tag" id="risk-tier-code">TIER 01 · READ_ONLY</span>
+              <h4 class="risk-panel-title" id="risk-panel-title">Zero-mutation diagnostic inspection</h4>
+              <p class="risk-panel-desc" id="risk-panel-desc">
+                Executes pure observation commands (status, log, rev-list, diff, reflog, cherry, for-each-ref, describe) without altering the index, working tree, or branch refs.
+              </p>
+            </div>
+            <dl class="risk-policy-grid">
+              <div>
+                <dt>CONFIRMATION</dt>
+                <dd id="risk-confirm">None required</dd>
+              </div>
+              <div>
+                <dt>SAFETY VAULT</dt>
+                <dd id="risk-vault">Read-only (no snapshot needed)</dd>
+              </div>
+              <div>
+                <dt>GUARDRAIL</dt>
+                <dd id="risk-guard">Shell injection &amp; non-Git binary check active</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
     <section class="chapter chapter--charcoal" id="chapter-04" data-chapter="[04] BENCHMARKS" data-polarity="dark"></section>
     <section class="chapter chapter--dark" id="chapter-05" data-chapter="[05] INSTALL" data-polarity="dark"></section>
   </main>
