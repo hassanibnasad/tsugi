@@ -11,6 +11,10 @@
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preload" as="image" href="./assets/kintsugi-terrain.jpg" />
+  <link rel="preload" as="image" href="./assets/kintsugi-monolith.jpg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -73,57 +77,18 @@
         <!-- 60fps Volumetric Particle Vortex Canvas -->
         <canvas id="vortex-canvas" class="vortex-canvas" aria-hidden="true"></canvas>
 
-        <!-- Centerpiece Sculpted Translucent Emblem + PLAY ▷ DEMO -->
+        <!-- Photorealistic 3D Sculpted Kintsugi Monolith (screen-blended optically into the valley) -->
+        <div class="emblem-render-wrap" id="emblem-render-wrap" aria-hidden="true">
+          <img src="./assets/kintsugi-monolith.jpg" alt="" class="emblem-render-img" />
+        </div>
+
+        <!-- Crisp Interactive Play Trigger Centered Inside the Hollow Glass Window -->
         <div class="emblem-anchor" id="emblem-anchor">
           <button type="button" class="emblem-trigger" id="play-demo-btn" aria-label="Play interactive Tsugi demo reel" data-cursor="PLAY">
-            <div class="emblem-shell" aria-hidden="true">
-              <svg class="emblem-svg" viewBox="0 0 360 220" width="360" height="220">
-                <defs>
-                  <linearGradient id="ceramicFill" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stop-color="#f7f2ea" stop-opacity="0.96"/>
-                    <stop offset="52%" stop-color="#e9d8c6" stop-opacity="0.91"/>
-                    <stop offset="100%" stop-color="#ebd07a" stop-opacity="0.92"/>
-                  </linearGradient>
-                  <linearGradient id="seamMetal" x1="0%" y1="100%" x2="100%" y2="0%">
-                    <stop offset="0%" stop-color="#a88019"/>
-                    <stop offset="50%" stop-color="#f2da84"/>
-                    <stop offset="100%" stop-color="#fff4c9"/>
-                  </linearGradient>
-                  <mask id="emblemCutout">
-                    <rect width="360" height="220" fill="#ffffff"/>
-                    <path d="M 96 66 H 264 L 278 80 V 140 L 264 154 H 96 L 82 140 V 80 Z" fill="#000000"/>
-                  </mask>
-                </defs>
-
-                <!-- Original Tsugi Chamfered Ceramic Plaque Silhouette -->
-                <g mask="url(#emblemCutout)">
-                  <path
-                    d="M 74 26 H 286 L 318 58 V 162 L 286 194 H 74 L 42 162 V 58 Z"
-                    fill="url(#ceramicFill)"
-                  />
-                  <!-- Continuous Kintsugi Gold Join Seam -->
-                  <path
-                    d="M 40 160 L 106 118 L 138 130 L 210 82 L 252 96 L 320 56"
-                    fill="none"
-                    stroke="url(#seamMetal)"
-                    stroke-width="3.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </g>
-
-                <!-- Inner beveled chamfer window -->
-                <path d="M 96 66 H 264 L 278 80 V 140 L 264 154 H 96 L 82 140 V 80 Z" fill="rgba(6, 9, 14, 0.28)" stroke="rgba(255,255,255,0.28)" stroke-width="1"/>
-                <!-- Subtle top-right & bottom-left hairline registration marks -->
-                <path d="M 32 48 L 32 24 L 56 24" fill="none" stroke="rgba(236, 208, 111, 0.42)" stroke-width="1"/>
-                <path d="M 328 172 L 328 196 L 304 196" fill="none" stroke="rgba(236, 208, 111, 0.42)" stroke-width="1"/>
-              </svg>
-            </div>
-
             <span class="emblem-play-row">
               <span class="emblem-play-word">PLAY</span>
               <span class="emblem-play-circle" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="16" height="16">
+                <svg viewBox="0 0 24 24" width="14" height="14">
                   <polygon points="9,6 19,12 9,18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
                 </svg>
               </span>
