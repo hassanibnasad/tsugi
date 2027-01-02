@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect width="64" height="64" fill="#090909"/>
-  <rect x="2" y="2" width="60" height="60" fill="none" stroke="#f4f2ec" stroke-opacity="0.16" stroke-width="1"/>
-  <polyline points="2,46 19,38 27,43 43,21 53,26 62,12" fill="none" stroke="#ecd06f" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter"/>
-  <text x="32" y="45" text-anchor="middle" font-family="Georgia, serif" font-size="38" font-weight="700" fill="#f4f2ec">次</text>
+  <rect width="64" height="64" rx="14" fill="#07090d"/>
+  <path d="M18 14 H46 L52 20 V44 L46 50 H18 L12 44 V20 Z" fill="#f3efe6"/>
+  <path d="M10 46 L27 32 L36 37 L54 18" fill="none" stroke="#ecd06f" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="32" y="42" text-anchor="middle" font-family="serif" font-size="28" font-weight="700" fill="#07090d">次</text>
 </svg>
