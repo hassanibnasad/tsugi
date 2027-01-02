@@ -104,7 +104,76 @@
   </div>
 
   <main id="main">
-    <section class="chapter chapter--dark" id="chapter-00" data-chapter="[00] MONOLITH" data-polarity="dark"></section>
+    <!-- CHAPTER 00: ATMOSPHERIC HERO MONOLITH -->
+    <section class="chapter chapter--dark hero" id="chapter-00" data-chapter="[00] MONOLITH" data-polarity="dark">
+      <canvas class="hero-canvas" id="hero-canvas" aria-hidden="true"></canvas>
+      <div class="hero-watermark" aria-hidden="true">次</div>
+
+      <div class="shell hero-inner">
+        <div class="hero-meta-row">
+          <span class="eyebrow">LOCAL-FIRST RUST ENGINE · APACHE-2.0 · NO CLOUD BY DEFAULT</span>
+          <span class="mono-tag hero-coord">35.6762°N / KINTSUGI JOINERY</span>
+        </div>
+
+        <div class="hero-stage">
+          <div class="hero-title-col">
+            <h1 class="hero-title">
+              <span class="line-mask"><span class="line-reveal">BROKEN</span></span>
+              <span class="line-mask"><span class="line-reveal">HISTORY,</span></span>
+              <span class="line-mask"><span class="line-reveal line-reveal--gold">JOINED IN GOLD.</span></span>
+            </h1>
+          </div>
+
+          <div class="hero-thesis-col">
+            <p class="hero-thesis">
+              Tsugi (次) diagnoses and repairs fractured Git repositories directly in your terminal.
+              A vendored <code>libgit2</code> probe, 80+ deterministic Tier-0 rules, a GBNF-constrained
+              1.5B local SLM, and atomic 3-parent <code>SafetyVault</code> rollbacks — zero API keys required.
+            </p>
+
+            <div class="hero-actions">
+              <a href="#chapter-02" class="btn btn--gold">LAUNCH SIMULATOR</a>
+              <a href="#chapter-05" class="btn btn--ghost">INSTALL v0.4.0</a>
+            </div>
+
+            <div class="hero-quick-install" aria-label="Quick install command">
+              <div class="quick-os-tabs" role="tablist" aria-label="Quick install platform">
+                <button type="button" class="quick-os-tab is-active" role="tab" aria-selected="true" data-quick-os="pwsh">POWERSHELL</button>
+                <button type="button" class="quick-os-tab" role="tab" aria-selected="false" data-quick-os="unix">MACOS / LINUX</button>
+                <button type="button" class="quick-os-tab" role="tab" aria-selected="false" data-quick-os="scoop">SCOOP</button>
+              </div>
+              <div class="quick-cmd-row">
+                <code class="quick-cmd-code" id="quick-cmd-code">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code>
+                <button type="button" class="quick-cmd-copy" id="quick-cmd-copy" aria-label="Copy quick install command">COPY</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <dl class="hero-spec-strip" aria-label="Verified architecture metrics">
+          <div class="spec-cell">
+            <dt class="spec-label">LAYER 1 PROBE</dt>
+            <dd class="spec-value">&lt;10ms</dd>
+            <dd class="spec-sub">Vendored libgit2 state graph</dd>
+          </div>
+          <div class="spec-cell">
+            <dt class="spec-label">TIER-0 FAST-PATH</dt>
+            <dd class="spec-value">&lt;2ms</dd>
+            <dd class="spec-sub">80+ deterministic rules</dd>
+          </div>
+          <div class="spec-cell">
+            <dt class="spec-label">HELD-OUT GATE</dt>
+            <dd class="spec-value spec-value--gold">100.0%</dd>
+            <dd class="spec-sub">Zero data loss · 200 scenarios</dd>
+          </div>
+          <div class="spec-cell">
+            <dt class="spec-label">LOCAL WEIGHTS</dt>
+            <dd class="spec-value">1.65 GB</dd>
+            <dd class="spec-sub">tsugi-1.5b-q8_0.gguf (SHA-256)</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
     <section class="chapter chapter--charcoal" id="chapter-01" data-chapter="[01] REPAIR" data-polarity="dark"></section>
     <section class="chapter chapter--dark" id="chapter-02" data-chapter="[02] SIMULATOR" data-polarity="dark"></section>
     <section class="chapter chapter--bone" id="chapter-03" data-chapter="[03] ARCHITECTURE" data-polarity="light"></section>

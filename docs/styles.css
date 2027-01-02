@@ -660,3 +660,303 @@ html[data-polarity="light"] .peripheral-chapter {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ==========================================================================
+   CHAPTER 00 — ATMOSPHERIC HERO MONOLITH
+   ========================================================================== */
+
+.hero {
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-top: calc(var(--rail-clearance) + 2.25rem);
+  padding-bottom: clamp(2.5rem, 5vw, 4.5rem);
+  overflow: hidden;
+  border-bottom: 1px solid var(--hairline-dark);
+}
+
+.hero-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.hero-watermark {
+  position: absolute;
+  right: clamp(-1rem, 4vw, 4rem);
+  top: clamp(3rem, 8vh, 6rem);
+  z-index: 0;
+  font-family: var(--font-kanji);
+  font-size: clamp(14rem, 32vw, 30rem);
+  line-height: 0.85;
+  color: rgba(244, 242, 236, 0.032);
+  user-select: none;
+  pointer-events: none;
+}
+
+.hero-inner {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: clamp(1.75rem, 3.6vw, 3rem);
+}
+
+.hero-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--hairline-dark);
+}
+
+.hero-meta-row .eyebrow {
+  margin-bottom: 0;
+}
+
+.hero-coord {
+  color: var(--ink-muted-light);
+}
+
+.hero-stage {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: clamp(1.5rem, 3vw, 2.5rem);
+  align-items: end;
+}
+
+.hero-title-col {
+  grid-column: 1 / span 7;
+}
+
+.hero-thesis-col {
+  grid-column: 8 / span 5;
+  display: flex;
+  flex-direction: column;
+  gap: 1.35rem;
+}
+
+.hero-title {
+  margin: 0;
+  font-size: clamp(3rem, 8.8vw, 8.25rem);
+  font-weight: 700;
+  line-height: 0.89;
+  letter-spacing: -0.048em;
+  text-transform: uppercase;
+}
+
+.line-mask {
+  display: block;
+  overflow: hidden;
+  padding-bottom: 0.06em;
+}
+
+.line-reveal {
+  display: block;
+  transform: translateY(108%);
+  animation: lineReveal 780ms var(--ease-architectural) forwards;
+}
+
+.line-mask:nth-child(2) .line-reveal {
+  animation-delay: 110ms;
+}
+
+.line-mask:nth-child(3) .line-reveal {
+  animation-delay: 220ms;
+}
+
+.line-reveal--gold {
+  color: var(--gold);
+}
+
+@keyframes lineReveal {
+  to {
+    transform: translateY(0);
+  }
+}
+
+.hero-thesis {
+  margin: 0;
+  font-size: clamp(0.95rem, 1.2vw, 1.0625rem);
+  line-height: 1.62;
+  color: var(--ink-muted-light);
+}
+
+.hero-thesis code {
+  color: var(--ink-light);
+  font-size: 0.9em;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.hero-quick-install {
+  border: 1px solid var(--hairline-dark-strong);
+  background: rgba(18, 18, 16, 0.94);
+}
+
+.quick-os-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--hairline-dark);
+}
+
+.quick-os-tab {
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding: 0.45rem 0.75rem;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--hairline-dark);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  letter-spacing: 0.08em;
+  color: var(--ink-muted-light);
+  cursor: pointer;
+}
+
+.quick-os-tab:last-child {
+  border-right: 0;
+}
+
+.quick-os-tab.is-active {
+  background: var(--graphite);
+  color: var(--gold);
+}
+
+.quick-cmd-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.quick-cmd-code {
+  padding: 0.75rem 0.9rem;
+  font-size: 0.76rem;
+  color: var(--ink-light);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.quick-cmd-copy {
+  min-height: 44px;
+  min-width: 68px;
+  padding: 0 0.9rem;
+  background: var(--charcoal);
+  border: 0;
+  border-left: 1px solid var(--hairline-dark);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--gold);
+  cursor: pointer;
+}
+
+.quick-cmd-copy:hover {
+  background: var(--gold);
+  color: var(--ink-dark);
+}
+
+/* 4-Cell Verified Spec Strip */
+.hero-spec-strip {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--hairline-dark-strong);
+  background: rgba(9, 9, 9, 0.92);
+}
+
+.spec-cell {
+  padding: 1rem 1.15rem;
+  border-right: 1px solid var(--hairline-dark);
+  min-width: 0;
+}
+
+.spec-cell:last-child {
+  border-right: 0;
+}
+
+.spec-label {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  letter-spacing: 0.1em;
+  color: var(--ink-muted-light);
+}
+
+.spec-value {
+  margin: 0.25rem 0 0.15rem;
+  font-size: clamp(1.5rem, 2.4vw, 2.1rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.spec-value--gold {
+  color: var(--gold);
+}
+
+.spec-sub {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted-light);
+}
+
+@media (max-width: 1024px) {
+  .hero-title-col {
+    grid-column: 1 / -1;
+  }
+
+  .hero-thesis-col {
+    grid-column: 1 / -1;
+  }
+
+  .hero-spec-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .spec-cell:nth-child(2) {
+    border-right: 0;
+  }
+
+  .spec-cell:nth-child(1),
+  .spec-cell:nth-child(2) {
+    border-bottom: 1px solid var(--hairline-dark);
+  }
+}
+
+@media (max-width: 520px) {
+  .hero-spec-strip {
+    grid-template-columns: 1fr;
+  }
+
+  .spec-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--hairline-dark);
+  }
+
+  .spec-cell:last-child {
+    border-bottom: 0;
+  }
+
+  .hero-actions .btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .line-reveal {
+    transform: none;
+    animation: none;
+  }
+}
