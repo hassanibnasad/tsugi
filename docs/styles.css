@@ -34,9 +34,9 @@
   --font-kanji: "Hiragino Mincho ProN", "Yu Mincho", "MS PMincho", Georgia, serif;
 
   /* Layout Rhythm */
-  --shell-max: 1380px;
-  --gutter: clamp(1.125rem, 3.2vw, 3rem);
-  --chrome-pad: clamp(0.75rem, 2vw, 1.5rem);
+  --shell-max: 1180px;
+  --gutter: clamp(1.125rem, 2.8vw, 2.5rem);
+  --chrome-pad: clamp(0.75rem, 1.8vw, 1.35rem);
   --rail-clearance: 5.5rem;
   --ease-architectural: cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -448,8 +448,43 @@ html[data-polarity="light"] .peripheral-chapter {
 /* Shared Chapter & Editorial Primitives */
 .chapter {
   position: relative;
-  padding: calc(var(--rail-clearance) + 1rem) 0 clamp(4rem, 7vw, 6.5rem);
+  padding: calc(var(--rail-clearance) + 1rem) 0 clamp(5rem, 8vw, 7rem);
   scroll-margin-top: var(--rail-clearance);
+}
+
+/* Custom Architectural Scrollbars for Overflow Containers */
+.quick-cmd-code,
+.sim-cmd-banner,
+.sim-code-block,
+.gbnf-code,
+.table-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(236, 208, 111, 0.38) rgba(27, 27, 24, 0.6);
+}
+
+.quick-cmd-code::-webkit-scrollbar,
+.sim-cmd-banner::-webkit-scrollbar,
+.sim-code-block::-webkit-scrollbar,
+.gbnf-code::-webkit-scrollbar,
+.table-scroll::-webkit-scrollbar {
+  height: 4px;
+  width: 4px;
+}
+
+.quick-cmd-code::-webkit-scrollbar-track,
+.sim-cmd-banner::-webkit-scrollbar-track,
+.sim-code-block::-webkit-scrollbar-track,
+.gbnf-code::-webkit-scrollbar-track,
+.table-scroll::-webkit-scrollbar-track {
+  background: rgba(27, 27, 24, 0.6);
+}
+
+.quick-cmd-code::-webkit-scrollbar-thumb,
+.sim-cmd-banner::-webkit-scrollbar-thumb,
+.sim-code-block::-webkit-scrollbar-thumb,
+.gbnf-code::-webkit-scrollbar-thumb,
+.table-scroll::-webkit-scrollbar-thumb {
+  background: rgba(236, 208, 111, 0.45);
 }
 
 .chapter--dark {
@@ -840,8 +875,8 @@ html[data-polarity="light"] .peripheral-chapter {
 }
 
 .quick-cmd-code {
-  padding: 0.75rem 0.9rem;
-  font-size: 0.76rem;
+  padding: 0.72rem 0.85rem;
+  font-size: 0.72rem;
   color: var(--ink-light);
   overflow-x: auto;
   white-space: nowrap;
