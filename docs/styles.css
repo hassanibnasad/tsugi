@@ -84,7 +84,7 @@ code, pre {
 
 .scroll-track {
   position: relative;
-  height: 820vh;
+  height: 1000vh;
   width: 100%;
   z-index: 1;
   pointer-events: none;
