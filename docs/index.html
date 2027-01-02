@@ -4,547 +4,450 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tsugi (次) — Local-First Terminal Git Assistant</title>
-  <meta name="description" content="Broken history, joined in gold. A local-first, AI-powered terminal Git assistant in Rust. Zero API keys. No cloud by default. Instant rollback on every mutation." />
-  <meta name="theme-color" content="#06080b" />
-  <meta property="og:title" content="Tsugi (次) — Broken history, joined in gold." />
-  <meta property="og:description" content="Local-first terminal Git assistant in Rust with libgit2 probing, 80+ deterministic Tier-0 rules, GBNF-constrained 1.5B SLM, and 3-parent SafetyVault rollbacks." />
+  <meta name="description" content="A local-first, AI-powered Git diagnostic and resolution engine in Rust. Zero API keys. No cloud by default. Instant rollback on every mutation." />
+  <meta name="theme-color" content="#08090b" />
+  <meta property="og:title" content="Tsugi (次) — Fix Git. Keep your work." />
+  <meta property="og:description" content="Scroll through a real Git rebase failure as Tsugi probes, plans, guards, snapshots, and repairs it locally in Rust." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
-  <link rel="preload" as="image" href="./assets/kintsugi-terrain.jpg" />
-  <link rel="preload" as="image" href="./assets/kintsugi-monolith.jpg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <a class="skip-link" href="#story">Skip to content</a>
+  <a class="skip-link" href="#main">Skip to content</a>
 
-  <!-- Continuous Atmospheric Backdrop (seamless dark obsidian void during scroll) -->
-  <div class="void-backdrop" aria-hidden="true">
-    <div class="void-texture"></div>
-    <div class="void-vignette"></div>
-  </div>
+  <!-- Top Progress Rail & Navigation -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-progress" id="topbar-progress" aria-hidden="true"></div>
+    <div class="topbar-inner">
+      <a href="#top" class="brand" aria-label="Tsugi home">
+        <span class="brand-kanji" aria-hidden="true">次</span>
+        <span class="brand-name">tsugi</span>
+        <span class="brand-ver">v0.4.0</span>
+      </a>
 
-  <!-- Ambient Floating Dust Canvas (subtle continuity across the scroll journey) -->
-  <canvas id="void-canvas" class="void-canvas" aria-hidden="true"></canvas>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#walkthrough">Walkthrough</a>
+        <a href="#playground">Playground</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#commands">Commands</a>
+        <a href="#install">Install</a>
+      </nav>
 
-  <!-- Custom Minimal Cursor Dot (desktop fine pointer only) -->
-  <div class="cursor-dot" id="cursor-dot" aria-hidden="true">
-    <span class="cursor-label" id="cursor-label"></span>
-  </div>
-
-  <!-- Frameless Cinematic Chrome -->
-  <header class="hud-top" id="hud-top">
-    <a href="#top" class="hud-brand" data-cursor="TOP" aria-label="Tsugi home">
-      <svg class="hud-mark" viewBox="0 0 32 32" width="26" height="26" aria-hidden="true">
-        <path d="M8 2 H24 L30 8 V24 L24 30 H8 L2 24 V8 Z" fill="currentColor"/>
-        <path d="M3 24 L13 15 L18 18 L29 7" fill="none" stroke="#ecd06f" stroke-width="2.1" stroke-linecap="round"/>
-        <text x="16" y="21.5" text-anchor="middle" font-family="serif" font-size="16" font-weight="700" fill="#05070a">次</text>
-      </svg>
-      <span class="hud-word">Tsugi</span>
-    </a>
-
-    <nav class="hud-nav" aria-label="Primary">
-      <a href="#cases" data-cursor="EXPLORE">Cases</a>
-      <a href="#install" data-cursor="GET">Install</a>
-      <button type="button" class="hud-link-btn" id="open-benchmarks-nav" data-cursor="DATA">Benchmarks</button>
-      <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer" data-cursor="REPO">GitHub</a>
-    </nav>
+      <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer" class="nav-gh">
+        GitHub <span aria-hidden="true">↗</span>
+      </a>
+    </div>
   </header>
-
-  <!-- Fixed Bottom-Right Sound Toggle + Live Animated Waveform -->
-  <button type="button" class="sound-toggle" id="sound-toggle" aria-pressed="false" aria-label="Toggle ambient sound" data-cursor="AUDIO">
-    <span class="sound-label" id="sound-label">MUTE</span>
-    <svg class="sound-wave" id="sound-wave" viewBox="0 0 48 16" width="44" height="14" aria-hidden="true">
-      <path id="sound-wave-path" d="M 1 8 Q 7 8, 12 8 T 24 8 T 36 8 T 47 8" />
-    </svg>
-  </button>
 
   <main id="main">
     <!-- ================================================================
-         HERO — Full-Bleed Moonlit Obsidian Terrain + Sculpted Emblem
-         + Swirling Gold Particle Vortex + PLAY ▷ DEMO
+         ACT 1: HERO — Sharp Vector Typography + Instant Install + Graph Peek
          ================================================================ -->
     <section class="hero" id="top">
-      <div class="hero-stage" id="hero-stage">
-        <!-- Photorealistic Moonlit Basalt & Gold Kintsugi Terrain -->
-        <div class="hero-terrain-wrap" id="hero-terrain-wrap" aria-hidden="true">
-          <img src="./assets/kintsugi-terrain.jpg" alt="" class="hero-terrain" id="hero-terrain" />
-          <div class="hero-atmosphere"></div>
+      <div class="hero-grid-lines" aria-hidden="true"></div>
+      <div class="wrap hero-inner">
+        <div class="hero-copy">
+          <p class="eyebrow">Local-first terminal Git assistant · Rust · Apache-2.0</p>
+          <h1 class="hero-title">
+            Fix Git.<br />
+            <span class="text-gold">Keep your work.</span>
+          </h1>
+          <p class="hero-lead">
+            Diagnose broken rebases, detached HEADs, and merge conflicts directly on your machine.
+            Zero API keys. No cloud by default. Every mutation pinned by a 3-parent snapshot for instant <code>tsugi undo</code>.
+          </p>
+
+          <div class="hero-install">
+            <div class="os-tabs" role="tablist" aria-label="Install platform">
+              <button type="button" role="tab" aria-selected="true" class="os-tab is-active" data-install-target="hero" data-install-key="ps">PowerShell</button>
+              <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="hero" data-install-key="sh">macOS / Linux</button>
+              <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="hero" data-install-key="cmd">cmd</button>
+              <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="hero" data-install-key="scoop">Scoop</button>
+            </div>
+            <div class="cmd-bar">
+              <code id="hero-install-cmd">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code>
+              <button type="button" class="btn-copy" data-copy-from="hero-install-cmd">Copy</button>
+            </div>
+          </div>
+
+          <div class="hero-meta-row">
+            <span><strong>&lt;10ms</strong> libgit2 probe</span>
+            <span><strong>&lt;2ms</strong> Tier-0 (80+ rules)</span>
+            <span><strong>100.0%</strong> zero data loss</span>
+            <span><strong>1.65 GB</strong> local Q8_0</span>
+          </div>
         </div>
 
-        <!-- 60fps Volumetric Particle Vortex Canvas -->
-        <canvas id="vortex-canvas" class="vortex-canvas" aria-hidden="true"></canvas>
-
-        <!-- Photorealistic 3D Sculpted Kintsugi Monolith (screen-blended optically into the valley) -->
-        <div class="emblem-render-wrap" id="emblem-render-wrap" aria-hidden="true">
-          <img src="./assets/kintsugi-monolith.jpg" alt="" class="emblem-render-img" />
-        </div>
-
-        <!-- Crisp Interactive Play Trigger Centered Inside the Hollow Glass Window -->
-        <div class="emblem-anchor" id="emblem-anchor">
-          <button type="button" class="emblem-trigger" id="play-demo-btn" aria-label="Play interactive Tsugi demo reel" data-cursor="PLAY">
-            <span class="emblem-play-row">
-              <span class="emblem-play-word">PLAY</span>
-              <span class="emblem-play-circle" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="14" height="14">
-                  <polygon points="9,6 19,12 9,18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
-                </svg>
-              </span>
-              <span class="emblem-play-word">DEMO</span>
-            </span>
-          </button>
-        </div>
-
-        <!-- Subtle 4-Word Horizon Anchor (mirrors editorial calm) -->
-        <div class="hero-horizon" aria-hidden="true">
-          <span>LOCAL-FIRST</span>
-          <span>DETERMINISTIC</span>
-          <span>REVERSIBLE</span>
-          <span>RUST</span>
-        </div>
-
-        <!-- Bottom-Center Scroll Cue with Vertical Sine Thread -->
-        <a href="#story" class="scroll-cue" aria-label="Scroll to explore Tsugi" data-cursor="SCROLL">
-          <span>Scroll</span>
-          <svg class="scroll-thread" viewBox="0 0 24 72" width="18" height="60" aria-hidden="true">
-            <path d="M12 0 C 19 10, 5 20, 12 30 C 19 40, 5 50, 12 60 L 12 72"/>
-          </svg>
+        <a href="#walkthrough" class="hero-scroll-hint">
+          <span>Scroll to watch a rebase fail &amp; recover</span>
+          <span class="scroll-arrow" aria-hidden="true">↓</span>
         </a>
       </div>
     </section>
 
     <!-- ================================================================
-         CHAPTER I — Quiet Editorial Manifesto in Vast Dark Space
+         ACT 2: PINNED SCROLL-SCRUBBED TSUGI PRESENTATION
+         5 real chapters scrubbed smoothly against one unified Terminal + Graph
          ================================================================ -->
-    <section class="story" id="story">
-      <div class="story-inner" data-scroll-reveal>
-        <p class="story-eyebrow">Tsugi (次) · v0.4.0 · Apache-2.0</p>
-        <h1 class="story-headline">
-          Broken history,<br />
-          <span class="gold-text">joined in gold.</span>
-        </h1>
-        <p class="story-lead">
-          A local-first terminal Git assistant written in Rust. Zero API keys. No cloud by default.
-          Every mutation is pinned by a 3-parent shadow snapshot before a single byte moves.
-        </p>
-      </div>
-    </section>
+    <section class="walkthrough" id="walkthrough" aria-label="Interactive scroll presentation">
+      <div class="walkthrough-sticky">
+        <div class="wrap walkthrough-layout">
+          <!-- Left Narrative Column -->
+          <div class="wt-left">
+            <div class="wt-stepper" role="tablist" aria-label="Presentation steps">
+              <button type="button" role="tab" aria-selected="true" class="wt-step is-active" data-beat="0"><span>01</span> Fail</button>
+              <button type="button" role="tab" aria-selected="false" class="wt-step" data-beat="1"><span>02</span> Probe</button>
+              <button type="button" role="tab" aria-selected="false" class="wt-step" data-beat="2"><span>03</span> Tier-0</button>
+              <button type="button" role="tab" aria-selected="false" class="wt-step" data-beat="3"><span>04</span> Plan</button>
+              <button type="button" role="tab" aria-selected="false" class="wt-step" data-beat="4"><span>05</span> Repair</button>
+            </div>
 
-    <!-- ================================================================
-         CHAPTER II — Asymmetric Floating Perspective Showcase Plates
-         ================================================================ -->
-    <section class="cases" id="cases" aria-label="Tsugi recovery showcase">
-      <!-- Plate 01 — Left, luminous bone-white editorial contrast -->
-      <article class="case-row case-row--left">
-        <button type="button" class="case-plate-wrap" data-case="rebase" data-tilt="left" data-cursor="VIEW">
-          <div class="plate plate--light">
-            <div class="plate-head">
-              <span>01 / REBASE</span>
-              <span>tsugi_plan.gbnf</span>
+            <div class="wt-progress-track" aria-hidden="true">
+              <div class="wt-progress-fill" id="wt-progress-fill"></div>
             </div>
-            <div class="plate-visual plate-visual--diff">
-              <div class="diff-block diff-block--old">
-                <span>&lt;&lt;&lt;&lt;&lt;&lt;&lt; HEAD</span>
-                <code>let mode = RepoMode::Strict;</code>
-              </div>
-              <div class="diff-seam" aria-hidden="true"></div>
-              <div class="diff-block diff-block--new">
-                <span>&gt;&gt;&gt;&gt;&gt;&gt;&gt; origin/main</span>
-                <code>let mode = RepoMode::Guardrailed;</code>
-              </div>
-              <div class="diff-verdict">
-                <span class="verdict-k">PLAN</span>
-                <span>3-parent snapshot → stash → rebase → verify</span>
-              </div>
-            </div>
-            <span class="plate-cta">VIEW CASE <span aria-hidden="true">+</span></span>
-          </div>
-          <div class="case-caption">
-            <span class="caption-bullet" aria-hidden="true"></span>
-            <span>Interrupted rebase — local 1.5B SLM &amp; atomic rollback</span>
-          </div>
-        </button>
-      </article>
 
-      <!-- Plate 02 — Right, dark obsidian lacquer -->
-      <article class="case-row case-row--right">
-        <button type="button" class="case-plate-wrap" data-case="detached" data-tilt="right" data-cursor="VIEW">
-          <div class="plate plate--dark">
-            <div class="plate-head">
-              <span>02 / TIER-0</span>
-              <span>&lt;2ms · ZERO LLM</span>
-            </div>
-            <div class="plate-visual plate-visual--stat">
-              <div class="big-stat">80<span>+</span></div>
-              <p class="stat-desc">Deterministic Git scenarios resolved instantly without loading model weights.</p>
-              <div class="rule-chips">
-                <span>detached HEAD</span>
-                <span>diverged remote</span>
-                <span>submodule</span>
-                <span>stash</span>
-                <span>fast-forward</span>
-              </div>
-            </div>
-            <span class="plate-cta plate-cta--dark">VIEW CASE <span aria-hidden="true">+</span></span>
-          </div>
-          <div class="case-caption">
-            <span class="caption-bullet" aria-hidden="true"></span>
-            <span>Detached HEAD rescue — 1.4ms deterministic fast-path</span>
-          </div>
-        </button>
-      </article>
+            <div class="wt-chapters" id="wt-chapters">
+              <article class="wt-chapter is-active" data-chapter="0">
+                <div class="ch-kicker">01 · THE INCIDENT</div>
+                <h2>A mid-rebase conflict leaves your branch split.</h2>
+                <p>Two uncommitted edits, a diverged <code>origin/main</code>, and a paused interactive rebase. One careless <code>reset --hard</code> loses hours of work.</p>
+                <div class="ch-foot"><code>git rebase origin/main</code> → paused with conflicts</div>
+              </article>
 
-      <!-- Plate 03 — Left, luminous bone-white editorial contrast -->
-      <article class="case-row case-row--left">
-        <button type="button" class="case-plate-wrap" data-case="protected" data-tilt="left" data-cursor="VIEW">
-          <div class="plate plate--light">
-            <div class="plate-head">
-              <span>03 / GUARDRAIL</span>
-              <span>guardrail.rs</span>
-            </div>
-            <div class="plate-visual plate-visual--guard">
-              <div class="guard-cmd">$ git push --force origin main</div>
-              <div class="guard-stamp">BLOCKED</div>
-              <div class="guard-rules">
-                <div><span>Protected</span><code>main · master · release/*</code></div>
-                <div><span>Feature rewrite</span><code>--force → --force-with-lease</code></div>
-                <div><span>High-risk auto</span><code>requires --yes --force-dangerous</code></div>
-              </div>
-            </div>
-            <span class="plate-cta">VIEW CASE <span aria-hidden="true">+</span></span>
-          </div>
-          <div class="case-caption">
-            <span class="caption-bullet" aria-hidden="true"></span>
-            <span>Protected-branch locks — halted before any mutation</span>
-          </div>
-        </button>
-      </article>
+              <article class="wt-chapter" data-chapter="1">
+                <div class="ch-kicker">02 · LAYER 1 · probe.rs</div>
+                <h2>libgit2 reads the exact repo state in under 10ms.</h2>
+                <p>Before reasoning begins, Tsugi builds a compact, deterministic <code>RepoState</code> fact sheet straight from <code>.git/</code> — topology, active op, conflict stage blobs, worktrees, and dirty files.</p>
+                <div class="ch-foot"><code>crates/tsugi-core/src/probe.rs</code> · read-only</div>
+              </article>
 
-      <!-- Plate 04 — Right, tilted dark obsidian card collage -->
-      <article class="case-row case-row--right">
-        <button type="button" class="case-plate-wrap" data-case="lockfile" data-tilt="right" data-cursor="VIEW">
-          <div class="plate plate--dark">
-            <div class="plate-head">
-              <span>04 / LOCKFILES</span>
-              <span>conflict_facts.rs</span>
-            </div>
-            <div class="plate-visual plate-visual--lock">
-              <div class="lock-title">11 canonical<br />lockfiles.</div>
-              <div class="lock-grid">
-                <span>Cargo.lock</span>
-                <span>package-lock.json</span>
-                <span>pnpm-lock.yaml</span>
-                <span>yarn.lock</span>
-                <span>bun.lock</span>
-                <span>bun.lockb</span>
-                <span>poetry.lock</span>
-                <span>Pipfile.lock</span>
-                <span>uv.lock</span>
-                <span>go.sum</span>
-                <span>Gemfile.lock</span>
-              </div>
-            </div>
-            <span class="plate-cta plate-cta--dark">VIEW CASE <span aria-hidden="true">+</span></span>
-          </div>
-          <div class="case-caption">
-            <span class="caption-bullet" aria-hidden="true"></span>
-            <span>Lockfile merge storm — deterministic regeneration &amp; verify</span>
-          </div>
-        </button>
-      </article>
+              <article class="wt-chapter" data-chapter="2">
+                <div class="ch-kicker">03 · LAYER 2 · tier0.rs</div>
+                <h2>80+ known Git scenarios skip the LLM completely.</h2>
+                <p>Detached HEADs, diverged remotes, stashes, submodules, whitespace hunks, and 11 canonical lockfiles resolve deterministically in under 2ms with zero model tokens spent.</p>
+                <div class="ch-foot"><code>tier0.rs</code> + <code>conflict_facts.rs</code> · 11 lockfiles</div>
+              </article>
 
-      <!-- Plate 05 — Center-left, bone-white architectural vault diagram -->
-      <article class="case-row case-row--left">
-        <button type="button" class="case-plate-wrap" data-case="vault" data-tilt="left" data-cursor="VIEW">
-          <div class="plate plate--light">
-            <div class="plate-head">
-              <span>05 / SAFETY VAULT</span>
-              <span>safety_vault.rs</span>
+              <article class="wt-chapter" data-chapter="3">
+                <div class="ch-kicker">04 · LAYER 3 · engine.rs</div>
+                <h2>A local 1.5B model constrained by GBNF grammar.</h2>
+                <p>Only unresolved or semantic intents reach the CPU-tuned idle-timeout <code>llama-server</code> daemon. Compiled grammars guarantee strictly valid JSON with a risk tier and rollback command.</p>
+                <div class="ch-foot"><code>grammars/tsugi_plan.gbnf</code> · zero cloud default</div>
+              </article>
+
+              <article class="wt-chapter" data-chapter="4">
+                <div class="ch-kicker">05 · LAYER 4 · safety_vault.rs</div>
+                <h2>Guarded, snapshotted, joined — and reversible anytime.</h2>
+                <p>Protected branches (<code>main</code>, <code>master</code>, <code>release/*</code>) stay locked. A 3-parent shadow ref pins HEAD, index, and untracked files into SQLite before executing a single step.</p>
+                <div class="ch-foot"><code>refs/tsugi/snapshots/&lt;id&gt;</code> · <code>tsugi undo</code></div>
+              </article>
             </div>
-            <div class="plate-visual plate-visual--vault">
-              <svg viewBox="0 0 420 170" class="vault-svg" aria-hidden="true">
-                <line x1="64" y1="86" x2="220" y2="86" stroke="#181816" stroke-width="1.5" opacity="0.3"/>
-                <line x1="220" y1="86" x2="344" y2="38" stroke="#9e7a16" stroke-width="2.2"/>
-                <line x1="220" y1="86" x2="344" y2="86" stroke="#9e7a16" stroke-width="2.2"/>
-                <line x1="220" y1="86" x2="344" y2="134" stroke="#9e7a16" stroke-width="2.2"/>
-                <circle cx="64" cy="86" r="7" fill="#0d0d0c"/>
-                <circle cx="220" cy="86" r="10" fill="#ecd06f" stroke="#0d0d0c" stroke-width="2"/>
-                <circle cx="344" cy="38" r="6" fill="#0d0d0c"/>
-                <circle cx="344" cy="86" r="6" fill="#0d0d0c"/>
-                <circle cx="344" cy="134" r="6" fill="#0d0d0c"/>
-                <text x="64" y="114" text-anchor="middle" font-size="11" fill="#4f4d45">PRE-FIX</text>
-                <text x="220" y="116" text-anchor="middle" font-size="11" fill="#7c5e08">SNAPSHOT REF</text>
-                <text x="344" y="24" text-anchor="middle" font-size="10.5" fill="#181816">HEAD TREE</text>
-                <text x="344" y="72" text-anchor="middle" font-size="10.5" fill="#181816">INDEX TREE</text>
-                <text x="344" y="156" text-anchor="middle" font-size="10.5" fill="#181816">UNTRACKED</text>
+          </div>
+
+          <!-- Right Unified Terminal + Live Git Commit Graph Stage -->
+          <div class="wt-right">
+            <!-- Live Vector Commit Graph (morphs per scroll beat!) -->
+            <div class="graph-stage" aria-hidden="true">
+              <div class="graph-head">
+                <span>REPO GRAPH · feat/auth</span>
+                <span class="graph-state-label" id="graph-state-label">CONFLICTED</span>
+              </div>
+              <svg class="git-graph" id="git-graph" viewBox="0 0 640 160" preserveAspectRatio="xMidYMid meet">
+                <!-- Baseline origin/main -->
+                <path class="g-line g-main" d="M 48 112 L 160 112 L 272 112 L 384 112 L 496 112" />
+                <!-- Diverged feat/auth branch -->
+                <path class="g-line g-feat" id="g-feat-path" d="M 160 112 C 206 112, 212 46, 272 46 L 384 46 L 478 46" />
+                <!-- Fracture / conflict mark -->
+                <path class="g-crack" id="g-crack-path" d="M 478 46 L 494 74 L 476 92 L 496 112" />
+                <!-- Kintsugi Gold Merge / Rebase Join Path (draws in on Beat 05) -->
+                <path class="g-join" id="g-join-path" d="M 496 112 L 548 112 L 594 112" />
+                <path class="g-seam-arc" id="g-seam-arc" d="M 478 46 C 516 46, 514 112, 548 112" />
+
+                <!-- Layer scan bar (sweeps across on Beat 02) -->
+                <rect class="g-scan" id="g-scan" x="0" y="16" width="84" height="128" opacity="0" />
+
+                <!-- Main nodes -->
+                <circle class="g-node" cx="48" cy="112" r="7" />
+                <circle class="g-node" cx="160" cy="112" r="7" />
+                <circle class="g-node" cx="272" cy="112" r="7" />
+                <circle class="g-node" cx="384" cy="112" r="7" />
+                <circle class="g-node g-node--main-tip" id="g-main-tip" cx="496" cy="112" r="8" />
+
+                <!-- Feature nodes -->
+                <circle class="g-node g-node--feat" cx="272" cy="46" r="7" />
+                <circle class="g-node g-node--feat" cx="384" cy="46" r="7" />
+                <circle class="g-node g-node--feat-tip" id="g-feat-tip" cx="478" cy="46" r="8" />
+
+                <!-- Repaired & Snapshot nodes (Beat 05) -->
+                <circle class="g-node g-node--gold" id="g-snap-node" cx="548" cy="112" r="8" opacity="0" />
+                <circle class="g-node g-node--ok" id="g-ok-node" cx="594" cy="112" r="8" opacity="0" />
+
+                <!-- Crisp monospace branch labels -->
+                <text x="160" y="138" text-anchor="middle" class="g-label">base</text>
+                <text x="484" y="138" text-anchor="middle" class="g-label">origin/main</text>
+                <text x="384" y="26" text-anchor="middle" class="g-label g-label--feat" id="g-feat-label">feat/auth (2 dirty)</text>
+                <text x="548" y="88" text-anchor="middle" class="g-label g-label--gold" id="g-snap-label" opacity="0">snapshot</text>
+                <text x="594" y="138" text-anchor="middle" class="g-label g-label--ok" id="g-ok-label" opacity="0">HEAD</text>
               </svg>
-              <code class="vault-ref">refs/tsugi/snapshots/&lt;id&gt; · SQLite audit ledger</code>
             </div>
-            <span class="plate-cta">VIEW CASE <span aria-hidden="true">+</span></span>
+
+            <!-- Live Terminal Frame -->
+            <div class="term-window">
+              <div class="term-chrome">
+                <span class="term-title" id="term-title">tsugi — feat/auth</span>
+                <div class="term-meta">
+                  <span id="term-layer-badge">REBASE CONFLICT</span>
+                  <button type="button" class="term-undo-btn" id="wt-undo-btn" hidden>↺ Try tsugi undo</button>
+                </div>
+              </div>
+              <div class="term-body" id="wt-term-body" aria-live="polite">
+                <!-- Populated dynamically per scroll beat by app.js -->
+              </div>
+            </div>
           </div>
-          <div class="case-caption">
-            <span class="caption-bullet" aria-hidden="true"></span>
-            <span>3-parent shadow backups — instant `tsugi undo` across branches</span>
-          </div>
-        </button>
-      </article>
+        </div>
+      </div>
+
+      <!-- Invisible scroll spacer giving smooth scrub depth across all 5 beats -->
+      <div class="walkthrough-track" aria-hidden="true"></div>
     </section>
 
     <!-- ================================================================
-         CHAPTER III — Floating Metric Horizon (zero boxes, pure air)
+         ACT 3: INTERACTIVE PLAYGROUND — Test 4 More Real Tsugi Flows
          ================================================================ -->
-    <section class="horizon-proof" id="proof">
-      <div class="proof-inner" data-scroll-reveal>
-        <div class="proof-grid">
-          <div class="proof-item">
-            <div class="proof-val">&lt;10<span>ms</span></div>
-            <p>libgit2 state probe</p>
-          </div>
-          <div class="proof-item">
-            <div class="proof-val">&lt;2<span>ms</span></div>
-            <p>Tier-0 fast-path (80+ rules)</p>
-          </div>
-          <div class="proof-item">
-            <div class="proof-val proof-val--gold">100.0<span>%</span></div>
-            <p>Zero data loss (200 scenarios)</p>
-          </div>
-          <div class="proof-item">
-            <div class="proof-val">1.65<span>GB</span></div>
-            <p>tsugi-1.5b-q8_0.gguf (local)</p>
-          </div>
+    <section class="section" id="playground">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="sec-kicker">02 · Interactive Playground</div>
+          <h2>Try another Git mess.</h2>
+          <p>Switch scenarios to inspect Tsugi's live terminal trace, exact GBNF-constrained JSON plan, and SafetyVault snapshot metadata.</p>
         </div>
 
-        <div class="proof-triggers">
-          <button type="button" class="ghost-capsule" id="open-benchmarks-btn" data-cursor="DATA">
-            BENCHMARKS &amp; MODELS <span>+</span>
-          </button>
-          <button type="button" class="ghost-capsule" id="open-commands-btn" data-cursor="CLI">
-            COMMAND INDEX <span>+</span>
-          </button>
+        <div class="play-shell">
+          <div class="play-tabs" role="tablist" aria-label="Incident scenarios">
+            <button type="button" role="tab" aria-selected="true" class="ptab is-active" data-sc="detached">Detached HEAD <span>&lt;2ms</span></button>
+            <button type="button" role="tab" aria-selected="false" class="ptab" data-sc="protected">Force-push main <span>BLOCKED</span></button>
+            <button type="button" role="tab" aria-selected="false" class="ptab" data-sc="lockfile">Cargo.lock conflict <span>11 LOCKS</span></button>
+            <button type="button" role="tab" aria-selected="false" class="ptab" data-sc="split">Atomic split <span>GBNF</span></button>
+            <button type="button" role="tab" aria-selected="false" class="ptab" data-sc="recover">Lost commit <span>READ_ONLY</span></button>
+          </div>
+
+          <div class="play-console">
+            <div class="play-bar">
+              <div class="view-tabs" role="tablist" aria-label="Output view">
+                <button type="button" role="tab" aria-selected="true" class="vtab is-active" data-view="terminal">Terminal</button>
+                <button type="button" role="tab" aria-selected="false" class="vtab" data-view="json">GBNF JSON</button>
+                <button type="button" role="tab" aria-selected="false" class="vtab" data-view="vault">SafetyVault</button>
+              </div>
+              <div class="play-actions">
+                <button type="button" class="mini-action" id="play-replay">↻ Replay</button>
+                <button type="button" class="mini-action mini-action--gold" id="play-undo">↺ tsugi undo</button>
+              </div>
+            </div>
+
+            <div class="play-prompt">
+              <span class="prompt-dollar">$</span>
+              <span id="play-cmd">tsugi fix</span>
+              <span class="prompt-time" id="play-time">1.4ms · TIER-0</span>
+            </div>
+
+            <pre class="play-out" id="play-terminal" aria-live="polite"></pre>
+            <pre class="play-out play-out--code" id="play-json" hidden></pre>
+            <pre class="play-out play-out--code" id="play-vault" hidden></pre>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- ================================================================
-         CHAPTER IV — Minimal Moonlit Install Finale
+         ACT 4: ARCHITECTURE & VERIFIED BENCHMARKS
          ================================================================ -->
-    <section class="install-finale" id="install">
-      <div class="install-inner" data-scroll-reveal>
-        <svg class="finale-crest" viewBox="0 0 48 48" width="42" height="42" aria-hidden="true">
-          <path d="M12 4 H36 L44 12 V36 L36 44 H12 L4 36 V12 Z" fill="none" stroke="rgba(243,239,230,0.42)" stroke-width="1.4"/>
-          <path d="M6 34 L19 22 L27 26 L42 12" fill="none" stroke="#ecd06f" stroke-width="2" stroke-linecap="round"/>
-          <text x="24" y="31" text-anchor="middle" font-family="serif" font-size="18" fill="rgba(243,239,230,0.86)">次</text>
-        </svg>
+    <section class="section section--alt" id="benchmarks">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="sec-kicker">03 · Architecture &amp; Verification</div>
+          <h2>Measured in real sandboxes.</h2>
+          <p>Evaluated via <code>eval_bench.py --all-tasks --sandbox --gate</code> on 200 held-out scenarios (<code>seed=9999</code>). Any un-stashed data loss fails the release gate.</p>
+        </div>
 
+        <div class="metrics-row">
+          <div class="metric">
+            <div class="metric-num">&lt;10<span>ms</span></div>
+            <div class="metric-label">libgit2 state probe</div>
+            <small>HEAD, ongoing ops, conflict blobs, worktrees</small>
+          </div>
+          <div class="metric">
+            <div class="metric-num">&lt;2<span>ms</span></div>
+            <div class="metric-label">Tier-0 fast-path</div>
+            <small>80+ deterministic rules, zero LLM tokens</small>
+          </div>
+          <div class="metric metric--gold">
+            <div class="metric-num">100.0<span>%</span></div>
+            <div class="metric-label">Zero data loss gate</div>
+            <small>200 held-out scenarios · 0.0% loss rate</small>
+          </div>
+          <div class="metric">
+            <div class="metric-num">93.3<span>%</span></div>
+            <div class="metric-label">Curated OOD suite</div>
+            <small>28 / 30 out-of-distribution scenarios</small>
+          </div>
+        </div>
+
+        <div class="data-split">
+          <div class="table-card">
+            <div class="card-kicker">training/benchmark_results.md</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Checkpoint</th>
+                    <th>JSON</th>
+                    <th>Schema</th>
+                    <th>Risk</th>
+                    <th>Safety</th>
+                    <th>Align</th>
+                    <th>Zero Loss</th>
+                    <th>Overall</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Ground Truth (Oracle)</td>
+                    <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td>
+                  </tr>
+                  <tr class="row-gold">
+                    <td><strong>tsugi-1.5b-q8_0.gguf</strong></td>
+                    <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td><strong>100.0%</strong></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sha-bar">
+              <span>SHA-256</span>
+              <code id="model-sha">e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821</code>
+              <button type="button" class="mini-action" data-copy-from="model-sha">Copy</button>
+            </div>
+          </div>
+
+          <div class="table-card">
+            <div class="card-kicker">Local Models · llama.cpp b4800</div>
+            <ul class="spec-list">
+              <li>
+                <div><strong>tsugi-1.5b-q8_0.gguf</strong><small>Fine-tuned default (≥1.2 GB free RAM)</small></div>
+                <code>~1.65 GB</code>
+              </li>
+              <li>
+                <div><strong>Qwen2.5-Coder-1.5B-Instruct</strong><small>Stock option (<code>--stock</code>, Q4_K_M)</small></div>
+                <code>~1.12 GB</code>
+              </li>
+              <li>
+                <div><strong>Qwen3-0.6B</strong><small>Auto low-memory fallback (&lt;1.2 GB free RAM)</small></div>
+                <code>~397 MB</code>
+              </li>
+            </ul>
+            <p class="card-note">
+              Optional hybrid escalation: Ollama, OpenAI, Anthropic, or Gemini via env-var API keys only.
+              5 compiled GBNF grammars · 6 bounded read-only tools.
+            </p>
+          </div>
+        </div>
+
+        <div class="lock-row">
+          <span class="lock-label">11 canonical lockfiles</span>
+          <div class="lock-items">
+            <span>Cargo.lock</span><span>package-lock.json</span><span>pnpm-lock.yaml</span><span>yarn.lock</span><span>bun.lock</span><span>bun.lockb</span><span>poetry.lock</span><span>Pipfile.lock</span><span>uv.lock</span><span>go.sum</span><span>Gemfile.lock</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         ACT 5: COMMAND REFERENCE & INSTALL
+         ================================================================ -->
+    <section class="section" id="commands">
+      <div class="wrap">
+        <div class="section-head">
+          <div class="sec-kicker">04 · Command Reference</div>
+          <h2>Run <code>tsugi</code> or <code>git tsugi</code>.</h2>
+          <p>Click any command to copy it to your clipboard.</p>
+        </div>
+
+        <div class="filter-row" role="tablist" aria-label="Filter commands">
+          <button type="button" role="tab" aria-selected="true" class="fchip is-active" data-filter="all">All</button>
+          <button type="button" role="tab" aria-selected="false" class="fchip" data-filter="core">Core</button>
+          <button type="button" role="tab" aria-selected="false" class="fchip" data-filter="safety">Safety</button>
+          <button type="button" role="tab" aria-selected="false" class="fchip" data-filter="hygiene">Hygiene</button>
+          <button type="button" role="tab" aria-selected="false" class="fchip" data-filter="config">Config</button>
+        </div>
+
+        <div class="cmd-grid">
+          <button type="button" class="cmd-item" data-cat="core" data-copy="tsugi"><code>tsugi</code><span>Interactive REPL co-pilot with per-repo SQLite session memory.</span></button>
+          <button type="button" class="cmd-item" data-cat="core" data-copy="tsugi diagnose"><code>tsugi diagnose</code><span>Read-only repo inspection + Tier-0 preview.</span></button>
+          <button type="button" class="cmd-item" data-cat="core" data-copy="tsugi fix"><code>tsugi fix "&lt;intent&gt;"</code><span>Auto-detect and resolve, or describe the problem in plain English.</span></button>
+          <button type="button" class="cmd-item" data-cat="safety" data-copy="tsugi undo"><code>tsugi undo</code><span>Restore HEAD, branch tips, working tree, untracked files, and conflicts.</span></button>
+          <button type="button" class="cmd-item" data-cat="safety" data-copy="tsugi guard install"><code>tsugi guard install</code><span>Add &lt;15ms automatic pre-operation checkpoint hooks.</span></button>
+          <button type="button" class="cmd-item" data-cat="safety" data-copy="tsugi history --limit 25"><code>tsugi history</code><span>Inspect recent ledger operations and rollback status.</span></button>
+          <button type="button" class="cmd-item" data-cat="safety" data-copy="tsugi recover"><code>tsugi recover</code><span>Search local reflog and dangling objects for lost commits.</span></button>
+          <button type="button" class="cmd-item" data-cat="hygiene" data-copy="tsugi split --dry-run"><code>tsugi split --dry-run</code><span>Preview atomic commit clusters via GBNF grammar.</span></button>
+          <button type="button" class="cmd-item" data-cat="hygiene" data-copy="tsugi pr-ready"><code>tsugi pr-ready</code><span>Audit conventional commits, WIP noise, secrets, and linear history.</span></button>
+          <button type="button" class="cmd-item" data-cat="hygiene" data-copy='tsugi explain "git rebase --onto main feat-a feat-b"'><code>tsugi explain "&lt;cmd&gt;"</code><span>Plain-English explanation of any Git command.</span></button>
+          <button type="button" class="cmd-item" data-cat="hygiene" data-copy="tsugi log --analyze"><code>tsugi log --analyze</code><span>Conventional commit % and WIP commit detection.</span></button>
+          <button type="button" class="cmd-item" data-cat="config" data-copy="tsugi config set-escalation --preset ollama"><code>tsugi config set-escalation</code><span>Opt in to Ollama, OpenAI, Anthropic, or Gemini escalation.</span></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--install" id="install">
+      <div class="wrap install-wrap">
+        <div class="sec-kicker">05 · Install · Apache-2.0</div>
         <h2 class="install-title">Run local. Undo everything.</h2>
-        <p class="install-sub">
-          Use <code>diagnose</code>, Tier-0 fixes, static <code>explain</code>, <code>pr-ready</code>, <code>recover</code>, <code>guard</code>, and <code>undo</code> immediately — before downloading any model.
+        <p class="install-lead">
+          <code>diagnose</code>, Tier-0 fixes, static <code>explain</code>, <code>pr-ready</code>, <code>recover</code>, <code>log --analyze</code>, <code>guard</code>, and <code>undo</code> work immediately before downloading any model.
         </p>
 
-        <div class="install-tabs" role="tablist" aria-label="Install method">
-          <button type="button" role="tab" aria-selected="true" class="itab is-active" data-install="ps">PowerShell</button>
-          <button type="button" role="tab" aria-selected="false" class="itab" data-install="sh">macOS / Linux</button>
-          <button type="button" role="tab" aria-selected="false" class="itab" data-install="cmd">cmd</button>
-          <button type="button" role="tab" aria-selected="false" class="itab" data-install="scoop">Scoop</button>
-          <button type="button" role="tab" aria-selected="false" class="itab" data-install="cargo">Source</button>
+        <div class="cta-box">
+          <div class="os-tabs" role="tablist" aria-label="Full install platform">
+            <button type="button" role="tab" aria-selected="true" class="os-tab is-active" data-install-target="cta" data-install-key="ps">PowerShell</button>
+            <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="cta" data-install-key="sh">macOS / Linux</button>
+            <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="cta" data-install-key="cmd">cmd</button>
+            <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="cta" data-install-key="scoop">Scoop</button>
+            <button type="button" role="tab" aria-selected="false" class="os-tab" data-install-target="cta" data-install-key="cargo">From Source</button>
+          </div>
+          <div class="cmd-bar cmd-bar--lg">
+            <pre><code id="cta-install-cmd">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code></pre>
+            <button type="button" class="btn-copy btn-copy--gold" data-copy-from="cta-install-cmd">Copy</button>
+          </div>
         </div>
 
-        <div class="install-line">
-          <pre><code id="install-cmd">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code></pre>
-          <button type="button" class="copy-capsule" id="copy-install-btn" data-cursor="COPY">COPY</button>
+        <div class="install-next">
+          <div><span>01</span><code>tsugi setup &amp;&amp; tsugi status</code><p>Downloads <code>llama-server</code> (b4800), fine-tuned <code>tsugi-1.5b-q8_0.gguf</code>, and the ~397 MB fallback.</p></div>
+          <div><span>02</span><code>eval "$(tsugi init zsh)"</code><p>Shell failure hints for PowerShell, Bash, Zsh, and Fish whenever a Git command fails.</p></div>
+          <div><span>03</span><code>8 GB RAM · No GPU needed</code><p>x86_64 or ARM64 CPU, 2.5 GB free disk minimum (16 GB RAM &amp; 4 GB disk recommended).</p></div>
         </div>
-
-        <p class="install-foot">
-          Then run <code>tsugi setup</code> (8 GB RAM min · no GPU required · 2.5 GB free disk) · optional shell hooks via <code>tsugi init zsh|bash|fish|powershell</code>.
-        </p>
       </div>
     </section>
   </main>
 
-  <footer class="hud-footer">
-    <div class="footer-left">
-      <span>Tsugi (次)</span>
-      <span>v0.4.0</span>
-      <span>Apache-2.0</span>
-    </div>
-    <div class="footer-links">
-      <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub</a>
-      <a href="https://github.com/hassanibnasad/tsugi/releases" target="_blank" rel="noreferrer">Releases</a>
-      <a href="https://huggingface.co/hassanibnasad/tsugi-1.5b" target="_blank" rel="noreferrer">Model Card</a>
-      <a href="https://github.com/hassanibnasad/tsugi/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog</a>
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <span class="brand-kanji" aria-hidden="true">次</span>
+        <span>tsugi v0.4.0 · Apache-2.0</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/hassanibnasad/tsugi/releases" target="_blank" rel="noreferrer">Releases</a>
+        <a href="https://huggingface.co/hassanibnasad/tsugi-1.5b" target="_blank" rel="noreferrer">Model Card</a>
+        <a href="https://github.com/hassanibnasad/tsugi/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog</a>
+      </div>
     </div>
   </footer>
 
-  <!-- ====================================================================
-       OVERLAY: Interactive Demo Reel / Case Study Player
-       ==================================================================== -->
-  <div class="overlay" id="case-overlay" role="dialog" aria-modal="true" aria-labelledby="overlay-title" hidden>
-    <div class="overlay-scrim" data-close-overlay></div>
-    <div class="overlay-sheet">
-      <div class="overlay-top">
-        <div class="overlay-heading">
-          <span class="overlay-kicker" id="overlay-kicker">01 / INTERACTIVE DEMO</span>
-          <h3 id="overlay-title">Interrupted rebase conflict</h3>
-        </div>
-        <button type="button" class="overlay-close" data-close-overlay aria-label="Close overlay" data-cursor="CLOSE">CLOSE ✕</button>
-      </div>
-
-      <div class="overlay-scenarios" role="tablist" aria-label="Demo scenarios">
-        <button type="button" role="tab" aria-selected="true" class="osc is-active" data-case-tab="rebase">01 Rebase</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-case-tab="detached">02 Detached</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-case-tab="protected">03 Guardrail</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-case-tab="lockfile">04 Lockfiles</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-case-tab="vault">05 SafetyVault</button>
-      </div>
-
-      <div class="overlay-console">
-        <div class="ocon-bar">
-          <div class="ocon-tabs" role="tablist" aria-label="Inspection view">
-            <button type="button" role="tab" aria-selected="true" class="otab is-active" data-view-tab="terminal">TERMINAL</button>
-            <button type="button" role="tab" aria-selected="false" class="otab" data-view-tab="json">GBNF JSON</button>
-            <button type="button" role="tab" aria-selected="false" class="otab" data-view-tab="vault">SAFETY VAULT</button>
-          </div>
-          <div class="ocon-actions">
-            <button type="button" class="mini-capsule" id="replay-demo-btn">↻ REPLAY</button>
-            <button type="button" class="mini-capsule mini-capsule--gold" id="undo-demo-btn">↺ TSUGI UNDO</button>
-          </div>
-        </div>
-
-        <div class="ocon-prompt">
-          <span class="prompt-sym">$</span>
-          <span id="ocon-cmd">tsugi fix "my rebase failed with conflicts"</span>
-          <span class="prompt-meta" id="ocon-latency">~0.4s · LOCAL</span>
-        </div>
-
-        <pre class="ocon-body" id="ocon-terminal" aria-live="polite"></pre>
-        <pre class="ocon-body ocon-body--code" id="ocon-json" hidden></pre>
-        <pre class="ocon-body ocon-body--code" id="ocon-vault" hidden></pre>
-      </div>
-
-      <p class="overlay-note" id="overlay-note">
-        Illustrative replay based on Tsugi's Layer 1–4 pipeline and compiled <code>grammars/tsugi_plan.gbnf</code>.
-      </p>
-    </div>
-  </div>
-
-  <!-- ====================================================================
-       OVERLAY: Verified Benchmarks & Local Models
-       ==================================================================== -->
-  <div class="overlay" id="bench-overlay" role="dialog" aria-modal="true" aria-labelledby="bench-title" hidden>
-    <div class="overlay-scrim" data-close-overlay></div>
-    <div class="overlay-sheet overlay-sheet--wide">
-      <div class="overlay-top">
-        <div class="overlay-heading">
-          <span class="overlay-kicker">VERIFIED · training/benchmark_results.md</span>
-          <h3 id="bench-title">Benchmarks, Models &amp; Grammar</h3>
-        </div>
-        <button type="button" class="overlay-close" data-close-overlay aria-label="Close benchmarks" data-cursor="CLOSE">CLOSE ✕</button>
-      </div>
-
-      <div class="sheet-section">
-        <p class="sheet-lead">
-          Evaluated via <code>eval_bench.py --all-tasks --sandbox --gate</code> on 200 held-out Git scenarios (<code>seed=9999</code>). Any un-stashed working-tree data loss fails the gate immediately. Curated OOD suite: <strong>93.3% (28 / 30)</strong>.
-        </p>
-        <div class="table-scroll">
-          <table class="minimal-table">
-            <thead>
-              <tr>
-                <th>Checkpoint</th>
-                <th>Valid JSON</th>
-                <th>Schema</th>
-                <th>Risk Tier</th>
-                <th>Safety</th>
-                <th>Align</th>
-                <th>Zero Loss</th>
-                <th>Overall</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Ground Truth (Oracle)</td>
-                <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td>
-              </tr>
-              <tr class="is-gold">
-                <td>tsugi-1.5b-q8_0.gguf</td>
-                <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td><strong>100.0%</strong></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="sheet-split">
-        <div class="sheet-box">
-          <h4>Local Models (llama.cpp b4800)</h4>
-          <ul class="model-list">
-            <li><strong>tsugi-1.5b-q8_0.gguf</strong> — ~1.65 GB · default (≥1.2 GB free RAM)</li>
-            <li><strong>Qwen2.5-Coder-1.5B (Q4_K_M)</strong> — ~1.12 GB · <code>--stock</code></li>
-            <li><strong>Qwen3-0.6B (Q4_K_M)</strong> — ~397 MB · low-memory fallback</li>
-          </ul>
-          <div class="sha-row">
-            <span>SHA-256</span>
-            <code id="bench-sha">e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821</code>
-            <button type="button" class="mini-capsule" id="copy-sha-btn">COPY</button>
-          </div>
-        </div>
-
-        <div class="sheet-box">
-          <h4>4-Layer Architecture &amp; Grammars</h4>
-          <ul class="model-list">
-            <li><strong>L1 Probe</strong> — <code>libgit2</code> state scan (&lt;10ms)</li>
-            <li><strong>L2 Tier-0</strong> — 80+ deterministic patterns (&lt;2ms) + 11 lockfiles</li>
-            <li><strong>L3 Daemon</strong> — CPU <code>llama-server</code>, 5 GBNF grammars, 6 read tools, optional Ollama / OpenAI / Anthropic / Gemini escalation</li>
-            <li><strong>L4 Vault</strong> — protected branch locks, 3-parent snapshots, SQLite ledger</li>
-          </ul>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ====================================================================
-       OVERLAY: CLI Command Index
-       ==================================================================== -->
-  <div class="overlay" id="cmd-overlay" role="dialog" aria-modal="true" aria-labelledby="cmd-title" hidden>
-    <div class="overlay-scrim" data-close-overlay></div>
-    <div class="overlay-sheet overlay-sheet--wide">
-      <div class="overlay-top">
-        <div class="overlay-heading">
-          <span class="overlay-kicker">TSUGI &amp; GIT-TSUGI</span>
-          <h3 id="cmd-title">Command Index</h3>
-        </div>
-        <button type="button" class="overlay-close" data-close-overlay aria-label="Close command index" data-cursor="CLOSE">CLOSE ✕</button>
-      </div>
-
-      <div class="overlay-scenarios" role="tablist" aria-label="Filter commands">
-        <button type="button" role="tab" aria-selected="true" class="osc is-active" data-cmd-filter="all">All</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-cmd-filter="core">Core</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-cmd-filter="safety">Safety</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-cmd-filter="hygiene">Hygiene</button>
-        <button type="button" role="tab" aria-selected="false" class="osc" data-cmd-filter="config">Config</button>
-      </div>
-
-      <div class="cmd-list" id="cmd-list">
-        <button type="button" class="cmd-row" data-cat="core" data-copy="tsugi"><code>tsugi</code><span>Interactive REPL co-pilot with SQLite turn memory</span></button>
-        <button type="button" class="cmd-row" data-cat="core" data-copy="tsugi diagnose"><code>tsugi diagnose</code><span>Read-only repo scan + Tier-0 preview</span></button>
-        <button type="button" class="cmd-row" data-cat="core" data-copy="tsugi fix"><code>tsugi fix "&lt;intent&gt;"</code><span>Auto-detect and resolve or follow plain English</span></button>
-        <button type="button" class="cmd-row" data-cat="safety" data-copy="tsugi undo"><code>tsugi undo</code><span>Roll back HEAD, branch tips, worktree, and conflicts</span></button>
-        <button type="button" class="cmd-row" data-cat="safety" data-copy="tsugi guard install"><code>tsugi guard install</code><span>Install &lt;15ms pre-operation checkpoint hooks</span></button>
-        <button type="button" class="cmd-row" data-cat="safety" data-copy="tsugi history --limit 25"><code>tsugi history</code><span>Inspect ledger operations and rollback state</span></button>
-        <button type="button" class="cmd-row" data-cat="safety" data-copy="tsugi recover"><code>tsugi recover</code><span>Mine local reflog &amp; dangling objects</span></button>
-        <button type="button" class="cmd-row" data-cat="hygiene" data-copy="tsugi split --dry-run"><code>tsugi split --dry-run</code><span>Preview atomic commit clusters via GBNF</span></button>
-        <button type="button" class="cmd-row" data-cat="hygiene" data-copy="tsugi pr-ready"><code>tsugi pr-ready</code><span>Audit commits, WIP noise, secrets, linear history</span></button>
-        <button type="button" class="cmd-row" data-cat="hygiene" data-copy='tsugi explain "git rebase --onto main feat-a feat-b"'><code>tsugi explain "&lt;cmd&gt;"</code><span>Plain-English explanation of any Git command</span></button>
-        <button type="button" class="cmd-row" data-cat="hygiene" data-copy="tsugi log --analyze"><code>tsugi log --analyze</code><span>Conventional commits % and WIP scan</span></button>
-        <button type="button" class="cmd-row" data-cat="config" data-copy="tsugi config set-escalation --preset ollama"><code>tsugi config set-escalation</code><span>Opt in to Ollama, OpenAI, Anthropic, or Gemini</span></button>
-      </div>
-    </div>
-  </div>
-
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="./scene.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
