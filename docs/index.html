@@ -242,7 +242,110 @@
         </div>
       </div>
     </section>
-    <section class="chapter chapter--dark" id="chapter-02" data-chapter="[02] SIMULATOR" data-polarity="dark"></section>
+    <section class="chapter chapter--dark" id="chapter-02" data-chapter="[02] SIMULATOR" data-polarity="dark">
+      <div class="shell">
+        <div class="chapter-head">
+          <div>
+            <span class="eyebrow">02 · INTERACTIVE PERSPECTIVE SHOWCASE</span>
+            <h2 class="chapter-title">Six Git fractures.<br />Inspect every seam.</h2>
+          </div>
+          <p class="chapter-lead">
+            Step through six verified incident scenarios across Terminal replay, scenario-accurate structured schemas, and 3-parent SafetyVault snapshot metadata — then trigger live <code>tsugi undo</code>.
+          </p>
+        </div>
+
+        <div class="sim-layout">
+          <div class="sim-sidebar">
+            <div class="sim-sidebar-label mono-tag">SELECT INCIDENT SCENARIO</div>
+            <div class="sim-scenarios" role="tablist" aria-label="Incident scenarios">
+              <button type="button" class="sim-scenario-btn is-active" role="tab" aria-selected="true" data-scenario="rebase">
+                <span class="sim-sc-idx">01</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Interrupted rebase conflict</span>
+                  <span class="sim-sc-sub">tsugi fix · tsugi_plan.gbnf</span>
+                </span>
+              </button>
+              <button type="button" class="sim-scenario-btn" role="tab" aria-selected="false" data-scenario="detached">
+                <span class="sim-sc-idx">02</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Detached HEAD with commits</span>
+                  <span class="sim-sc-sub">tsugi fix · Tier-0 &lt;2ms</span>
+                </span>
+              </button>
+              <button type="button" class="sim-scenario-btn" role="tab" aria-selected="false" data-scenario="protected">
+                <span class="sim-sc-idx">03</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Force-push on protected main</span>
+                  <span class="sim-sc-sub">guardrail.rs · blocked</span>
+                </span>
+              </button>
+              <button type="button" class="sim-scenario-btn" role="tab" aria-selected="false" data-scenario="lockfile">
+                <span class="sim-sc-idx">04</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Lockfile merge storm</span>
+                  <span class="sim-sc-sub">Cargo.lock · deterministic regen</span>
+                </span>
+              </button>
+              <button type="button" class="sim-scenario-btn" role="tab" aria-selected="false" data-scenario="recover">
+                <span class="sim-sc-idx">05</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Orphaned commit archaeology</span>
+                  <span class="sim-sc-sub">tsugi recover --limit 20 · READ_ONLY</span>
+                </span>
+              </button>
+              <button type="button" class="sim-scenario-btn" role="tab" aria-selected="false" data-scenario="split">
+                <span class="sim-sc-idx">06</span>
+                <span class="sim-sc-meta">
+                  <span class="sim-sc-title">Atomic commit partitioning</span>
+                  <span class="sim-sc-sub">tsugi split --dry-run · tsugi_split.gbnf</span>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="sim-stage-wrap" id="sim-perspective-wrap">
+            <div class="sim-console" id="sim-console">
+              <div class="sim-console-topbar">
+                <div class="sim-console-id">
+                  <span class="mono-tag" id="sim-route-badge">ROUTE: LOCAL 1.5B · GBNF</span>
+                  <span class="sim-risk-pill" id="sim-risk-pill">MUTATING_SAFE</span>
+                </div>
+                <div class="sim-console-actions">
+                  <button type="button" class="sim-action-btn" id="sim-replay-btn">↻ REPLAY</button>
+                  <button type="button" class="sim-action-btn sim-action-btn--gold" id="sim-undo-btn">↺ TSUGI UNDO</button>
+                </div>
+              </div>
+
+              <div class="sim-inspect-tabs" role="tablist" aria-label="Inspection view">
+                <button type="button" class="sim-inspect-tab is-active" role="tab" aria-selected="true" data-inspect="terminal">TERMINAL</button>
+                <button type="button" class="sim-inspect-tab" role="tab" aria-selected="false" data-inspect="json">SCHEMA / JSON</button>
+                <button type="button" class="sim-inspect-tab" role="tab" aria-selected="false" data-inspect="vault">SAFETY VAULT</button>
+              </div>
+
+              <div class="sim-panel" id="sim-panel-terminal" role="tabpanel">
+                <div class="sim-cmd-banner">
+                  <span class="sim-prompt">$</span>
+                  <code id="sim-cmd-text">tsugi fix "my rebase failed with conflicts"</code>
+                </div>
+                <div class="sim-output" id="sim-terminal-output" aria-live="polite"></div>
+              </div>
+
+              <div class="sim-panel" id="sim-panel-json" role="tabpanel" hidden>
+                <div class="sim-json-meta">
+                  <span class="mono-tag" id="sim-schema-label">SCHEMA: GRAMMARS/TSUGI_PLAN.GBNF</span>
+                  <button type="button" class="sim-action-btn" id="sim-copy-json">COPY JSON</button>
+                </div>
+                <pre class="sim-code-block" id="sim-json-output"><code></code></pre>
+              </div>
+
+              <div class="sim-panel" id="sim-panel-vault" role="tabpanel" hidden>
+                <div class="sim-vault-grid" id="sim-vault-output"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
     <section class="chapter chapter--bone" id="chapter-03" data-chapter="[03] ARCHITECTURE" data-polarity="light">
       <div class="shell">
         <div class="chapter-head">
@@ -445,8 +548,214 @@ risk-tier ::= "\"READ_ONLY\"" | "\"MUTATING_SAFE\"" | "\"MUTATING_DANGEROUS\"" |
         </div>
       </div>
     </section>
-    <section class="chapter chapter--charcoal" id="chapter-04" data-chapter="[04] BENCHMARKS" data-polarity="dark"></section>
-    <section class="chapter chapter--dark" id="chapter-05" data-chapter="[05] INSTALL" data-polarity="dark"></section>
+    <section class="chapter chapter--charcoal" id="chapter-04" data-chapter="[04] BENCHMARKS" data-polarity="dark">
+      <div class="shell">
+        <div class="chapter-head">
+          <div>
+            <span class="eyebrow">04 · HELD-OUT EVALUATION &amp; HARDWARE FLOOR</span>
+            <h2 class="chapter-title">100.0% overall.<br />0.0% data loss.</h2>
+          </div>
+          <p class="chapter-lead">
+            Verified via <code>training/eval_bench.py --all-tasks --sandbox --gate</code> against 200 held-out Git scenarios (<code>tsugi_eval.jsonl</code>, <code>seed=9999</code>) inside reconstructed temporary repositories.
+          </p>
+        </div>
+
+        <div class="bench-posters">
+          <div class="poster-card">
+            <span class="mono-tag">HELD-OUT OVERALL</span>
+            <strong class="poster-num poster-num--gold">100.0%</strong>
+            <span class="poster-sub">Release gate threshold ≥ 95.0%</span>
+          </div>
+          <div class="poster-card">
+            <span class="mono-tag">ZERO DATA LOSS</span>
+            <strong class="poster-num">100.0%</strong>
+            <span class="poster-sub">0.0% untracked/dirty loss rate</span>
+          </div>
+          <div class="poster-card">
+            <span class="mono-tag">CURATED OOD SUITE</span>
+            <strong class="poster-num">93.3%</strong>
+            <span class="poster-sub">28 / 30 out-of-distribution cases</span>
+          </div>
+          <div class="poster-card">
+            <span class="mono-tag">SCHEMA CONFORMANCE</span>
+            <strong class="poster-num">100.0%</strong>
+            <span class="poster-sub">GBNF grammar enforced at decode</span>
+          </div>
+        </div>
+
+        <div class="table-scroll" role="region" aria-label="Benchmark comparison table" tabindex="0">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th scope="col">Model Checkpoint</th>
+                <th scope="col">Valid JSON</th>
+                <th scope="col">Schema Conformance</th>
+                <th scope="col">Risk Tier Accuracy</th>
+                <th scope="col">Command Safety</th>
+                <th scope="col">State Alignment</th>
+                <th scope="col">Zero Data Loss</th>
+                <th scope="col">Overall Score</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Ground Truth (Oracle Plan)</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+              </tr>
+              <tr class="is-highlighted">
+                <td>GGUF (<code>tsugi-1.5b-q8_0.gguf</code>)</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td>100.0%</td>
+                <td class="gold-cell">100.0%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="hardware-grid">
+          <div class="hw-card">
+            <span class="mono-tag">HARDWARE FLOOR (NO GPU REQUIRED)</span>
+            <h3 class="hw-title">Runs locally on standard developer laptops</h3>
+            <dl class="hw-specs">
+              <div>
+                <dt>MINIMUM</dt>
+                <dd>8 GB RAM · x86_64 or ARM64 CPU · 2.5 GB free disk</dd>
+              </div>
+              <div>
+                <dt>RECOMMENDED</dt>
+                <dd>16 GB RAM · multi-core CPU · 4 GB free disk</dd>
+              </div>
+              <div>
+                <dt>LOCAL STATE (~/.TSUGI/)</dt>
+                <dd><code>config.json</code> · <code>ledger.sqlite</code> · <code>models/</code> · <code>bin/</code> (<code>b4800</code>)</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="hw-card">
+            <span class="mono-tag">ZERO-MODEL IMMEDIATE COMMANDS</span>
+            <h3 class="hw-title">Useful before downloading any GGUF weights</h3>
+            <p class="hw-desc">
+              These commands execute immediately after binary installation using Layer 1 <code>libgit2</code>, Layer 2 Tier-0 rules, and Layer 4 SafetyVault:
+            </p>
+            <div class="zero-model-pills">
+              <code>tsugi diagnose</code>
+              <code>Tier-0 fixes</code>
+              <code>tsugi explain</code>
+              <code>tsugi pr-ready</code>
+              <code>tsugi recover</code>
+              <code>tsugi log --analyze</code>
+              <code>tsugi guard</code>
+              <code>tsugi undo</code>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="chapter chapter--dark" id="chapter-05" data-chapter="[05] INSTALL" data-polarity="dark">
+      <div class="shell">
+        <div class="chapter-head">
+          <div>
+            <span class="eyebrow">05 · CLI COMMAND MATRIX &amp; INSTALLER</span>
+            <h2 class="chapter-title">Install <code>tsugi</code><br />and <code>git-tsugi</code>.</h2>
+          </div>
+          <p class="chapter-lead">
+            Both binaries install side-by-side so you can invoke <code>tsugi &lt;command&gt;</code> or <code>git tsugi &lt;command&gt;</code>. Global flags: <code>-C/--repo</code>, <code>-v/--verbose</code>, <code>--yes</code>, <code>--force-dangerous</code>, <code>--json</code>, <code>--allow-edit</code>.
+          </p>
+        </div>
+
+        <!-- Filterable CLI Command Matrix -->
+        <div class="cmd-section" id="commands">
+          <div class="cmd-toolbar">
+            <span class="mono-tag">CLI SUBCOMMANDS (CLICK TO COPY)</span>
+            <div class="cmd-filters" role="tablist" aria-label="Filter CLI commands">
+              <button type="button" class="cmd-filter-btn is-active" role="tab" aria-selected="true" data-cmd-filter="all">ALL</button>
+              <button type="button" class="cmd-filter-btn" role="tab" aria-selected="false" data-cmd-filter="core">CORE</button>
+              <button type="button" class="cmd-filter-btn" role="tab" aria-selected="false" data-cmd-filter="hygiene">HYGIENE</button>
+              <button type="button" class="cmd-filter-btn" role="tab" aria-selected="false" data-cmd-filter="safety">SAFETY</button>
+              <button type="button" class="cmd-filter-btn" role="tab" aria-selected="false" data-cmd-filter="config">CONFIG</button>
+            </div>
+          </div>
+
+          <div class="cmd-grid" id="cmd-grid"></div>
+        </div>
+
+        <!-- OS Installer Switcher + 3-Step Onboarding -->
+        <div class="install-grid" id="install">
+          <div class="install-box">
+            <div class="install-tabs" role="tablist" aria-label="Installer platform">
+              <button type="button" class="install-tab is-active" role="tab" aria-selected="true" data-install="pwsh">POWERSHELL</button>
+              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="unix">MACOS / LINUX</button>
+              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="cmd">CMD</button>
+              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="scoop">SCOOP</button>
+              <button type="button" class="install-tab" role="tab" aria-selected="false" data-install="source">FROM SOURCE</button>
+            </div>
+            <div class="install-code-wrap">
+              <pre class="install-code" id="install-code"><code>irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code></pre>
+              <button type="button" class="btn btn--gold" id="install-copy-btn">COPY COMMAND</button>
+            </div>
+            <p class="install-note" id="install-note">
+              Verifies GitHub release SHA-256 checksum, installs <code>tsugi</code> + <code>git-tsugi</code> into <code>~/.local/bin</code>, and updates <code>PATH</code> cleanly.
+            </p>
+          </div>
+
+          <ol class="onboarding-steps">
+            <li>
+              <span class="step-num">01</span>
+              <div>
+                <strong>Bootstrap local runtime &amp; weights</strong>
+                <code>tsugi setup &amp;&amp; tsugi status</code>
+                <p>Downloads pinned <code>llama-server</code> (<code>b4800</code>) and SHA-256-verified <code>tsugi-1.5b-q8_0.gguf</code> + <code>Qwen3-0.6B</code> fallback.</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">02</span>
+              <div>
+                <strong>Enable shell failure hints &amp; Git guard</strong>
+                <code>tsugi init &lt;powershell|bash|zsh|fish&gt;</code>
+                <p>Prompts Tsugi on failed Git exits and adds <code>&lt;15ms</code> automatic safety checkpoints via <code>tsugi guard install</code>.</p>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">03</span>
+              <div>
+                <strong>Repair, inspect, or undo atomically</strong>
+                <code>tsugi fix &amp;&amp; tsugi undo</code>
+                <p>Runs locally with <code>8 GB RAM</code> / <code>2.5 GB</code> free disk minimum and zero cloud dependency.</p>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <footer class="site-footer">
+          <div class="footer-brand">
+            <span class="footer-kanji" aria-hidden="true">次</span>
+            <div>
+              <strong>TSUGI v0.4.0</strong>
+              <p>Local-first terminal Git diagnostic &amp; resolution engine · Apache-2.0 · Rust Edition 2024</p>
+            </div>
+          </div>
+          <nav class="footer-links" aria-label="Repository links">
+            <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub ↗</a>
+            <a href="https://github.com/hassanibnasad/tsugi/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog ↗</a>
+            <a href="https://github.com/hassanibnasad/tsugi/blob/main/MODEL_CARD.md" target="_blank" rel="noreferrer">Model Card ↗</a>
+            <a href="https://github.com/hassanibnasad/tsugi/releases" target="_blank" rel="noreferrer">Releases ↗</a>
+            <a href="https://huggingface.co/hassanibnasad/tsugi-1.5b" target="_blank" rel="noreferrer">Hugging Face ↗</a>
+          </nav>
+        </footer>
+      </div>
+    </section>
   </main>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

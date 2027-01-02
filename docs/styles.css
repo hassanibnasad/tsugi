@@ -1489,3 +1489,713 @@ html[data-polarity="light"] .peripheral-chapter {
     border-bottom: 1px solid var(--hairline-light-strong);
   }
 }
+
+/* ==========================================================================
+   CHAPTER 02 — INTERACTIVE PERSPECTIVE SIMULATOR
+   ========================================================================== */
+
+.sim-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 340px) minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.sim-sidebar-label {
+  margin-bottom: 0.75rem;
+  color: var(--ink-muted-light);
+}
+
+.sim-scenarios {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline-dark-strong);
+  background: var(--charcoal);
+}
+
+.sim-scenario-btn {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.85rem;
+  width: 100%;
+  min-height: 64px;
+  padding: 0.9rem 1rem;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--hairline-dark);
+  border-left: 3px solid transparent;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease-architectural), border-left-color 160ms var(--ease-architectural);
+}
+
+.sim-scenario-btn:last-child {
+  border-bottom: 0;
+}
+
+.sim-scenario-btn:hover {
+  background: rgba(244, 242, 236, 0.04);
+}
+
+.sim-scenario-btn.is-active {
+  background: var(--obsidian);
+  border-left-color: var(--gold);
+}
+
+.sim-sc-idx {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--gold);
+  padding-top: 0.15rem;
+}
+
+.sim-sc-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.sim-sc-title {
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--ink-light);
+}
+
+.sim-sc-sub {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted-light);
+}
+
+.sim-stage-wrap {
+  perspective: 1200px;
+  min-width: 0;
+}
+
+.sim-console {
+  border: 1px solid var(--hairline-dark-strong);
+  background: var(--charcoal);
+  transform-style: preserve-3d;
+  transform: rotateX(var(--tilt-x, 0deg)) rotateY(var(--tilt-y, 0deg));
+  transition: transform 140ms ease-out;
+  min-width: 0;
+}
+
+.sim-console-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border-bottom: 1px solid var(--hairline-dark);
+  background: var(--obsidian);
+}
+
+.sim-console-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.sim-risk-pill {
+  padding: 0.22rem 0.55rem;
+  border: 1px solid var(--gold);
+  color: var(--gold);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.sim-console-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.sim-action-btn {
+  min-height: 44px;
+  padding: 0.45rem 0.85rem;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark-strong);
+  color: var(--ink-light);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sim-action-btn:hover {
+  border-color: var(--gold);
+  color: var(--gold);
+}
+
+.sim-action-btn--gold {
+  background: var(--gold);
+  color: var(--ink-dark);
+  border-color: var(--gold);
+}
+
+.sim-action-btn--gold:hover {
+  background: #f5dc84;
+  color: var(--ink-dark);
+}
+
+.sim-inspect-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--hairline-dark);
+  background: var(--graphite);
+}
+
+.sim-inspect-tab {
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding: 0.55rem 0.9rem;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--hairline-dark);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-muted-light);
+  cursor: pointer;
+}
+
+.sim-inspect-tab:last-child {
+  border-right: 0;
+}
+
+.sim-inspect-tab.is-active {
+  background: var(--charcoal);
+  color: var(--gold);
+}
+
+.sim-panel {
+  padding: 1.15rem;
+}
+
+.sim-panel[hidden] {
+  display: none;
+}
+
+.sim-cmd-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.75rem 0.9rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark);
+  margin-bottom: 0.9rem;
+  overflow-x: auto;
+}
+
+.sim-prompt {
+  color: var(--gold);
+  font-family: var(--font-mono);
+  font-weight: 700;
+}
+
+.sim-cmd-banner code {
+  font-size: 0.84rem;
+  white-space: nowrap;
+}
+
+.sim-output {
+  min-height: 290px;
+  padding: 1rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.sim-line {
+  overflow-wrap: anywhere;
+}
+
+.sim-line--gold {
+  color: var(--gold);
+}
+
+.sim-line--muted {
+  color: var(--ink-muted-light);
+}
+
+.sim-line--warn {
+  color: #f2a65a;
+}
+
+.sim-json-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.sim-code-block {
+  margin: 0;
+  padding: 1rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark);
+  font-size: 0.78rem;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 360px;
+}
+
+.sim-vault-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.vault-cell {
+  padding: 0.95rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark);
+  min-width: 0;
+}
+
+.vault-cell-label {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  color: var(--gold);
+  margin-bottom: 0.35rem;
+}
+
+.vault-cell-val {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   CHAPTER 04 — BENCHMARKS & HARDWARE FLOOR
+   ========================================================================== */
+
+.bench-posters {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1rem;
+  margin-bottom: 2rem;
+}
+
+.poster-card {
+  padding: 1.35rem 1.15rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.poster-num {
+  font-size: clamp(2.2rem, 4vw, 3.25rem);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+.poster-num--gold {
+  color: var(--gold);
+}
+
+.poster-sub {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-muted-light);
+}
+
+.bench-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  background: var(--obsidian);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.bench-table th,
+.bench-table td {
+  padding: 0.9rem 0.95rem;
+  text-align: left;
+  border-bottom: 1px solid var(--hairline-dark);
+  font-variant-numeric: tabular-nums;
+}
+
+.bench-table th {
+  font-size: 0.7rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted-light);
+  background: var(--graphite);
+}
+
+.bench-table tr.is-highlighted {
+  background: rgba(236, 208, 111, 0.07);
+}
+
+.gold-cell {
+  color: var(--gold);
+  font-weight: 700;
+}
+
+.hardware-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  margin-top: 2rem;
+}
+
+.hw-card {
+  padding: 1.5rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.hw-title {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.hw-desc {
+  margin: 0;
+  color: var(--ink-muted-light);
+}
+
+.hw-specs {
+  margin: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.hw-specs div {
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--hairline-dark);
+}
+
+.hw-specs div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.hw-specs dt {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--gold);
+}
+
+.hw-specs dd {
+  margin: 0.2rem 0 0;
+  font-size: 0.9rem;
+}
+
+.zero-model-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.zero-model-pills code {
+  padding: 0.38rem 0.65rem;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark-strong);
+  font-size: 0.78rem;
+}
+
+/* ==========================================================================
+   CHAPTER 05 — COMMAND MATRIX, OS INSTALLER & FOOTER
+   ========================================================================== */
+
+.cmd-section {
+  margin-bottom: 2.5rem;
+}
+
+.cmd-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1.15rem;
+}
+
+.cmd-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.cmd-filter-btn {
+  min-height: 44px;
+  padding: 0.45rem 0.9rem;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark-strong);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cmd-filter-btn.is-active {
+  background: var(--gold);
+  color: var(--ink-dark);
+  border-color: var(--gold);
+}
+
+.cmd-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+.cmd-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.6rem;
+  min-height: 112px;
+  padding: 1rem;
+  text-align: left;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark);
+  cursor: pointer;
+  transition: border-color 150ms var(--ease-architectural);
+}
+
+.cmd-card:hover {
+  border-color: var(--gold);
+}
+
+.cmd-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.cmd-card code {
+  color: var(--gold);
+  font-size: 0.84rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.cmd-cat {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: var(--ink-muted-light);
+  text-transform: uppercase;
+}
+
+.cmd-card p {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-muted-light);
+}
+
+.install-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 1.5rem;
+  margin-bottom: 3rem;
+}
+
+.install-box {
+  border: 1px solid var(--hairline-dark-strong);
+  background: var(--charcoal);
+  padding: 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.install-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.install-tab {
+  min-height: 44px;
+  padding: 0.45rem 0.85rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark-strong);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.install-tab.is-active {
+  background: var(--gold);
+  color: var(--ink-dark);
+  border-color: var(--gold);
+}
+
+.install-code-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.install-code {
+  margin: 0;
+  padding: 1rem;
+  background: var(--obsidian);
+  border: 1px solid var(--hairline-dark);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.install-note {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--ink-muted-light);
+}
+
+.onboarding-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.onboarding-steps li {
+  display: grid;
+  grid-template-columns: 2.5rem minmax(0, 1fr);
+  gap: 0.85rem;
+  padding: 1.05rem;
+  background: var(--charcoal);
+  border: 1px solid var(--hairline-dark);
+}
+
+.step-num {
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--gold);
+}
+
+.onboarding-steps strong {
+  display: block;
+  margin-bottom: 0.25rem;
+}
+
+.onboarding-steps code {
+  display: inline-block;
+  margin-bottom: 0.35rem;
+  color: var(--gold);
+  font-size: 0.8rem;
+}
+
+.onboarding-steps p {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-muted-light);
+}
+
+.site-footer {
+  padding-top: 2rem;
+  border-top: 1px solid var(--hairline-dark);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1.25rem;
+}
+
+.footer-brand {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.footer-kanji {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--gold);
+  font-family: var(--font-kanji);
+  font-size: 1.4rem;
+  color: var(--gold);
+}
+
+.footer-brand p {
+  margin: 0.15rem 0 0;
+  font-size: 0.84rem;
+  color: var(--ink-muted-light);
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+}
+
+.footer-links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  text-decoration: none;
+  color: var(--ink-light);
+}
+
+.footer-links a:hover {
+  color: var(--gold);
+}
+
+@media (max-width: 1024px) {
+  .sim-layout,
+  .hardware-grid,
+  .install-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .bench-posters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cmd-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .bench-posters,
+  .cmd-grid,
+  .sim-vault-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sim-console {
+    transform: none !important;
+  }
+}
