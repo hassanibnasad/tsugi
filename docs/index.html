@@ -3,457 +3,224 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TSUGI (次) — Issue #04 · Local-First Git Assistant</title>
-  <meta name="description" content="A playful, Japanese-comic showcase for Tsugi (次) v0.4.0 — the local-first AI Git assistant in Rust. Zero API keys, no cloud by default, instant tsugi undo." />
-  <meta name="theme-color" content="#f5f0e1" />
-  <meta property="og:title" content="TSUGI (次) — Fix Git Without Panicking" />
-  <meta property="og:description" content="Local-first terminal Git assistant in Rust with libgit2 probing, 80+ Tier-0 rules, interactive koi lockfile pond, retro CRT simulator, and instant undo." />
+  <title>Tsugi (次) — Expressive local-first Git assistant in Rust</title>
+  <meta name="description" content="Fix broken Git history locally with Rust, 80+ Tier-0 deterministic rules, GBNF-constrained 1.5B SLM, and atomic 3-parent SafetyVault rollbacks." />
+  <meta name="theme-color" content="#0b8ef7" />
+  <meta property="og:title" content="Tsugi (次) — Git, unbound." />
+  <meta property="og:description" content="A continuous painterly 3D journey through Tsugi v0.4.0 — local-first, zero API keys, instant undo." />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preload" as="image" href="./assets/autumn-hill.jpg" />
+  <link rel="preload" as="image" href="./assets/sky-clouds.jpg" />
+  <link rel="preload" as="image" href="./assets/botanical-wall.jpg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=IBM+Plex+Mono:wght@400;500;600;700&family=Noto+Serif+JP:wght@700;900&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <a class="skip-link" href="#panel-01">Skip to comic</a>
+  <a class="skip-link" href="#scroll-track">Skip to experience</a>
 
-  <!-- Top Comic Issue Strip -->
-  <header class="issue-bar" id="issue-bar">
-    <div class="issue-progress" id="issue-progress" aria-hidden="true"></div>
-    <div class="issue-inner">
-      <a href="#top" class="issue-brand" aria-label="Tsugi home">
-        <span class="hanko-mini" aria-hidden="true">次</span>
-        <span class="issue-name">TSUGI</span>
-        <span class="issue-no">NO. 04 · v0.4.0</span>
-      </a>
+  <!-- Full-Screen Real-Time Three.js / WebGL 3D Canvas -->
+  <canvas id="world-canvas" class="world-canvas" aria-label="Interactive 3D journey showcasing Tsugi v0.4.0"></canvas>
 
-      <nav class="issue-nav" aria-label="Chapters">
-        <a href="#panel-01">01 Break</a>
-        <a href="#panel-02">02 Pond</a>
-        <a href="#panel-03">03 CRT Lab</a>
-        <a href="#panel-04">04 Proof</a>
-        <a href="#panel-05">05 Install</a>
-      </nav>
+  <!-- Subtle Fallback Notice Only If WebGL Unavailable -->
+  <div class="webgl-fallback" id="webgl-fallback" hidden>
+    <p>WebGL is unavailable in this browser. Open the <button type="button" data-open-modal="docs">Docs &amp; CLI guide</button> or visit <a href="https://github.com/hassanibnasad/tsugi">GitHub</a>.</p>
+  </div>
 
-      <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer" class="issue-gh">
-        GITHUB ↗
-      </a>
+  <!-- Floating Frosted-Glass Pill Navigation (Top-Center, like lettra.dev) -->
+  <nav class="glass-nav" id="glass-nav" aria-label="Primary">
+    <button type="button" class="gn-pill gn-brand" id="nav-home">Tsugi</button>
+    <button type="button" class="gn-pill" data-open-modal="docs">Docs</button>
+    <a class="gn-pill" href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub</a>
+    <button type="button" class="gn-pill gn-more" data-open-modal="terminal" aria-label="Open interactive terminal" title="Open Live Terminal">⋯</button>
+  </nav>
+
+  <!-- Left Vertical 5-Dot Chapter Stepper -->
+  <aside class="chapter-dots" id="chapter-dots" aria-label="Chapter progress">
+    <button type="button" class="cdot is-active" data-jump-t="0.0" aria-label="Chapter 1: Autumn Hill"></button>
+    <button type="button" class="cdot" data-jump-t="0.26" aria-label="Chapter 2: Sky and Leaves"></button>
+    <button type="button" class="cdot" data-jump-t="0.49" aria-label="Chapter 3: Koi Pond"></button>
+    <button type="button" class="cdot" data-jump-t="0.69" aria-label="Chapter 4: Shore Parchment"></button>
+    <button type="button" class="cdot" data-jump-t="0.97" aria-label="Chapter 5: Retro Desk Finale"></button>
+  </aside>
+
+  <!-- Chapter 01 Hero Overlay (Floats cleanly over right cerulean sky, fades out on scroll) -->
+  <section class="hero-overlay" id="hero-overlay" aria-label="Tsugi introduction">
+    <div class="hero-content">
+      <h1 class="hero-serif">Git,<br />unbound.</h1>
+      <p class="hero-sub">
+        Give Tsugi a broken repo and an intent.<br />
+        Local-first Rust fixes, guards, and undoes<br />
+        every change right on your machine.
+      </p>
     </div>
-  </header>
+  </section>
 
-  <main id="main">
-    <!-- ================================================================
-         COVER SPREAD (00) — Drifting Leaves Canvas + Bold Manga Cover
-         + Taped Install Postcard
-         ================================================================ -->
-    <section class="cover" id="top">
-      <canvas id="leaf-canvas" class="leaf-canvas" aria-hidden="true"></canvas>
-      <div class="halftone-bg" aria-hidden="true"></div>
+  <!-- Pinned One-Click Copyable CLI Pill (starts in Hero right, glides smoothly to bottom-center!) -->
+  <div class="cli-pill-wrap" id="cli-pill-wrap">
+    <div class="cli-pill">
+      <button type="button" class="cli-os-btn" id="cli-os-btn" title="Switch installer command">PS</button>
+      <code class="cli-code" id="cli-code">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code>
+      <button type="button" class="cli-copy-btn" id="cli-copy-btn" aria-label="Copy install command" title="Copy command">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2"/>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+        </svg>
+      </button>
+    </div>
+  </div>
 
-      <!-- Subtle SVG Manga Speedlines framing the cover -->
-      <svg class="speedlines" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-        <g stroke="#141210" stroke-opacity="0.06" stroke-width="2">
-          <line x1="600" y1="350" x2="0" y2="40"/>
-          <line x1="600" y1="350" x2="0" y2="210"/>
-          <line x1="600" y1="350" x2="0" y2="440"/>
-          <line x1="600" y1="350" x2="0" y2="660"/>
-          <line x1="600" y1="350" x2="260" y2="0"/>
-          <line x1="600" y1="350" x2="540" y2="0"/>
-          <line x1="600" y1="350" x2="880" y2="0"/>
-          <line x1="600" y1="350" x2="1200" y2="90"/>
-          <line x1="600" y1="350" x2="1200" y2="290"/>
-          <line x1="600" y1="350" x2="1200" y2="510"/>
-          <line x1="600" y1="350" x2="1120" y2="700"/>
-          <line x1="600" y1="350" x2="720" y2="700"/>
-          <line x1="600" y1="350" x2="360" y2="700"/>
-        </g>
-      </svg>
+  <!-- Bottom-Center Frosted Scroll Down Pill -->
+  <button type="button" class="scroll-pill" id="scroll-pill" aria-label="Scroll down to explore">
+    <span>Scroll Down</span>
+    <span class="scroll-circle" aria-hidden="true">↓</span>
+  </button>
 
-      <div class="wrap cover-grid">
-        <div class="cover-left">
-          <div class="issue-sticker">
-            <span>APACHE-2.0</span>
-            <span>LOCAL-FIRST RUST</span>
-            <span>ZERO CLOUD</span>
-          </div>
+  <!-- Context Floating "+ Read More" Pills (appear per chapter along the 3D journey) -->
+  <button type="button" class="readmore-pill" id="rm-sky" data-open-modal="layers" aria-label="Read about Layer 1 and Layer 2" hidden>
+    <span class="rm-plus" aria-hidden="true">+</span>
+    <span class="rm-label">Read More</span>
+  </button>
 
-          <div class="cover-title-stack">
-            <span class="sfx-pop sfx-pop--red" aria-hidden="true">次!</span>
-            <h1 class="cover-title">TSUGI</h1>
-          </div>
+  <button type="button" class="readmore-pill" id="rm-pond" data-open-modal="safety" aria-label="Read about Guardrails and SafetyVault" hidden>
+    <span class="rm-plus" aria-hidden="true">+</span>
+    <span class="rm-label">Read More</span>
+  </button>
 
-          <div class="speech-bubble">
-            <p>
-              <strong>Git broke again?</strong> Relax — I run right on your laptop, fix the mess, and snapshot everything for instant <code>tsugi undo</code>.
-            </p>
-          </div>
+  <button type="button" class="readmore-pill" id="rm-shore" data-open-modal="docs" aria-label="Inspect benchmarks and models" hidden>
+    <span class="rm-plus" aria-hidden="true">+</span>
+    <span class="rm-label">Benchmarks</span>
+  </button>
 
-          <div class="cover-actions">
-            <a href="#panel-03" class="comic-btn comic-btn--blue">TRY THE CRT LAB →</a>
-            <a href="#panel-01" class="comic-btn comic-btn--paper">READ ISSUE ↓</a>
-          </div>
-        </div>
+  <button type="button" class="readmore-pill readmore-pill--desk" id="rm-desk" data-open-modal="terminal" aria-label="Launch interactive Tsugi terminal" hidden>
+    <span class="rm-plus" aria-hidden="true">›_</span>
+    <span class="rm-label">Try Terminal</span>
+  </button>
 
-        <!-- Taped Polaroid / Postcard Install Widget -->
-        <aside class="cover-right">
-          <div class="postcard postcard--tilted">
-            <span class="tape tape--tl" aria-hidden="true"></span>
-            <span class="tape tape--tr" aria-hidden="true"></span>
-
-            <div class="pc-header">
-              <span>QUICK INSTALL · v0.4.0</span>
-              <span class="pc-stamp">無料</span>
-            </div>
-
-            <!-- Hand-inked minimalist comic terminal mascot panel -->
-            <div class="pc-art" aria-hidden="true">
-              <svg viewBox="0 0 320 124" class="cover-art-svg">
-                <rect x="0" y="0" width="320" height="124" fill="#0d8dfb"/>
-                <!-- Stylized wave & sun -->
-                <circle cx="266" cy="34" r="20" fill="#ecd06f" stroke="#141210" stroke-width="3"/>
-                <path d="M0 92 Q 40 78, 80 92 T 160 92 T 240 92 T 320 92 V 124 H 0 Z" fill="#f5f0e1" stroke="#141210" stroke-width="3"/>
-                <!-- Cute inked terminal character -->
-                <rect x="92" y="24" width="124" height="72" rx="10" fill="#141210"/>
-                <rect x="86" y="18" width="124" height="72" rx="10" fill="#f5f0e1" stroke="#141210" stroke-width="3.5"/>
-                <rect x="96" y="28" width="104" height="44" rx="5" fill="#141210"/>
-                <!-- Happy calm eyes + prompt -->
-                <text x="108" y="57" font-family="monospace" font-size="18" font-weight="700" fill="#ecd06f">&gt;_ 次</text>
-                <!-- Gold kintsugi tape bandage on corner -->
-                <rect x="184" y="12" width="28" height="11" transform="rotate(24 198 17)" fill="#a22919" stroke="#141210" stroke-width="2"/>
-                <!-- tiny comic sparkles -->
-                <path d="M46 38 L50 28 L54 38 L64 42 L54 46 L50 56 L46 46 L36 42 Z" fill="#f5f0e1" stroke="#141210" stroke-width="2"/>
-              </svg>
-            </div>
-
-            <div class="os-strip" role="tablist" aria-label="Cover install method">
-              <button type="button" role="tab" aria-selected="true" class="os-pill is-active" data-install-target="hero" data-install-key="ps">PS</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="hero" data-install-key="sh">sh</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="hero" data-install-key="cmd">cmd</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="hero" data-install-key="scoop">Scoop</button>
-            </div>
-
-            <div class="pc-cmd-row">
-              <code id="hero-install-cmd">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code>
-              <button type="button" class="copy-ink" data-copy-from="hero-install-cmd">COPY</button>
-            </div>
-
-            <p class="pc-caption">Zero API keys · Works offline before downloading any model.</p>
-          </div>
-        </aside>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         PANEL 01 — "OH NO!" Rebase Conflict (Manga Two-Panel Spread)
-         ================================================================ -->
-    <section class="page page--tint" id="panel-01">
-      <div class="wrap">
-        <div class="page-head" data-pop>
-          <span class="chapter-tag">CHAPTER 01</span>
-          <h2>Meanwhile, in your terminal…</h2>
-        </div>
-
-        <div class="manga-spread">
-          <!-- Left Dramatic Panel -->
-          <div class="manga-panel manga-panel--crimson" data-pop>
-            <div class="panel-corner">PAGE 01 · CONFLICT</div>
-            <div class="sfx-burst" aria-hidden="true">ドン!!</div>
-
-            <svg viewBox="0 0 420 190" class="comic-graph" aria-label="Broken Git rebase diagram">
-              <!-- Main branch -->
-              <line x1="36" y1="138" x2="310" y2="138" stroke="#141210" stroke-width="5" stroke-linecap="round"/>
-              <!-- Diverged feature branch -->
-              <path d="M110 138 C 145 138, 152 58, 200 58 L 306 58" fill="none" stroke="#a22919" stroke-width="5" stroke-linecap="round"/>
-              <!-- Jagged comic lightning crack -->
-              <path d="M306 58 L324 88 L298 106 L312 138" fill="none" stroke="#a22919" stroke-width="4" stroke-dasharray="6 4"/>
-              <!-- Nodes -->
-              <circle cx="36" cy="138" r="10" fill="#f5f0e1" stroke="#141210" stroke-width="4"/>
-              <circle cx="110" cy="138" r="10" fill="#f5f0e1" stroke="#141210" stroke-width="4"/>
-              <circle cx="212" cy="138" r="10" fill="#f5f0e1" stroke="#141210" stroke-width="4"/>
-              <circle cx="310" cy="138" r="12" fill="#141210"/>
-              <circle cx="200" cy="58" r="10" fill="#ecd06f" stroke="#141210" stroke-width="4"/>
-              <circle cx="306" cy="58" r="12" fill="#a22919" stroke="#141210" stroke-width="4"/>
-              <!-- Labels -->
-              <text x="310" y="170" text-anchor="middle" font-family="monospace" font-size="13" font-weight="700" fill="#141210">origin/main</text>
-              <text x="200" y="34" text-anchor="middle" font-family="monospace" font-size="13" font-weight="700" fill="#a22919">feat/auth (2 dirty!)</text>
-            </svg>
-
-            <div class="speech-bubble speech-bubble--sm">
-              <p>“My rebase blew up and I have uncommitted edits in <code>src/config.rs</code>!”</p>
-            </div>
-          </div>
-
-          <!-- Right Taped Diagnosis Note -->
-          <div class="manga-panel manga-panel--paper" data-pop>
-            <span class="tape tape--blue" aria-hidden="true"></span>
-            <div class="panel-corner">TSUGI · DIAGNOSIS</div>
-            <pre class="comic-term"><span class="ct-dim">$ git rebase origin/main</span>
-<span class="ct-red">CONFLICT (content): Merge conflict in src/auth.rs</span>
-<span class="ct-dim">  modified:  src/config.rs</span>
-<span class="ct-dim">  untracked: notes.tmp</span>
-
-<span class="ct-blue">$ tsugi fix "my rebase failed with conflicts"</span>
-<span class="ct-gold">[probe.rs · 7ms]      REBASE_IN_PROGRESS</span>
-<span class="ct-gold">[safety_vault.rs]     3-parent snapshot pinned</span>
-<span class="ct-ok">✓ Resolved cleanly. Undo with: tsugi undo</span></pre>
-            <p class="panel-foot">
-              Every mutation is wrapped in a 3-parent shadow snapshot under <code>refs/tsugi/snapshots/</code> before a single file moves.
-            </p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         PANEL 02 — Interactive "KOI POND" Fast-Path & 11 Lockfiles
-         (Playful tribute to lettra.dev's interactive pond!)
-         ================================================================ -->
-    <section class="page" id="panel-02">
-      <div class="wrap">
-        <div class="page-head" data-pop>
-          <span class="chapter-tag chapter-tag--blue">CHAPTER 02 · INTERACTIVE</span>
-          <h2>Move your cursor through the pond.</h2>
-          <p>Drag, hover, or tap the water — watch Tsugi's <strong>80+ deterministic Tier-0 rules</strong> and <strong>11 canonical lockfiles</strong> scatter around your ripples. All handled in <strong>&lt;2ms without calling any LLM</strong>.</p>
-        </div>
-
-        <div class="pond-frame" id="pond-frame" data-pop>
-          <canvas id="pond-canvas" class="pond-canvas" aria-label="Interactive koi pond with floating Tsugi lockfile tiles"></canvas>
-          <div class="pond-hud">
-            <span class="pond-badge">probe.rs &lt;10ms · tier0.rs &lt;2ms</span>
-            <span class="pond-tip">CLICK OR MOVE TO RIPPLE</span>
-          </div>
-
-          <!-- Taped postcard corner caption inside pond -->
-          <div class="pond-note">
-            <span class="tape tape--tl-sm" aria-hidden="true"></span>
-            <strong>ZERO LLM TOKENS</strong>
-            <span>libgit2 reads <code>.git/</code> &rarr; matches 80+ rules &rarr; regenerates 11 lockfiles deterministically.</span>
-          </div>
-        </div>
-
-        <div class="lockfile-pills" data-pop>
-          <span>Cargo.lock</span><span>package-lock.json</span><span>pnpm-lock.yaml</span><span>yarn.lock</span><span>bun.lock</span><span>bun.lockb</span><span>poetry.lock</span><span>Pipfile.lock</span><span>uv.lock</span><span>go.sum</span><span>Gemfile.lock</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         PANEL 03 — Retro CRT Terminal TV Lab (Interactive Channels!)
-         (Playful tribute to lettra.dev's retro TV room!)
-         ================================================================ -->
-    <section class="page page--blue" id="panel-03">
-      <div class="wrap">
-        <div class="page-head page-head--light" data-pop>
-          <span class="chapter-tag chapter-tag--gold">CHAPTER 03 · CRT LAB</span>
-          <h2>Flip the channel. Test any disaster.</h2>
-          <p>Real terminal traces, compiled <code>tsugi_plan.gbnf</code> output, and SafetyVault snapshots — plus a chunky red <strong>UNDO</strong> button.</p>
-        </div>
-
-        <div class="tv-room">
-          <!-- Chunky Inked Retro CRT Television -->
-          <div class="crt-tv" data-pop>
-            <div class="crt-top-label">
-              <span>TSUGI-VISION · MODEL 1.5B</span>
-              <span class="crt-ch-readout" id="crt-ch-readout">CH 01</span>
-            </div>
-
-            <div class="crt-bezel">
-              <div class="crt-screen">
-                <div class="crt-scanlines" aria-hidden="true"></div>
-                <div class="crt-status">
-                  <span id="crt-cmd">$ tsugi fix</span>
-                  <span id="crt-badge">1.4ms · TIER-0</span>
-                </div>
-                <pre class="crt-out" id="crt-terminal" aria-live="polite"></pre>
-                <pre class="crt-out" id="crt-json" hidden></pre>
-                <pre class="crt-out" id="crt-vault" hidden></pre>
-              </div>
-            </div>
-
-            <!-- Hardware Controls & Channel Dials -->
-            <div class="crt-controls">
-              <div class="crt-channels" role="tablist" aria-label="CRT channels">
-                <button type="button" role="tab" aria-selected="true" class="ch-btn is-active" data-ch="detached">CH 1<small>Detached</small></button>
-                <button type="button" role="tab" aria-selected="false" class="ch-btn" data-ch="protected">CH 2<small>main Lock</small></button>
-                <button type="button" role="tab" aria-selected="false" class="ch-btn" data-ch="lockfile">CH 3<small>Lockfile</small></button>
-                <button type="button" role="tab" aria-selected="false" class="ch-btn" data-ch="rebase">CH 4<small>Rebase</small></button>
-                <button type="button" role="tab" aria-selected="false" class="ch-btn" data-ch="split">CH 5<small>Split</small></button>
-              </div>
-
-              <div class="crt-views">
-                <div class="crt-view-tabs" role="tablist" aria-label="Screen mode">
-                  <button type="button" role="tab" aria-selected="true" class="vt-btn is-active" data-view="terminal">TERM</button>
-                  <button type="button" role="tab" aria-selected="false" class="vt-btn" data-view="json">GBNF</button>
-                  <button type="button" role="tab" aria-selected="false" class="vt-btn" data-view="vault">VAULT</button>
-                </div>
-                <button type="button" class="tv-action" id="tv-replay">↻</button>
-                <button type="button" class="tv-undo" id="tv-undo">戻す UNDO</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- Taped Side Memo: GBNF + Local Models -->
-          <aside class="memo-card" data-pop>
-            <span class="tape tape--tl" aria-hidden="true"></span>
-            <div class="memo-head">MEMO · LOCAL BRAIN</div>
-            <h3>CPU-tuned 1.5B SLM + GBNF Grammar.</h3>
-            <p>Auto-managed idle-timeout <code>llama-server</code> (<code>b4800</code>) with <code>mmap</code> and <code>q8_0</code> KV cache. Optional escalation to Ollama, OpenAI, Anthropic, or Gemini (env-var keys only).</p>
-
-            <ul class="memo-models">
-              <li><strong>tsugi-1.5b-q8_0</strong><span>~1.65 GB</span></li>
-              <li><strong>Qwen2.5-Coder-1.5B</strong><span>~1.12 GB</span></li>
-              <li><strong>Qwen3-0.6B fallback</strong><span>~397 MB</span></li>
-            </ul>
-
-            <pre class="memo-gbnf">root ::= "{" root_cause, risk_tier,
-             execution_steps, rollback_cmd "}"
-risk ::= READ_ONLY | MUTATING_SAFE
-       | MUTATING_DANGEROUS | HISTORY_REWRITE</pre>
-
-            <div class="memo-sha">
-              <code id="model-sha">e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821</code>
-              <button type="button" class="copy-ink" data-copy-from="model-sha">SHA</button>
-            </div>
-          </aside>
-        </div>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         PANEL 04 — Vermilion Hanko-Stamped Benchmarks
-         ================================================================ -->
-    <section class="page" id="panel-04">
-      <div class="wrap">
-        <div class="page-head" data-pop>
-          <span class="chapter-tag chapter-tag--red">CHAPTER 04 · SCOREBOARD</span>
-          <h2>Tested in real sandbox repos.</h2>
-          <p><code>eval_bench.py --all-tasks --sandbox --gate</code> on 200 held-out Git scenarios (<code>seed=9999</code>). Any un-stashed data loss fails the release gate immediately.</p>
-        </div>
-
-        <div class="score-grid" data-pop>
-          <div class="score-card score-card--gold">
-            <span class="score-k">OVERALL</span>
-            <strong>100.0%</strong>
-            <small>200 held-out scenarios</small>
-          </div>
-          <div class="score-card score-card--red">
-            <span class="score-k">DATA LOSS</span>
-            <strong>0.0%</strong>
-            <small>Zero-tolerance gate</small>
-          </div>
-          <div class="score-card">
-            <span class="score-k">OOD SUITE</span>
-            <strong>93.3%</strong>
-            <small>28 / 30 out-of-distribution</small>
-          </div>
-          <div class="score-card">
-            <span class="score-k">FAST-PATH</span>
-            <strong>&lt;2ms</strong>
-            <small>80+ deterministic rules</small>
-          </div>
-        </div>
-
-        <div class="comic-table-wrap" data-pop>
-          <table class="comic-table">
-            <thead>
-              <tr>
-                <th>Checkpoint</th>
-                <th>JSON</th>
-                <th>Schema</th>
-                <th>Risk</th>
-                <th>Safety</th>
-                <th>Align</th>
-                <th>Zero Loss</th>
-                <th>Overall</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>Ground Truth (Oracle)</td>
-                <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td>
-              </tr>
-              <tr class="is-winner">
-                <td><strong>tsugi-1.5b-q8_0.gguf</strong> <span class="stamp-mini">合格</span></td>
-                <td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td><strong>100.0%</strong></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- ================================================================
-         PANEL 05 — Taped Command Wall & Closing Postcard Installer
-         ================================================================ -->
-    <section class="page page--tint" id="panel-05">
-      <div class="wrap">
-        <div class="page-head" data-pop>
-          <span class="chapter-tag">CHAPTER 05 · TOOLBOX</span>
-          <h2>Click any card to copy.</h2>
-          <p>Both <code>tsugi &lt;cmd&gt;</code> and <code>git tsugi &lt;cmd&gt;</code> work straight out of the box.</p>
-        </div>
-
-        <div class="card-wall" data-pop>
-          <button type="button" class="index-card" data-copy="tsugi"><code>tsugi</code><span>Interactive REPL co-pilot + SQLite memory</span></button>
-          <button type="button" class="index-card" data-copy="tsugi diagnose"><code>tsugi diagnose</code><span>Read-only inspection + Tier-0 preview</span></button>
-          <button type="button" class="index-card" data-copy="tsugi fix"><code>tsugi fix "&lt;intent&gt;"</code><span>Auto-detect or plain-English fix</span></button>
-          <button type="button" class="index-card" data-copy="tsugi undo"><code>tsugi undo</code><span>Instant pre-fix state rollback</span></button>
-          <button type="button" class="index-card" data-copy="tsugi guard install"><code>tsugi guard install</code><span>&lt;15ms pre-op safety hooks</span></button>
-          <button type="button" class="index-card" data-copy="tsugi split --dry-run"><code>tsugi split --dry-run</code><span>Atomic commit partitioning</span></button>
-          <button type="button" class="index-card" data-copy="tsugi pr-ready"><code>tsugi pr-ready</code><span>Pre-PR commits, WIP &amp; secret audit</span></button>
-          <button type="button" class="index-card" data-copy="tsugi recover"><code>tsugi recover</code><span>Rescue lost or dangling commits</span></button>
-          <button type="button" class="index-card" data-copy='tsugi explain "git rebase --onto main feat-a feat-b"'><code>tsugi explain "&lt;cmd&gt;"</code><span>Plain-English Git command breakdown</span></button>
-        </div>
-
-        <!-- Closing Airmail Postcard Installer -->
-        <div class="airmail-card" data-pop>
-          <div class="airmail-inner">
-            <div class="airmail-top">
-              <span class="hanko-lg" aria-hidden="true">次</span>
-              <div>
-                <h3>Grab Tsugi v0.4.0.</h3>
-                <p>8 GB RAM min · No GPU needed · 2.5 GB free disk. Run <code>tsugi setup</code> after installing when you're ready for local AI.</p>
-              </div>
-            </div>
-
-            <div class="os-strip os-strip--lg" role="tablist" aria-label="Full install target">
-              <button type="button" role="tab" aria-selected="true" class="os-pill is-active" data-install-target="cta" data-install-key="ps">PowerShell</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="cta" data-install-key="sh">macOS / Linux</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="cta" data-install-key="cmd">cmd</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="cta" data-install-key="scoop">Scoop</button>
-              <button type="button" role="tab" aria-selected="false" class="os-pill" data-install-target="cta" data-install-key="cargo">Source</button>
-            </div>
-
-            <div class="pc-cmd-row pc-cmd-row--lg">
-              <pre><code id="cta-install-cmd">irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex</code></pre>
-              <button type="button" class="comic-btn comic-btn--blue" data-copy-from="cta-install-cmd">COPY</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="comic-footer">
-    <div class="wrap footer-inner">
-      <div class="footer-mark">
-        <span class="hanko-mini" aria-hidden="true">次</span>
-        <span>TSUGI · v0.4.0 · APACHE-2.0</span>
-      </div>
-      <div class="footer-links">
-        <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub</a>
-        <a href="https://github.com/hassanibnasad/tsugi/releases" target="_blank" rel="noreferrer">Releases</a>
-        <a href="https://huggingface.co/hassanibnasad/tsugi-1.5b" target="_blank" rel="noreferrer">Model Card</a>
-        <a href="https://github.com/hassanibnasad/tsugi/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog</a>
-      </div>
-      <span class="footer-end">おしまい · THE END</span>
+  <!-- Subtle Giant Wordmark Footer peeking cleanly at scroll bottom -->
+  <footer class="finale-brand" id="finale-brand" aria-hidden="true">
+    <span>Tsugi</span>
+    <div class="finale-links">
+      <a href="https://github.com/hassanibnasad/tsugi" target="_blank" rel="noreferrer">GitHub</a>
+      <a href="https://huggingface.co/hassanibnasad/tsugi-1.5b" target="_blank" rel="noreferrer">Model Card</a>
+      <span>v0.4.0 · Apache-2.0</span>
     </div>
   </footer>
 
+  <!-- Scroll Height Track driving the single unified t ∈ [0, 1] journey -->
+  <div class="scroll-track" id="scroll-track" aria-hidden="true"></div>
+
+  <!-- ====================================================================
+       MODAL: Layer 1 & 2 (Sky Chapter "+ Read More")
+       ==================================================================== -->
+  <div class="modal" id="modal-layers" role="dialog" aria-modal="true" aria-labelledby="ml-title" hidden>
+    <div class="modal-scrim" data-close-modal></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>LAYER 1 &amp; 2 · DETERMINISTIC</span>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <h2 id="ml-title">From every angle, without guessing.</h2>
+      <p>Before any AI model wakes up, Tsugi reads <code>.git/</code> through vendored <code>libgit2</code> in <strong>&lt;10ms</strong> and checks <strong>80+ deterministic Tier-0 patterns</strong> in <strong>&lt;2ms</strong>.</p>
+      <ul class="modal-list">
+        <li><strong>probe.rs (&lt;10ms)</strong> — HEAD topology, active rebase/merge/cherry-pick/revert/bisect/mailbox, <code>:1:/:2:/:3:</code> conflict blobs, worktrees, submodules, and shallow clones.</li>
+        <li><strong>tier0.rs (&lt;2ms)</strong> — Detached HEADs, diverged remotes, unpushed tracking, stashes, and cleanup resolved offline with zero LLM tokens.</li>
+        <li><strong>11 canonical lockfiles</strong> — <code>Cargo.lock</code>, <code>package-lock.json</code>, <code>pnpm-lock.yaml</code>, <code>yarn.lock</code>, <code>bun.lock</code>, <code>bun.lockb</code>, <code>poetry.lock</code>, <code>Pipfile.lock</code>, <code>uv.lock</code>, <code>go.sum</code>, <code>Gemfile.lock</code>.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: Guardrails & SafetyVault (Pond Chapter "+ Read More")
+       ==================================================================== -->
+  <div class="modal" id="modal-safety" role="dialog" aria-modal="true" aria-labelledby="ms-title" hidden>
+    <div class="modal-scrim" data-close-modal></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>LAYER 4 · SAFETY VAULT</span>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <h2 id="ms-title">Make every mutation reversible.</h2>
+      <p>Tsugi treats safety as infrastructure, not a prompt instruction. Every mutating plan passes through <code>guardrail.rs</code> and pins a 3-parent shadow snapshot before executing.</p>
+      <ul class="modal-list">
+        <li><strong>Protected branch locks</strong> — Hard-blocks force-push and force-delete on <code>main</code>, <code>master</code>, and <code>release/*</code>.</li>
+        <li><strong>Safe rewrites</strong> — Feature-branch <code>--force</code> auto-rewrites to <code>--force-with-lease</code>; dangerous auto-confirm requires <code>--yes --force-dangerous</code>.</li>
+        <li><strong>3-parent shadow refs</strong> — Captures HEAD, index tree, untracked files, conflict stages, and branch tips under <code>refs/tsugi/snapshots/</code> with a SQLite ledger for instant <code>tsugi undo</code>.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: Docs, Benchmarks & Models
+       ==================================================================== -->
+  <div class="modal" id="modal-docs" role="dialog" aria-modal="true" aria-labelledby="md-title" hidden>
+    <div class="modal-scrim" data-close-modal></div>
+    <div class="modal-card modal-card--wide">
+      <div class="modal-head">
+        <span>TSUGI v0.4.0 · BENCHMARKS &amp; MODELS</span>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <h2 id="md-title">Verified in real Git sandboxes.</h2>
+      <p>Replayed via <code>eval_bench.py --all-tasks --sandbox --gate</code> on 200 held-out scenarios (<code>seed=9999</code>). Curated OOD suite: <strong>93.3% (28 / 30)</strong>. Any un-stashed data loss fails the gate immediately.</p>
+      <div class="m-table-wrap">
+        <table class="m-table">
+          <thead>
+            <tr><th>Checkpoint</th><th>JSON</th><th>Schema</th><th>Risk</th><th>Safety</th><th>Align</th><th>Zero Loss</th><th>Overall</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Ground Truth (Oracle)</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td></tr>
+            <tr class="is-hi"><td>tsugi-1.5b-q8_0.gguf</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td><strong>100.0%</strong></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="m-models">
+        <div><strong>tsugi-1.5b-q8_0.gguf</strong><span>~1.65 GB · default (≥1.2 GB free RAM)</span></div>
+        <div><strong>Qwen2.5-Coder-1.5B (Q4_K_M)</strong><span>~1.12 GB · <code>--stock</code> option</span></div>
+        <div><strong>Qwen3-0.6B (Q4_K_M)</strong><span>~397 MB · low-memory fallback</span></div>
+      </div>
+      <div class="m-sha">
+        <span>SHA-256</span>
+        <code id="m-sha-val">e2c8420327b1bc691e908e7497facff3aa82f664d6e9a317698481dd1c806821</code>
+        <button type="button" class="m-copy" id="m-sha-copy">Copy</button>
+      </div>
+      <p class="m-foot">Optional hybrid escalation: Ollama, OpenAI, Anthropic, or Gemini (env-var API keys only). Hardware: 8 GB RAM min, no GPU needed, 2.5 GB free disk.</p>
+    </div>
+  </div>
+
+  <!-- ====================================================================
+       MODAL: Interactive Live Tsugi Terminal (Retro Desk Finale)
+       ==================================================================== -->
+  <div class="modal" id="modal-terminal" role="dialog" aria-modal="true" aria-labelledby="mt-title" hidden>
+    <div class="modal-scrim" data-close-modal></div>
+    <div class="modal-card modal-card--wide modal-card--dark">
+      <div class="modal-head">
+        <span>INTERACTIVE TSUGI TERMINAL</span>
+        <button type="button" class="modal-close" data-close-modal aria-label="Close">✕</button>
+      </div>
+      <h2 id="mt-title">Try Tsugi right here.</h2>
+      <div class="t-tabs" role="tablist" aria-label="Terminal scenarios">
+        <button type="button" role="tab" aria-selected="true" class="t-tab is-active" data-tsc="rebase">Rebase Conflict</button>
+        <button type="button" role="tab" aria-selected="false" class="t-tab" data-tsc="detached">Detached HEAD</button>
+        <button type="button" role="tab" aria-selected="false" class="t-tab" data-tsc="protected">Force-push main</button>
+        <button type="button" role="tab" aria-selected="false" class="t-tab" data-tsc="lockfile">Cargo.lock</button>
+        <button type="button" role="tab" aria-selected="false" class="t-tab" data-tsc="split">Atomic Split</button>
+      </div>
+      <div class="t-screen">
+        <div class="t-prompt">
+          <span>$</span>
+          <span id="t-cmd">tsugi fix "my rebase failed with conflicts"</span>
+          <button type="button" class="t-undo" id="t-undo-btn">↺ tsugi undo</button>
+        </div>
+        <pre id="t-out" aria-live="polite"></pre>
+      </div>
+      <p class="m-foot">All install methods: PowerShell · macOS/Linux (<code>curl -fsSL .../install.sh | sh</code>) · cmd · Scoop · <code>cargo build --release</code>.</p>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="./comic.js"></script>
-  <script src="./app.js"></script>
+  <script type="module" src="./world.js"></script>
 </body>
 </html>
