@@ -1,7 +1,7 @@
 /* ==========================================================================
    TSUGI (次) v0.4.0 — Grids × Kintsugi Design System
    Monochrome obsidian / charcoal / bone paired with #ECD06F kintsugi gold.
-   Zero backdrop-filter, zero drop-shadow, zero neon glow, zero pulsing dots.
+   Crisp hairline boundaries, opaque polarity backing, zero neon blur.
    ========================================================================== */
 
 :root {
@@ -150,7 +150,7 @@ html[data-polarity="light"] .scroll-rail-fill {
   background: var(--gold-deep);
 }
 
-/* Corner-Framed Minimal Chrome (Opaque Polarity-Matched Backing, 0 backdrop-filter) */
+/* Corner-Framed Minimal Chrome (Opaque Polarity-Matched Backing) */
 .corner-chrome {
   position: fixed;
   top: 0;
