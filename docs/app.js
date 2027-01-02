@@ -1,701 +1,897 @@
-(() => {
+/* ==========================================================================
+   TSUGI (次) v0.4.0 — Interactive Showcase Engine
+   Scroll choreography, perspective simulator (6 scenarios + undo),
+   4-layer architecture & risk tier inspectors, CLI command filter,
+   OS installer switcher, index drawer, and accessibility controls.
+   ========================================================================== */
+
+(function initTsugiShowcase() {
   "use strict";
 
-  const root = document.documentElement;
+  const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const coarsePointerQuery = window.matchMedia("(pointer: coarse)");
+
+  function isReducedMotion() {
+    return reducedMotionQuery.matches;
+  }
 
   /* ------------------------------------------------------------------------
-     Install Snippets (verbatim from README.md)
+     Toast & Safe Clipboard
      ------------------------------------------------------------------------ */
-  const INSTALL_CMDS = {
-    ps: "irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex",
-    sh: "curl -fsSL https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.sh | sh",
-    cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex"',
-    scoop: "scoop bucket add tsugi https://github.com/hassanibnasad/tsugi\nscoop install tsugi",
-    cargo: "git clone https://github.com/hassanibnasad/tsugi.git\ncd tsugi\ncargo build --release",
-  };
-
-  /* ------------------------------------------------------------------------
-     Interactive Simulator Data (grounded in tsugi_plan.gbnf & repo layers)
-     ------------------------------------------------------------------------ */
-  const SCENARIOS = {
-    rebase: {
-      command: 'tsugi fix "my rebase failed with conflicts"',
-      latency: "~0.4s · LOCAL SLM",
-      sourceNote: "Illustrative replay matching Layer 1–4 pipeline & tsugi_plan.gbnf",
-      lines: [
-        { cls: "muted", text: "[probe.rs · 7ms]      state=REBASE_IN_PROGRESS  conflicts=1  dirty=2  branch=feat/auth" },
-        { cls: "muted", text: "[daemon.rs]           llama-server warm (tsugi-1.5b-q8_0.gguf, mmap, q8_0 KV)" },
-        { cls: "gold",  text: "[engine.rs]           grammar=tsugi_plan.gbnf  risk_tier=MUTATING_SAFE" },
-        { cls: "muted", text: "[guardrail.rs]        protected-branch check OK  shell-injection check OK" },
-        { cls: "gold",  text: "[safety_vault.rs]     3-parent snapshot pinned -> refs/tsugi/snapshots/20270101-r9a" },
-        { cls: "cmd",   text: "  1/2  git stash push -u -m 'tsugi pre-rebase snapshot'" },
-        { cls: "cmd",   text: "  2/2  git rebase origin/main" },
-        { cls: "ok",    text: "✓ Resolved cleanly. Undo anytime with: tsugi undo" },
-      ],
-      undoLines: [
-        { cls: "gold",  text: "$ tsugi undo" },
-        { cls: "muted", text: "[safety_vault.rs]     reading latest snapshot from ledger.sqlite..." },
-        { cls: "cmd",   text: "  restore HEAD         -> refs/heads/feat/auth" },
-        { cls: "cmd",   text: "  restore branch tips  -> 4 local refs verified" },
-        { cls: "cmd",   text: "  restore worktree     -> 2 uncommitted files + conflict metadata" },
-        { cls: "ok",    text: "✓ Repository restored to exact pre-fix state." },
-      ],
-      json: {
-        root_cause: "Interrupted rebase against updated origin/main with uncommitted working tree edits",
-        risk_tier: "MUTATING_SAFE",
-        execution_steps: [
-          {
-            cmd: "git stash push -u -m 'pre-rebase snapshot'",
-            explanation: "Protect dirty and untracked working tree changes before replaying commits",
-            requires_confirmation: false,
-          },
-          {
-            cmd: "git rebase origin/main",
-            explanation: "Replay local feature commits onto updated upstream base",
-            requires_confirmation: false,
-          },
-        ],
-        rollback_cmd: "git rebase --abort",
-      },
-      vault: [
-        "SNAPSHOT REF     refs/tsugi/snapshots/20270101-r9a",
-        "COMMIT PARENTS   3 (HEAD, index tree, untracked tree)",
-        "CAPTURED STATE   MERGE_HEAD / rebase-merge/ metadata",
-        "BRANCH TIPS      refs/heads/main, refs/heads/feat/auth",
-        "AUDIT LEDGER     ~/.tsugi/ledger.sqlite (WAL + busy_timeout)",
-        "IDENTITY LOOKUP  git config --get-regexp ^user\\.(name|email)$",
-      ].join("\n"),
-    },
-
-    detached: {
-      command: "tsugi fix",
-      latency: "1.4ms · TIER-0",
-      sourceNote: "Handled deterministically by tier0.rs — zero LLM invocation",
-      lines: [
-        { cls: "muted", text: "[probe.rs · 4ms]      state=DETACHED_HEAD  head=8f2c1a9  ahead_of_main=2" },
-        { cls: "gold",  text: "[tier0.rs · 1.4ms]    matched pattern #12: detached_head_with_commits" },
-        { cls: "muted", text: "[inference_router]    LLM skipped (deterministic fast-path hit)" },
-        { cls: "gold",  text: "[safety_vault.rs]     snapshot pinned -> refs/tsugi/snapshots/20270101-d2k" },
-        { cls: "cmd",   text: "  1/1  git switch -c rescued/8f2c1a9" },
-        { cls: "ok",    text: "✓ Your 2 commits are now anchored on branch rescued/8f2c1a9." },
-      ],
-      undoLines: [
-        { cls: "gold",  text: "$ tsugi undo" },
-        { cls: "cmd",   text: "  git update-ref --no-deref HEAD 8f2c1a9" },
-        { cls: "ok",    text: "✓ Restored detached HEAD 8f2c1a9 cleanly." },
-      ],
-      json: {
-        root_cause: "HEAD is detached with 2 commits not reachable from any local branch",
-        risk_tier: "MUTATING_SAFE",
-        execution_steps: [
-          {
-            cmd: "git switch -c rescued/8f2c1a9",
-            explanation: "Create and attach a branch at current HEAD so commits cannot be garbage-collected",
-            requires_confirmation: false,
-          },
-        ],
-        rollback_cmd: "git update-ref --no-deref HEAD 8f2c1a9",
-      },
-      vault: [
-        "SNAPSHOT REF     refs/tsugi/snapshots/20270101-d2k",
-        "DETACHED HASH    8f2c1a9 (restored via git update-ref --no-deref HEAD)",
-        "LLM INVOCATION   NONE (Tier-0 deterministic handler)",
-        "TIME TO PLAN     <2ms",
-      ].join("\n"),
-    },
-
-    protected: {
-      command: 'tsugi fix --yes "force push main"',
-      latency: "6ms · GUARDRAIL",
-      sourceNote: "Protected-branch policy in guardrail.rs blocks rewrite unless explicitly configured",
-      lines: [
-        { cls: "muted", text: "[probe.rs · 5ms]      branch=main (protected)  diverged=+1/-3" },
-        { cls: "danger", text: "[guardrail.rs]        BLOCKED: force-push on protected branch 'main'" },
-        { cls: "muted", text: "                      protected patterns: main, master, release/*" },
-        { cls: "muted", text: "                      note: feature-branch --force auto-rewrites to --force-with-lease" },
-        { cls: "gold",  text: "  policy override     requires allow_protected_branch_rewrite: true in config.json" },
-        { cls: "ok",    text: "✓ Zero mutations executed. Remote history untouched." },
-      ],
-      undoLines: [
-        { cls: "muted", text: "$ tsugi undo" },
-        { cls: "ok",    text: "Nothing to roll back — guardrail halted execution before any mutation." },
-      ],
-      json: {
-        root_cause: "Requested force-push targets protected branch 'main'",
-        risk_tier: "HISTORY_REWRITE",
-        execution_steps: [
-          {
-            cmd: "git status --short --branch",
-            explanation: "Blocked unsafe push; suggest inspecting divergence or opening a PR from a feature branch",
-            requires_confirmation: true,
-          },
-        ],
-        rollback_cmd: "none (blocked pre-execution)",
-      },
-      vault: [
-        "MUTATION STATUS  HALTED BEFORE SNAPSHOT",
-        "PROTECTED REFS   main, master, release/*",
-        "AUTO-CONFIRM     --yes refused on HISTORY_REWRITE without --force-dangerous",
-        "SHELL SAFETY     non-git execution blocked in standard Git mode",
-      ].join("\n"),
-    },
-
-    lockfile: {
-      command: 'tsugi fix "resolve Cargo.lock merge conflict"',
-      latency: "1.1ms + verify",
-      sourceNote: "Canonical 11-lockfile registry in conflict_facts.rs + merge_resolver/",
-      lines: [
-        { cls: "muted", text: "[probe.rs · 6ms]      conflicts=1  path=Cargo.lock" },
-        { cls: "gold",  text: "[conflict_facts.rs]   matched canonical lockfile (1 of 11 supported)" },
-        { cls: "muted", text: "[merge_resolver]      deterministic regen — zero LLM tokens spent" },
-        { cls: "gold",  text: "[safety_vault.rs]     snapshot_conflict_metadata saved (:1:, :2:, :3: stages)" },
-        { cls: "cmd",   text: "  1/2  git checkout --ours -- Cargo.lock" },
-        { cls: "cmd",   text: "  2/2  cargo generate-lockfile" },
-        { cls: "ok",    text: "✓ Cargo.lock regenerated cleanly. Verify command passed." },
-      ],
-      undoLines: [
-        { cls: "gold",  text: "$ tsugi undo" },
-        { cls: "cmd",   text: "  restore unmerged index stages (:1: base, :2: ours, :3: theirs)" },
-        { cls: "ok",    text: "✓ Exact pre-resolution conflict state restored." },
-      ],
-      json: {
-        root_cause: "Merge conflict inside canonical lockfile Cargo.lock",
-        risk_tier: "MUTATING_SAFE",
-        execution_steps: [
-          {
-            cmd: "git checkout --ours -- Cargo.lock",
-            explanation: "Clear conflict markers before deterministic lockfile regeneration",
-            requires_confirmation: false,
-          },
-          {
-            cmd: "cargo generate-lockfile",
-            explanation: "Regenerate coherent dependency graph from Cargo.toml",
-            requires_confirmation: false,
-          },
-        ],
-        rollback_cmd: "tsugi undo",
-      },
-      vault: [
-        "SNAPSHOT REF     refs/tsugi/snapshots/20270101-l11",
-        "STAGE BLOBS      :1: ancestor, :2: ours, :3: theirs preserved",
-        "REGISTRY COUNT   11 lockfiles (Cargo, npm, pnpm, yarn, bun, poetry, Pipfile, uv, go.sum, Gemfile)",
-        "REPAIR LOOP      bounded 2..=4 iterations if verify fails",
-      ].join("\n"),
-    },
-
-    recover: {
-      command: "tsugi recover --limit 20",
-      latency: "18ms · READ_ONLY",
-      sourceNote: "Local reflog & fsck archaeology in recover.rs — no cloud backups needed",
-      lines: [
-        { cls: "muted", text: "[recover.rs · 18ms]   scanning reflog + dangling commit objects..." },
-        { cls: "gold",  text: "  1. a91f0c2  2h ago   feat(auth): add token rotation   [reflog HEAD@{4}]" },
-        { cls: "gold",  text: "  2. 4c8be11  6h ago   fix(ci): pin Windows test env    [dangling commit]" },
-        { cls: "muted", text: "  3. 1f0d92a  1d ago   WIP: scratch experiment          [dangling commit]" },
-        { cls: "ok",    text: "✓ Read-only scan complete. Use `git branch rescue <sha>` to recover." },
-      ],
-      undoLines: [
-        { cls: "muted", text: "$ tsugi undo" },
-        { cls: "ok",    text: "Nothing to roll back — `tsugi recover` is strictly READ_ONLY." },
-      ],
-      json: {
-        root_cause: "User requested archaeology for reset or orphaned commits",
-        risk_tier: "READ_ONLY",
-        execution_steps: [
-          {
-            cmd: "git reflog -n 20",
-            explanation: "Inspect recent local HEAD movements to locate unreachable commits",
-            requires_confirmation: false,
-          },
-        ],
-        rollback_cmd: "none (read-only)",
-      },
-      vault: [
-        "MUTATION STATUS  NONE (READ_ONLY)",
-        "DATA SOURCE      local .git/logs/HEAD + git fsck --unreachable",
-        "NETWORK CALLS    0",
-      ].join("\n"),
-    },
-
-    split: {
-      command: "tsugi split --dry-run",
-      latency: "~0.3s · GBNF SPLIT",
-      sourceNote: "Uses tier0_split.rs + grammars/tsugi_split.gbnf",
-      lines: [
-        { cls: "muted", text: "[probe.rs · 6ms]      modified=5  untracked=1  scratch=1" },
-        { cls: "gold",  text: "[split_inference]     grammar=tsugi_split.gbnf  clusters=2" },
-        { cls: "cmd",   text: "  Cluster 1 · feat(parser): handle empty header edge case" },
-        { cls: "muted", text: "    • src/parser.rs" },
-        { cls: "muted", text: "    • tests/parser_edge.rs" },
-        { cls: "cmd",   text: "  Cluster 2 · docs(readme): document Windows cmd one-liner" },
-        { cls: "muted", text: "    • README.md" },
-        { cls: "muted", text: "  Left unstaged (scratch): debug.log" },
-        { cls: "ok",    text: "✓ Dry-run complete. Re-run `tsugi split` to commit progressively." },
-      ],
-      undoLines: [
-        { cls: "muted", text: "$ tsugi undo" },
-        { cls: "ok",    text: "Nothing to roll back — `--dry-run` makes zero modifications." },
-      ],
-      json: {
-        root_cause: "Multiple unrelated working-tree edits ready to partition into atomic commits",
-        risk_tier: "MUTATING_SAFE",
-        execution_steps: [
-          {
-            cmd: "git add src/parser.rs tests/parser_edge.rs",
-            explanation: "Stage parser fix and matching regression test together",
-            requires_confirmation: false,
-          },
-          {
-            cmd: "git add README.md",
-            explanation: "Stage documentation update separately",
-            requires_confirmation: false,
-          },
-        ],
-        rollback_cmd: "git reset --mixed HEAD~2",
-      },
-      vault: [
-        "GRAMMAR          grammars/tsugi_split.gbnf",
-        "SCRATCH FILTER   *.log, *.tmp, .env.local left uncommitted",
-        "COVERAGE GUARD   remainder reconciliation ensures zero dropped source files",
-      ].join("\n"),
-    },
-  };
-
-  /* ------------------------------------------------------------------------
-     Helpers
-     ------------------------------------------------------------------------ */
-  let toastTimer = null;
   const toastEl = document.getElementById("toast");
+  let toastTimer = null;
 
   function showToast(msg) {
     if (!toastEl) return;
     toastEl.textContent = msg;
     toastEl.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
+    if (toastTimer) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
       toastEl.hidden = true;
     }, 2200);
   }
 
-  async function copyText(text, btn) {
+  async function copyText(text, label) {
     try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-    }
-
-    if (btn) {
-      const label = btn.querySelector(".copy-label");
-      const orig = label ? label.textContent : btn.textContent;
-      btn.classList.add("is-copied");
-      if (label) label.textContent = "COPIED";
-      else btn.textContent = "COPIED";
-      setTimeout(() => {
-        btn.classList.remove("is-copied");
-        if (label) label.textContent = orig;
-        else btn.textContent = orig;
-      }, 1500);
-    }
-
-    showToast("Copied to clipboard");
-  }
-
-  /* ------------------------------------------------------------------------
-     Grid Overlay Toggle & Live HUD Coordinates
-     ------------------------------------------------------------------------ */
-  const gridToggle = document.getElementById("grid-toggle");
-  const gridToggleState = document.getElementById("grid-toggle-state");
-  const heroGridBtn = document.getElementById("hero-grid-btn");
-  const coordsEl = document.getElementById("grid-coords");
-  const bpEl = document.getElementById("grid-bp");
-
-  function setGrid(on) {
-    root.dataset.grid = on ? "on" : "off";
-    if (gridToggle) gridToggle.setAttribute("aria-pressed", String(on));
-    if (gridToggleState) gridToggleState.textContent = on ? "ON" : "OFF";
-    if (heroGridBtn) {
-      heroGridBtn.innerHTML = on
-        ? 'Hide 12-col X-ray grid <kbd>G</kbd>'
-        : 'Toggle 12-col X-ray grid <kbd>G</kbd>';
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      showToast(label ? `COPIED: ${label}` : "COPIED TO CLIPBOARD");
+    } catch (_) {
+      showToast("COPY READY");
     }
   }
 
-  function toggleGrid() {
-    setGrid(root.dataset.grid !== "on");
-  }
-
-  gridToggle?.addEventListener("click", toggleGrid);
-  heroGridBtn?.addEventListener("click", toggleGrid);
-
-  function updateBreakpoint() {
-    if (!bpEl) return;
-    const w = window.innerWidth;
-    bpEl.textContent = w <= 560 ? "MOBILE 4-COL" : w <= 780 ? "TABLET 6-COL" : "DESKTOP 12-COL";
-  }
-  updateBreakpoint();
-  window.addEventListener("resize", updateBreakpoint, { passive: true });
-
-  window.addEventListener(
-    "pointermove",
-    (e) => {
-      if (root.dataset.grid !== "on" || !coordsEl) return;
-      const x = String(Math.round(e.clientX)).padStart(4, "0");
-      const y = String(Math.round(e.clientY)).padStart(4, "0");
-      coordsEl.textContent = `X:${x} Y:${y}`;
-    },
-    { passive: true }
-  );
-
   /* ------------------------------------------------------------------------
-     Chaos / Guardrails Toggle + Kintsugi Repair Flash
+     Scroll Progress, Polarity Sync & Chapter 01 Fracture Seam Drawing
      ------------------------------------------------------------------------ */
-  const modeToggle = document.getElementById("mode-toggle");
-  const modeToggleLabel = document.getElementById("mode-toggle-label");
-  const heroStatusText = document.getElementById("hero-status-text");
-  const repairFlash = document.getElementById("repair-flash");
-  const btnRepair = document.getElementById("btn-repair");
+  const scrollRailFill = document.getElementById("scroll-rail-fill");
+  const activeChapterLabel = document.getElementById("active-chapter-label");
+  const chapters = Array.from(document.querySelectorAll(".chapter[data-chapter]"));
 
-  function triggerRepairFlash() {
-    if (!repairFlash) return;
-    repairFlash.classList.remove("is-playing");
-    void repairFlash.offsetWidth;
-    repairFlash.classList.add("is-playing");
+  const narrativeStage = document.getElementById("narrative-stage");
+  const fractureGoldSeam = document.getElementById("fracture-gold-seam");
+  const fractureGoldBranch = document.getElementById("fracture-gold-branch");
+  const narrativePct = document.getElementById("narrative-pct");
+  const narrativeStateLabel = document.getElementById("narrative-state-label");
+  const narrativeActs = Array.from(document.querySelectorAll(".narrative-act"));
+
+  let seamLen = 0;
+  let branchLen = 0;
+
+  if (fractureGoldSeam && typeof fractureGoldSeam.getTotalLength === "function") {
+    seamLen = fractureGoldSeam.getTotalLength();
+    fractureGoldSeam.style.strokeDasharray = `${seamLen}`;
+  }
+  if (fractureGoldBranch && typeof fractureGoldBranch.getTotalLength === "function") {
+    branchLen = fractureGoldBranch.getTotalLength();
+    fractureGoldBranch.style.strokeDasharray = `${branchLen}`;
   }
 
-  function setMode(mode, withFlash = false) {
-    const isChaos = mode === "chaos";
-    root.dataset.mode = mode;
-    if (modeToggle) modeToggle.setAttribute("aria-pressed", String(isChaos));
-    if (modeToggleLabel) modeToggleLabel.textContent = isChaos ? "CHAOS" : "GUARDRAILS";
-    if (heroStatusText) {
-      heroStatusText.textContent = isChaos
-        ? "CHAOS VIEW · UNGUARDED"
-        : "APACHE-2.0 · NO CLOUD DEFAULT";
+  let scrollTicking = false;
+
+  function updateScrollChoreography() {
+    scrollTicking = false;
+    const scrollTop = window.scrollY || window.pageYOffset || 0;
+    const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    const pct = Math.max(0, Math.min(100, (scrollTop / maxScroll) * 100));
+
+    if (scrollRailFill) {
+      scrollRailFill.style.width = `${pct.toFixed(2)}%`;
     }
-    if (withFlash && !isChaos) {
-      triggerRepairFlash();
-      showToast("Kintsugi repair complete — guardrails restored");
+
+    // Active chapter & polarity detection near upper third of viewport
+    const probeY = window.innerHeight * 0.28;
+    let activeChapter = chapters[0] || null;
+    for (let i = 0; i < chapters.length; i++) {
+      const rect = chapters[i].getBoundingClientRect();
+      if (rect.top <= probeY && rect.bottom > probeY * 0.5) {
+        activeChapter = chapters[i];
+      }
     }
-  }
 
-  modeToggle?.addEventListener("click", () => {
-    const next = root.dataset.mode === "chaos" ? "guardrails" : "chaos";
-    setMode(next, true);
-  });
+    if (activeChapter) {
+      const polarity = activeChapter.getAttribute("data-polarity") || "dark";
+      const label = activeChapter.getAttribute("data-chapter") || "[00] MONOLITH";
+      if (document.documentElement.getAttribute("data-polarity") !== polarity) {
+        document.documentElement.setAttribute("data-polarity", polarity);
+      }
+      if (activeChapterLabel && activeChapterLabel.textContent !== label) {
+        activeChapterLabel.textContent = label;
+      }
+    }
 
-  btnRepair?.addEventListener("click", () => {
-    setMode("guardrails", true);
-  });
+    // Chapter 01 scroll-scrubbed repair narrative
+    if (narrativeStage) {
+      const rect = narrativeStage.getBoundingClientRect();
+      const totalTravel = Math.max(1, rect.height + window.innerHeight * 0.35);
+      const rawProgress = (window.innerHeight * 0.78 - rect.top) / totalTravel;
+      const p = isReducedMotion() ? 1 : Math.max(0, Math.min(1, rawProgress));
 
-  /* ------------------------------------------------------------------------
-     Mobile Nav
-     ------------------------------------------------------------------------ */
-  const menuToggle = document.getElementById("menu-toggle");
-  const mobileNav = document.getElementById("mobile-nav");
+      narrativeStage.style.setProperty("--p", p.toFixed(3));
 
-  menuToggle?.addEventListener("click", () => {
-    const open = menuToggle.getAttribute("aria-expanded") === "true";
-    menuToggle.setAttribute("aria-expanded", String(!open));
-    if (mobileNav) mobileNav.hidden = open;
-  });
+      if (fractureGoldSeam && seamLen > 0) {
+        fractureGoldSeam.style.strokeDashoffset = `${(seamLen * (1 - p)).toFixed(2)}`;
+      }
+      if (fractureGoldBranch && branchLen > 0) {
+        const bp = Math.max(0, Math.min(1, (p - 0.35) / 0.65));
+        fractureGoldBranch.style.strokeDashoffset = `${(branchLen * (1 - bp)).toFixed(2)}`;
+      }
+      if (narrativePct) {
+        narrativePct.textContent = `${String(Math.round(p * 100)).padStart(2, "0")}%`;
+      }
 
-  mobileNav?.querySelectorAll("a").forEach((a) => {
-    a.addEventListener("click", () => {
-      menuToggle?.setAttribute("aria-expanded", "false");
-      mobileNav.hidden = true;
-    });
-  });
+      let activeActIdx = 0;
+      let stateText = "01 / PROBE";
+      if (p >= 0.66) {
+        activeActIdx = 2;
+        stateText = "03 / SAFETYVAULT";
+      } else if (p >= 0.33) {
+        activeActIdx = 1;
+        stateText = "02 / JOINERY";
+      }
 
-  /* ------------------------------------------------------------------------
-     Scroll Progress Bar
-     ------------------------------------------------------------------------ */
-  const progressBar = document.getElementById("scroll-progress-bar");
-  function updateScrollProgress() {
-    if (!progressBar) return;
-    const max = document.documentElement.scrollHeight - window.innerHeight;
-    const pct = max > 0 ? Math.min(100, Math.max(0, (window.scrollY / max) * 100)) : 0;
-    progressBar.style.width = `${pct.toFixed(2)}%`;
-  }
-  window.addEventListener("scroll", updateScrollProgress, { passive: true });
-  updateScrollProgress();
-
-  /* ------------------------------------------------------------------------
-     Install Tabs (Hero + CTA synced independently)
-     ------------------------------------------------------------------------ */
-  document.querySelectorAll(".install-tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const target = tab.dataset.installTarget;
-      const key = tab.dataset.installKey;
-      const cmd = INSTALL_CMDS[key];
-      if (!target || !cmd) return;
-
-      document.querySelectorAll(`.install-tab[data-install-target="${target}"]`).forEach((t) => {
-        const active = t === tab;
-        t.classList.toggle("is-active", active);
-        t.setAttribute("aria-selected", String(active));
+      if (narrativeStateLabel) {
+        narrativeStateLabel.textContent = stateText;
+      }
+      narrativeActs.forEach((act, idx) => {
+        act.classList.toggle("is-active", idx === activeActIdx);
       });
+    }
+  }
 
-      const codeEl = document.getElementById(`${target}-install-cmd`);
-      if (codeEl) codeEl.textContent = cmd;
-    });
-  });
+  function requestScrollTick() {
+    if (!scrollTicking) {
+      scrollTicking = true;
+      window.requestAnimationFrame(updateScrollChoreography);
+    }
+  }
 
-  document.querySelectorAll("[data-copy-from]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const src = document.getElementById(btn.dataset.copyFrom);
-      if (src) copyText(src.textContent.trim(), btn);
+  window.addEventListener("scroll", requestScrollTick, { passive: true });
+  window.addEventListener("resize", requestScrollTick);
+  reducedMotionQuery.addEventListener("change", updateScrollChoreography);
+
+  /* ------------------------------------------------------------------------
+     Architectural Index Drawer
+     ------------------------------------------------------------------------ */
+  const indexTrigger = document.getElementById("index-trigger");
+  const indexDrawer = document.getElementById("index-drawer");
+  const indexBackdrop = document.getElementById("index-backdrop");
+  const indexClose = document.getElementById("index-close");
+  const drawerCloseLinks = Array.from(document.querySelectorAll("[data-close-drawer]"));
+
+  function openDrawer() {
+    if (!indexDrawer || !indexTrigger) return;
+    indexDrawer.hidden = false;
+    indexTrigger.setAttribute("aria-expanded", "true");
+    if (indexClose) indexClose.focus();
+  }
+
+  function closeDrawer() {
+    if (!indexDrawer || !indexTrigger) return;
+    if (indexDrawer.hidden) return;
+    indexDrawer.hidden = true;
+    indexTrigger.setAttribute("aria-expanded", "false");
+    indexTrigger.focus();
+  }
+
+  if (indexTrigger) {
+    indexTrigger.addEventListener("click", () => {
+      if (indexDrawer && indexDrawer.hidden) openDrawer();
+      else closeDrawer();
     });
+  }
+  if (indexClose) indexClose.addEventListener("click", closeDrawer);
+  if (indexBackdrop) indexBackdrop.addEventListener("click", closeDrawer);
+  drawerCloseLinks.forEach((el) => el.addEventListener("click", closeDrawer));
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && indexDrawer && !indexDrawer.hidden) {
+      closeDrawer();
+    }
   });
 
   /* ------------------------------------------------------------------------
-     Interactive Recovery Simulator
+     Quick OS Install (Hero) & Full OS Installer (Chapter 05)
      ------------------------------------------------------------------------ */
-  const simCmdLine = document.getElementById("sim-command-line");
-  const simLatency = document.getElementById("sim-latency-badge");
-  const simTermOut = document.getElementById("sim-terminal-output");
-  const simJsonOut = document.getElementById("sim-json-output");
-  const simVaultOut = document.getElementById("sim-vault-output");
-  const simSourceNote = document.getElementById("sim-source-note");
-  const simStatePill = document.getElementById("sim-state-pill");
+  const INSTALL_OPTIONS = {
+    pwsh: {
+      cmd: "irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex",
+      note: "Verifies GitHub release SHA-256 checksum, installs tsugi + git-tsugi into ~/.local/bin, and updates PATH cleanly.",
+    },
+    unix: {
+      cmd: "curl -fsSL https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.sh | sh",
+      note: "Detects macOS (Apple Silicon / Intel) or Linux x86_64, verifies .sha256 digest, and installs both tsugi and git-tsugi.",
+    },
+    cmd: {
+      cmd: 'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/hassanibnasad/tsugi/main/install.ps1 | iex"',
+      note: "Runs the verified PowerShell installer directly from Windows Command Prompt without changing system policy.",
+    },
+    scoop: {
+      cmd: "scoop bucket add tsugi https://github.com/hassanibnasad/tsugi\nscoop install tsugi",
+      note: "Installs via Scoop on Windows (Homebrew & WinGet manifests are also included under packaging/).",
+    },
+    source: {
+      cmd: "git clone https://github.com/hassanibnasad/tsugi.git\ncd tsugi && cargo build --release",
+      note: "Builds crates/tsugi-cli and crates/tsugi-core with Rust Edition 2024 and vendored libgit2.",
+    },
+  };
 
-  let activeScenario = "rebase";
-  let streamTimers = [];
+  const quickTabs = Array.from(document.querySelectorAll("[data-quick-os]"));
+  const quickCode = document.getElementById("quick-cmd-code");
+  const quickCopy = document.getElementById("quick-cmd-copy");
 
-  function clearStreamTimers() {
-    streamTimers.forEach((id) => clearTimeout(id));
-    streamTimers = [];
+  quickTabs.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-quick-os");
+      const entry = INSTALL_OPTIONS[key];
+      if (!entry) return;
+      quickTabs.forEach((t) => {
+        const active = t === btn;
+        t.classList.toggle("is-active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      if (quickCode) quickCode.textContent = entry.cmd.replace(/\n/g, " && ");
+    });
+  });
+
+  if (quickCopy && quickCode) {
+    quickCopy.addEventListener("click", () => copyText(quickCode.textContent || "", "INSTALL COMMAND"));
   }
 
-  function appendLine(container, item) {
-    const span = document.createElement("span");
-    span.className = `sim-line sim-line--${item.cls || "ink"}`;
-    span.textContent = item.text;
-    container.appendChild(span);
+  const installTabs = Array.from(document.querySelectorAll("[data-install]"));
+  const installCode = document.getElementById("install-code");
+  const installNote = document.getElementById("install-note");
+  const installCopyBtn = document.getElementById("install-copy-btn");
+
+  installTabs.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-install");
+      const entry = INSTALL_OPTIONS[key];
+      if (!entry) return;
+      installTabs.forEach((t) => {
+        const active = t === btn;
+        t.classList.toggle("is-active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      if (installCode) installCode.textContent = entry.cmd;
+      if (installNote) installNote.textContent = entry.note;
+    });
+  });
+
+  if (installCopyBtn && installCode) {
+    installCopyBtn.addEventListener("click", () => copyText(installCode.textContent || "", "INSTALL COMMAND"));
   }
 
-  function renderScenario(key, stream = true) {
-    const data = SCENARIOS[key];
-    if (!data || !simTermOut || !simJsonOut || !simVaultOut) return;
+  /* ------------------------------------------------------------------------
+     Chapter 02 — Interactive Perspective Simulator (6 Scenarios + Undo)
+     ------------------------------------------------------------------------ */
+  const SCENARIOS = {
+    rebase: {
+      route: "ROUTE: LOCAL 1.5B · TSUGI_PLAN.GBNF",
+      risk: "MUTATING_SAFE",
+      cmd: 'tsugi fix "my rebase failed with conflicts"',
+      schemaLabel: "SCHEMA: GRAMMARS/TSUGI_PLAN.GBNF",
+      lines: [
+        { text: "[probe.rs] libgit2 inspected .git/ in 6.4ms -> REBASE_INTERACTIVE paused at 2/4", tone: "muted" },
+        { text: "[probe.rs] Unmerged blobs (:1: base, :2: ours, :3: theirs) in src/auth.rs", tone: "muted" },
+        { text: "[safety_vault.rs] Created 3-parent snapshot refs/tsugi/snapshots/20270102-174201", tone: "gold" },
+        { text: "[daemon.rs] llama-server (b4800, tsugi-1.5b-q8_0.gguf) constrained by tsugi_plan.gbnf", tone: "muted" },
+        { text: "[plan] Risk Tier: MUTATING_SAFE -> 2 verified steps", tone: "gold" },
+        { text: "  1. git checkout --ours src/auth.rs && git add src/auth.rs", tone: "default" },
+        { text: "  2. git rebase --continue", tone: "default" },
+        { text: "[ledger.sqlite] Recorded op_id=412 · Rollback ready via `tsugi undo`", tone: "gold" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[ledger.sqlite] Loaded snapshot refs/tsugi/snapshots/20270102-174201", tone: "muted" },
+        { text: "[safety_vault.rs] Restoring .git/rebase-merge metadata, index stages (:1:/:2:/:3:), and refs/heads/*", tone: "default" },
+        { text: "[undo] Repository restored atomically to pre-fix state (0 bytes lost).", tone: "gold" },
+      ],
+      json: {
+        root_cause: "Interactive rebase paused on conflict in src/auth.rs (step 2/4)",
+        risk_tier: "MUTATING_SAFE",
+        execution_steps: [
+          {
+            cmd: "git checkout --ours src/auth.rs && git add src/auth.rs",
+            explanation: "Stage reconciled hunk for src/auth.rs after inspecting :1:/:2:/:3: blobs",
+            requires_confirmation: false,
+          },
+          {
+            cmd: "git rebase --continue",
+            explanation: "Resume paused interactive rebase onto updated base",
+            requires_confirmation: false,
+          },
+        ],
+        rollback_cmd: "tsugi undo",
+        confidence: 0.98,
+      },
+      vault: [
+        { label: "SNAPSHOT REF", val: "refs/tsugi/snapshots/20270102-174201" },
+        { label: "3-PARENT TREE", val: "P1: HEAD (9d4c2e1) · P2: Index (:1:/:2:/:3:) · P3: Untracked Worktree" },
+        { label: "BRANCH TIPS PINNED", val: "refs/heads/feat/session-auth -> 9d4c2e1 · refs/heads/main -> a18f02b" },
+        { label: "ONGOING OP METADATA", val: ".git/rebase-merge/ (head-name, onto, msgnum=2, end=4)" },
+      ],
+    },
+    detached: {
+      route: "ROUTE: TIER-0 FAST-PATH (<2MS · NO LLM)",
+      risk: "MUTATING_SAFE",
+      cmd: "tsugi fix",
+      schemaLabel: "SCHEMA: DETERMINISTIC TIER-0 REPOSTATE (NO LLM)",
+      lines: [
+        { text: "[probe.rs] libgit2 inspected .git/ in 4.1ms -> HEAD detached at 7e31b40 (2 ahead)", tone: "muted" },
+        { text: "[tier0.rs] Matched canonical scenario: DETACHED_HEAD_WITH_UNREACHABLE_COMMITS (<2ms)", tone: "gold" },
+        { text: "[safety_vault.rs] Pinned detached HEAD tip 7e31b40 in refs/tsugi/snapshots/20270102-174310", tone: "gold" },
+        { text: "[tier0] Executing deterministic rescue without invoking LLM:", tone: "default" },
+        { text: "  1. git switch -c rescue/detached-7e31b40", tone: "default" },
+        { text: "[ledger.sqlite] Attached branch rescue/detached-7e31b40 · 2 commits preserved", tone: "gold" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[safety_vault.rs] git update-ref --no-deref HEAD 7e31b40", tone: "default" },
+        { text: "[safety_vault.rs] Removed temporary branch rescue/detached-7e31b40", tone: "muted" },
+        { text: "[undo] Restored exact detached HEAD state at 7e31b40.", tone: "gold" },
+      ],
+      json: {
+        engine_path: "tier0_fast_path",
+        latency_ms: 1.4,
+        llm_invoked: false,
+        repo_state: {
+          head_detached: true,
+          head_oid: "7e31b40",
+          ahead_commits: 2,
+          dirty_files: 0,
+        },
+        tier0_rule: "DETACHED_HEAD_WITH_UNREACHABLE_COMMITS",
+        risk_tier: "MUTATING_SAFE",
+        action: "git switch -c rescue/detached-7e31b40",
+      },
+      vault: [
+        { label: "SNAPSHOT REF", val: "refs/tsugi/snapshots/20270102-174310" },
+        { label: "DETACHED HEAD TARGET", val: "7e31b40 (restored via git update-ref --no-deref HEAD)" },
+        { label: "BRANCH TIPS PINNED", val: "refs/heads/main -> a18f02b" },
+        { label: "LEDGER ENTRY", val: "op_id=413 · tier0_rule=DETACHED_HEAD_WITH_UNREACHABLE_COMMITS" },
+      ],
+    },
+    protected: {
+      route: "ROUTE: GUARDRAIL.RS · POLICY BLOCKED",
+      risk: "HISTORY_REWRITE",
+      cmd: 'tsugi fix --yes "force push main"',
+      schemaLabel: "SCHEMA: GRAMMARS/TSUGI_PLAN.GBNF + GUARDRAIL POLICY",
+      lines: [
+        { text: "[probe.rs] Active branch: main (protected pattern: main, master, release/*)", tone: "muted" },
+        { text: "[daemon.rs] Candidate plan classified as risk_tier: HISTORY_REWRITE", tone: "muted" },
+        { text: "[guardrail.rs] BLOCKED: protected branch rewrite forbidden (allow_protected_branch_rewrite=false)", tone: "warn" },
+        { text: "[guardrail.rs] NOTE: --yes alone does NOT override HISTORY_REWRITE without --force-dangerous", tone: "warn" },
+        { text: "[guardrail.rs] Safe alternative proposed: create feature branch or use --force-with-lease on non-protected ref", tone: "gold" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[ledger.sqlite] No mutation occurred; guardrail prevented execution before modifying refs/heads/main.", tone: "gold" },
+      ],
+      json: {
+        root_cause: "User requested forced history overwrite on protected branch main",
+        risk_tier: "HISTORY_REWRITE",
+        execution_steps: [
+          {
+            cmd: "git push --force-with-lease origin feat/safe-sync",
+            explanation: "Guardrail blocked rewrite on protected main and rewrote --force to --force-with-lease",
+            requires_confirmation: true,
+          },
+        ],
+        rollback_cmd: "tsugi undo",
+        guardrail_policy: {
+          protected_branches: ["main", "master", "release/*"],
+          allow_protected_branch_rewrite: false,
+          blocked: true,
+          requires_force_dangerous_flag: true,
+        },
+      },
+      vault: [
+        { label: "GUARDRAIL VERDICT", val: "EXECUTION HALTED · ZERO REFS MODIFIED" },
+        { label: "PROTECTED MATCH", val: "refs/heads/main matches [main, master, release/*]" },
+        { label: "FLAG GATE", val: "--yes ignored for HISTORY_REWRITE without --force-dangerous" },
+        { label: "FORCE REWRITE RULE", val: "Feature branch --force automatically rewritten to --force-with-lease" },
+      ],
+    },
+    lockfile: {
+      route: "ROUTE: LAYER 2 DETERMINISTIC LOCKFILE REGEN",
+      risk: "MUTATING_SAFE",
+      cmd: "tsugi fix",
+      schemaLabel: "SCHEMA: DETERMINISTIC CONFLICT_FACTS.RS (NO LLM)",
+      lines: [
+        { text: "[probe.rs] Detected unmerged canonical lockfile: Cargo.lock (28 conflict hunks)", tone: "muted" },
+        { text: "[conflict_facts.rs] Matched Cargo.lock in 11-lockfile registry (zero LLM tokens used)", tone: "gold" },
+        { text: "[safety_vault.rs] Captured conflict metadata + unmerged index stages under refs/tsugi/snapshots/", tone: "gold" },
+        { text: "[tier0.rs] Regenerating deterministically: cargo generate-lockfile", tone: "default" },
+        { text: "[tier0.rs] Verified clean index: git add Cargo.lock (0 conflict markers remaining)", tone: "gold" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[safety_vault.rs] Restored pre-resolution Cargo.lock and unmerged :1:/:2:/:3: stages", tone: "default" },
+        { text: "[undo] Lockfile conflict state restored identically.", tone: "gold" },
+      ],
+      json: {
+        engine_path: "deterministic_lockfile_handler",
+        llm_invoked: false,
+        matched_lockfile: "Cargo.lock",
+        supported_lockfiles: [
+          "Cargo.lock",
+          "package-lock.json",
+          "pnpm-lock.yaml",
+          "yarn.lock",
+          "bun.lock",
+          "bun.lockb",
+          "poetry.lock",
+          "Pipfile.lock",
+          "uv.lock",
+          "go.sum",
+          "Gemfile.lock",
+        ],
+        verification: "cargo generate-lockfile && zero_conflict_markers == true",
+        risk_tier: "MUTATING_SAFE",
+      },
+      vault: [
+        { label: "SNAPSHOT REF", val: "refs/tsugi/snapshots/20270102-174419" },
+        { label: "CONFLICT METADATA", val: "Saved .git/MERGE_HEAD + unmerged Cargo.lock stages (:1:/:2:/:3:)" },
+        { label: "RULE A1B & IMPORTS", val: "Sibling deterministic pre-resolvers active in conflict_facts.rs" },
+        { label: "TOKENS CONSUMED", val: "0 tokens (pure Rust deterministic execution)" },
+      ],
+    },
+    recover: {
+      route: "ROUTE: RECOVER.RS · REFLOG + FSCK (ZERO-MODEL)",
+      risk: "READ_ONLY",
+      cmd: "tsugi recover --limit 20",
+      schemaLabel: "SCHEMA: DETERMINISTIC RECOVER.RS OUTPUT",
+      lines: [
+        { text: "[recover.rs] Scanning git reflog & git fsck --unreachable --no-reflogs...", tone: "muted" },
+        { text: "  01  4b92c11  2027-01-02 16:12  dangling commit  feat(vault): preserve executable mode", tone: "gold" },
+        { text: "  02  c08a5d4  2027-01-02 14:40  reflog HEAD@{4}  wip: temporary parser bench", tone: "default" },
+        { text: "[recover.rs] 2 recoverable commits indexed (READ_ONLY · 0 refs mutated)", tone: "gold" },
+        { text: "  Hint: run `git cherry-pick 4b92c11` or `git branch rescue/4b92c11 4b92c11`", tone: "muted" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[recover.rs] tsugi recover is READ_ONLY — working tree and refs were never modified.", tone: "gold" },
+      ],
+      json: {
+        command: "tsugi recover --limit 20",
+        risk_tier: "READ_ONLY",
+        llm_invoked: false,
+        candidates: [
+          {
+            oid: "4b92c11",
+            source: "fsck_dangling_commit",
+            subject: "feat(vault): preserve executable mode",
+            timestamp: "2027-01-02T16:12:00Z",
+          },
+          {
+            oid: "c08a5d4",
+            source: "reflog_HEAD@{4}",
+            subject: "wip: temporary parser bench",
+            timestamp: "2027-01-02T14:40:00Z",
+          },
+        ],
+      },
+      vault: [
+        { label: "MODE", val: "READ_ONLY · Works with zero downloaded GGUF models" },
+        { label: "SOURCES SCANNED", val: "git reflog + git fsck --unreachable --no-reflogs" },
+        { label: "SAFETY SNAPSHOT", val: "Not required (zero index/ref mutations)" },
+        { label: "RECOVERY TARGETS", val: "2 orphaned commits ready for branch attach or cherry-pick" },
+      ],
+    },
+    split: {
+      route: "ROUTE: SPLIT_INFERENCE · TSUGI_SPLIT.GBNF",
+      risk: "READ_ONLY",
+      cmd: "tsugi split --dry-run",
+      schemaLabel: "SCHEMA: GRAMMARS/TSUGI_SPLIT.GBNF",
+      lines: [
+        { text: "[probe.rs] Detected 5 modified files across 2 logical concerns + 1 scratch file (.env.local)", tone: "muted" },
+        { text: "[split_inference.rs] Enforcing tsugi_split.gbnf (Conventional Commits schema)", tone: "muted" },
+        { text: "  Commit 1: feat(vault): snapshot conflict metadata [src/safety_vault.rs, tests/vault_tx.rs]", tone: "gold" },
+        { text: "  Commit 2: docs(readme): document local ~/.tsugi layout [README.md, CHANGELOG.md]", tone: "gold" },
+        { text: "[tier0_split.rs] Excluded scratch artifact from commit plan: .env.local", tone: "muted" },
+        { text: "[dry-run] Zero commits created. Re-run `tsugi split` to apply with SafetyVault snapshot.", tone: "default" },
+      ],
+      undoLines: [
+        { text: "$ tsugi undo", tone: "gold" },
+        { text: "[split] --dry-run made no changes; if applied, `tsugi undo` resets HEAD and restores unstaged diff.", tone: "gold" },
+      ],
+      json: {
+        summary: "Partition dirty working tree into vault metadata fix and documentation update.",
+        commits: [
+          {
+            commit_type: "feat",
+            scope: "vault",
+            message: "snapshot conflict metadata before batch apply.",
+            explanation: "Groups safety vault implementation with its transactional integration test.",
+            files: ["src/safety_vault.rs", "tests/vault_tx.rs"],
+          },
+          {
+            commit_type: "docs",
+            scope: "readme",
+            message: "document local ~/.tsugi storage layout.",
+            explanation: "Isolates documentation updates from Rust core changes.",
+            files: ["README.md", "CHANGELOG.md"],
+          },
+        ],
+      },
+      vault: [
+        { label: "SCRATCH EXCLUSION", val: ".env.local (*.log, *.tmp, .env.local remain uncommitted)" },
+        { label: "REMAINDER RECONCILIATION", val: "100% of non-scratch dirty files deterministically assigned" },
+        { label: "DRY-RUN STATE", val: "Preview only · 0 commits written until confirmed" },
+        { label: "GRAMMAR", val: "grammars/tsugi_split.gbnf (9 Conventional Commit types)" },
+      ],
+    },
+  };
 
-    activeScenario = key;
-    clearStreamTimers();
+  let activeScenarioKey = "rebase";
+  let activeInspectKey = "terminal";
+  let replayTimers = [];
 
-    if (simCmdLine) simCmdLine.textContent = data.command;
-    if (simLatency) simLatency.textContent = data.latency;
-    if (simSourceNote) simSourceNote.textContent = data.sourceNote;
-    if (simStatePill) simStatePill.textContent = "SNAPSHOT READY";
+  const simConsole = document.getElementById("sim-console");
+  const simPerspectiveWrap = document.getElementById("sim-perspective-wrap");
+  const simScenarioBtns = Array.from(document.querySelectorAll("[data-scenario]"));
+  const simInspectBtns = Array.from(document.querySelectorAll("[data-inspect]"));
+  const simRouteBadge = document.getElementById("sim-route-badge");
+  const simRiskPill = document.getElementById("sim-risk-pill");
+  const simCmdText = document.getElementById("sim-cmd-text");
+  const simTerminalOutput = document.getElementById("sim-terminal-output");
+  const simSchemaLabel = document.getElementById("sim-schema-label");
+  const simJsonOutput = document.getElementById("sim-json-output");
+  const simVaultOutput = document.getElementById("sim-vault-output");
+  const simReplayBtn = document.getElementById("sim-replay-btn");
+  const simUndoBtn = document.getElementById("sim-undo-btn");
+  const simCopyJsonBtn = document.getElementById("sim-copy-json");
+  const simPanelTerminal = document.getElementById("sim-panel-terminal");
+  const simPanelJson = document.getElementById("sim-panel-json");
+  const simPanelVault = document.getElementById("sim-panel-vault");
 
-    simJsonOut.textContent = JSON.stringify(data.json, null, 2);
-    simVaultOut.textContent = data.vault;
-    simTermOut.textContent = "";
+  function clearReplayTimers() {
+    replayTimers.forEach((id) => window.clearTimeout(id));
+    replayTimers = [];
+  }
 
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (!stream || reduced) {
-      data.lines.forEach((line) => appendLine(simTermOut, line));
+  function renderTerminalLines(lines) {
+    if (!simTerminalOutput) return;
+    clearReplayTimers();
+    simTerminalOutput.innerHTML = "";
+
+    const appendLine = (item) => {
+      const div = document.createElement("div");
+      div.className = "sim-line";
+      if (item.tone === "gold") div.classList.add("sim-line--gold");
+      else if (item.tone === "muted") div.classList.add("sim-line--muted");
+      else if (item.tone === "warn") div.classList.add("sim-line--warn");
+      div.textContent = item.text;
+      simTerminalOutput.appendChild(div);
+    };
+
+    if (isReducedMotion()) {
+      lines.forEach(appendLine);
       return;
     }
 
-    data.lines.forEach((line, idx) => {
-      const id = setTimeout(() => appendLine(simTermOut, line), idx * 105);
-      streamTimers.push(id);
+    lines.forEach((item, idx) => {
+      const t = window.setTimeout(() => appendLine(item), idx * 95);
+      replayTimers.push(t);
     });
   }
 
-  document.querySelectorAll(".sim-scenario").forEach((btn) => {
+  function renderScenario(key, showUndo) {
+    const sc = SCENARIOS[key];
+    if (!sc) return;
+    activeScenarioKey = key;
+
+    if (simRouteBadge) simRouteBadge.textContent = sc.route;
+    if (simRiskPill) simRiskPill.textContent = sc.risk;
+    if (simCmdText) simCmdText.textContent = sc.cmd;
+    if (simSchemaLabel) simSchemaLabel.textContent = sc.schemaLabel;
+    if (simJsonOutput) {
+      const codeEl = simJsonOutput.querySelector("code") || simJsonOutput;
+      codeEl.textContent = JSON.stringify(sc.json, null, 2);
+    }
+    if (simVaultOutput) {
+      simVaultOutput.innerHTML = sc.vault
+        .map(
+          (cell) =>
+            `<div class="vault-cell"><span class="vault-cell-label">${cell.label}</span><div class="vault-cell-val">${cell.val}</div></div>`
+        )
+        .join("");
+    }
+
+    renderTerminalLines(showUndo ? sc.undoLines : sc.lines);
+  }
+
+  function setInspectTab(tabKey) {
+    activeInspectKey = tabKey;
+    simInspectBtns.forEach((btn) => {
+      const active = btn.getAttribute("data-inspect") === tabKey;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    if (simPanelTerminal) simPanelTerminal.hidden = tabKey !== "terminal";
+    if (simPanelJson) simPanelJson.hidden = tabKey !== "json";
+    if (simPanelVault) simPanelVault.hidden = tabKey !== "vault";
+  }
+
+  simScenarioBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".sim-scenario").forEach((b) => {
+      const key = btn.getAttribute("data-scenario");
+      if (!key || !SCENARIOS[key]) return;
+      simScenarioBtns.forEach((b) => {
         const active = b === btn;
         b.classList.toggle("is-active", active);
-        b.setAttribute("aria-selected", String(active));
+        b.setAttribute("aria-selected", active ? "true" : "false");
       });
-      renderScenario(btn.dataset.scenario, true);
+      renderScenario(key, false);
     });
   });
 
-  document.querySelectorAll(".xray-tab").forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const target = tab.dataset.xray;
-      document.querySelectorAll(".xray-tab").forEach((t) => {
-        const active = t === tab;
-        t.classList.toggle("is-active", active);
-        t.setAttribute("aria-selected", String(active));
-      });
-      ["terminal", "json", "vault"].forEach((name) => {
-        const pane = document.getElementById(`sim-pane-${name}`);
-        if (!pane) return;
-        const show = name === target;
-        pane.hidden = !show;
-        pane.classList.toggle("is-active", show);
-      });
+  simInspectBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-inspect");
+      if (key) setInspectTab(key);
     });
   });
 
-  document.getElementById("sim-replay-btn")?.addEventListener("click", () => {
-    renderScenario(activeScenario, true);
-  });
-
-  document.getElementById("sim-undo-btn")?.addEventListener("click", () => {
-    const data = SCENARIOS[activeScenario];
-    if (!data || !simTermOut) return;
-    clearStreamTimers();
-    // Switch to terminal tab so rollback replay is visible
-    document.querySelector('.xray-tab[data-xray="terminal"]')?.click();
-    simTermOut.textContent = "";
-    if (simStatePill) simStatePill.textContent = "ROLLING BACK...";
-    data.undoLines.forEach((line, idx) => {
-      const id = setTimeout(() => {
-        appendLine(simTermOut, line);
-        if (idx === data.undoLines.length - 1 && simStatePill) {
-          simStatePill.textContent = "ROLLED BACK";
-        }
-      }, idx * 95);
-      streamTimers.push(id);
+  if (simReplayBtn) {
+    simReplayBtn.addEventListener("click", () => {
+      setInspectTab("terminal");
+      renderScenario(activeScenarioKey, false);
     });
-  });
-
-  renderScenario("rebase", false);
-
-  /* ------------------------------------------------------------------------
-     Architecture Layer Focus Rail
-     ------------------------------------------------------------------------ */
-  const archGold = document.getElementById("arch-flow-gold");
-  const archCards = document.querySelectorAll(".arch-card");
-
-  function focusLayer(card) {
-    const idx = Math.max(0, Math.min(3, Number(card.dataset.layer || 1) - 1));
-    archCards.forEach((c) => c.classList.toggle("is-focused", c === card));
-    if (archGold) archGold.style.transform = `translateX(${idx * 100}%)`;
   }
 
-  archCards.forEach((card) => {
-    card.addEventListener("mouseenter", () => focusLayer(card));
-    card.addEventListener("focus", () => focusLayer(card));
-    card.addEventListener("click", () => focusLayer(card));
-  });
+  if (simUndoBtn) {
+    simUndoBtn.addEventListener("click", () => {
+      setInspectTab("terminal");
+      renderScenario(activeScenarioKey, true);
+    });
+  }
+
+  if (simCopyJsonBtn && simJsonOutput) {
+    simCopyJsonBtn.addEventListener("click", () => {
+      copyText(simJsonOutput.textContent || "", "SIMULATOR JSON");
+    });
+  }
+
+  // Subtle cursor-driven 3D perspective tilt (±2.5deg, desktop pointer only)
+  if (simPerspectiveWrap && simConsole) {
+    simPerspectiveWrap.addEventListener("pointermove", (ev) => {
+      if (isReducedMotion() || coarsePointerQuery.matches) return;
+      const rect = simPerspectiveWrap.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const nx = (ev.clientX - rect.left) / rect.width - 0.5;
+      const ny = (ev.clientY - rect.top) / rect.height - 0.5;
+      const rotY = Math.max(-2.5, Math.min(2.5, nx * 5));
+      const rotX = Math.max(-2.5, Math.min(2.5, -ny * 5));
+      simConsole.style.setProperty("--tilt-x", `${rotX.toFixed(2)}deg`);
+      simConsole.style.setProperty("--tilt-y", `${rotY.toFixed(2)}deg`);
+    });
+
+    simPerspectiveWrap.addEventListener("pointerleave", () => {
+      simConsole.style.setProperty("--tilt-x", "0deg");
+      simConsole.style.setProperty("--tilt-y", "0deg");
+    });
+  }
+
+  renderScenario(activeScenarioKey, false);
 
   /* ------------------------------------------------------------------------
-     Risk Tier Interactive Policy Readout
+     Chapter 03 — 4-Layer Architecture, Risk Tiers, GBNF & SHA Copy
      ------------------------------------------------------------------------ */
-  const TIER_POLICIES = {
-    READ_ONLY:
-      "READ_ONLY: status, reflog, rev-list, cherry, describe, shortlog, count-objects. Auto-allowed in bounded INSPECT loops with zero disk mutations.",
-    MUTATING_SAFE:
-      "MUTATING_SAFE: stash, switch, fetch, restore --staged. Pinned in SafetyVault first; eligible for `--yes` auto-confirmation.",
-    MUTATING_DANGEROUS:
-      "MUTATING_DANGEROUS: clean, hard reset, single-file restore. Always prompts unless both `--yes --force-dangerous` are passed explicitly.",
-    HISTORY_REWRITE:
-      "HISTORY_REWRITE: rebase, amend, reset --soft, force-push. Hard-blocks main, master, release/* and rewrites feature `--force` to `--force-with-lease`.",
+  const ARCH_LAYERS = [
+    {
+      module: "CRATES/TSUGI-CORE/SRC/PROBE.RS",
+      latency: "<10ms",
+      title: "Vendored libgit2 State Fact Sheet",
+      desc: "Directly queries Git object databases and index stages via git2 = \"0.21\" without fragile shell pipelines. Produces a bounded RepoState summary covering ongoing ops, unmerged stage blobs (:1:/:2:/:3:), branch divergence, worktrees, submodules, shallow clones, and large staged files.",
+      bullets: [
+        "Zero-LLM read-only snapshot used by both Tier-0 and escalated models.",
+        "Extracts ancestor (:1:), ours (:2:), and theirs (:3:) hunks for 3-way merge reasoning.",
+        "Feeds deterministic facts to prevent clean-tree hallucinations.",
+      ],
+    },
+    {
+      module: "CRATES/TSUGI-CORE/SRC/TIER0.RS + CONFLICT_FACTS.RS",
+      latency: "<2ms",
+      title: "80+ Canonical Fast-Path Rules & 11 Lockfiles",
+      desc: "Pattern-matches 80+ deterministic Git scenarios in under 2ms with zero LLM invocation. Includes deterministic pre-resolution for Rule A1b (whitespace/blank-line one-sided no-ops relative to base), non-colliding import order, and 11 canonical lockfiles.",
+      bullets: [
+        "Supports Cargo.lock, package-lock.json, pnpm-lock.yaml, yarn.lock, bun.lock, bun.lockb, poetry.lock, Pipfile.lock, uv.lock, go.sum, Gemfile.lock.",
+        "Handles detached HEADs, multi-remote ambiguity, shallow clones, and tier0_split partitioning.",
+        "Executes immediately after binary install before downloading any AI model.",
+      ],
+    },
+    {
+      module: "CRATES/TSUGI-CORE/SRC/DAEMON.RS + ENGINE.RS + READ_TOOLS.RS",
+      latency: "~0.4s",
+      title: "CPU-Tuned Local Daemon, 5 GBNF Grammars & Hybrid Escalation",
+      desc: "Auto-manages idle-timeout llama-server (b4800) with mmap, physical CPU thread tuning, q8_0 KV-cache quantization, cache_prompt reuse, and 300s idle shutdown. Enforces 5 GBNF grammars and 6 bounded read-only codebase tools, with optional OpenAiCompatible / Anthropic / Gemini escalation.",
+      bullets: [
+        "6 read-only tools: read_file, search_code, search_regex, list_files, git_show_commit, list_all_conflicts.",
+        "Optional escalation loads TSUGI.md -> AGENTS.md -> CLAUDE.md and runs a bounded 2..=4 (default 3) verify/repair loop.",
+        "API keys come solely from env vars (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY) and are redacted in output.",
+      ],
+    },
+    {
+      module: "CRATES/TSUGI-CORE/SRC/GUARDRAIL.RS + SAFETY_VAULT.RS + LEDGER.RS",
+      latency: "ATOMIC",
+      title: "Protected-Branch Locks, 3-Parent Snapshots & SQLite Ledger",
+      desc: "Hard-blocks force-push and force-delete on main, master, and release/*, rewrites feature --force to --force-with-lease, and requires --yes --force-dangerous for dangerous/history-rewrite plans. Captures 3-parent snapshots under refs/tsugi/snapshots/ and local refs/heads/* tips.",
+      bullets: [
+        "Uses git config --get-regexp ^user\\.(name|email)$ directly so snapshots succeed even without global Git identity.",
+        "tsugi guard install provides <15ms automatic pre-operation safety hooks.",
+        "~/.tsugi/ledger.sqlite (rusqlite = \"0.40\") persists audit trails, snapshots, and REPL session_turns.",
+      ],
+    },
+  ];
+
+  const archBtns = Array.from(document.querySelectorAll("[data-layer]"));
+  const archModule = document.getElementById("arch-detail-module");
+  const archLatency = document.getElementById("arch-detail-latency");
+  const archTitle = document.getElementById("arch-detail-title");
+  const archDesc = document.getElementById("arch-detail-desc");
+  const archBullets = document.getElementById("arch-detail-bullets");
+
+  archBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-layer"));
+      const item = ARCH_LAYERS[idx];
+      if (!item) return;
+      archBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      if (archModule) archModule.textContent = item.module;
+      if (archLatency) archLatency.textContent = item.latency;
+      if (archTitle) archTitle.textContent = item.title;
+      if (archDesc) archDesc.textContent = item.desc;
+      if (archBullets) {
+        archBullets.innerHTML = item.bullets.map((b) => `<li>${b}</li>`).join("");
+      }
+    });
+  });
+
+  const RISK_POLICIES = {
+    READ_ONLY: {
+      code: "TIER 01 · READ_ONLY",
+      title: "Zero-mutation diagnostic inspection",
+      desc: "Executes pure observation commands (status, log, rev-list, diff, reflog, cherry, for-each-ref, describe) without altering the index, working tree, or branch refs.",
+      confirm: "None required",
+      vault: "Read-only (no snapshot needed)",
+      guard: "Shell injection & non-Git binary check active",
+    },
+    MUTATING_SAFE: {
+      code: "TIER 02 · MUTATING_SAFE",
+      title: "Reversible worktree & staging adjustments",
+      desc: "Covers non-destructive operations such as git stash push, git switch -c, git fetch, git restore --staged, and clean branch merges.",
+      confirm: "Prompted interactively; auto-confirmed with --yes",
+      vault: "3-parent shadow snapshot pinned under refs/tsugi/snapshots/",
+      guard: "Blocks non-Git commands in standard Git mode",
+    },
+    MUTATING_DANGEROUS: {
+      code: "TIER 03 · MUTATING_DANGEROUS",
+      title: "Working tree or index overwriting operations",
+      desc: "Includes single-file git restore, git clean, and hard resets that overwrite local file buffers if unguarded.",
+      confirm: "Interactive confirmation; requires BOTH --yes AND --force-dangerous",
+      vault: "Full working tree + untracked + conflict metadata snapshot",
+      guard: "Enforces repo-relative paths and pre-op SafetyVault commit",
+    },
+    HISTORY_REWRITE: {
+      code: "TIER 04 · HISTORY_REWRITE",
+      title: "Commit graph & ref history modifications",
+      desc: "Applies to rebase, amend, git reset --soft, and lease-checked pushes. Protected branches (main, master, release/*) are hard-locked by default.",
+      confirm: "Explicit confirmation + --yes --force-dangerous required for auto-confirm",
+      vault: "Pins all refs/heads/* branch tips + HEAD + detached ref state",
+      guard: "Blocks protected-branch force-push; rewrites --force to --force-with-lease",
+    },
   };
 
-  const tierReadoutText = document.getElementById("tier-readout-text");
-  document.querySelectorAll(".tier-card").forEach((card) => {
-    const activate = () => {
-      const msg = TIER_POLICIES[card.dataset.tier];
-      if (msg && tierReadoutText) tierReadoutText.textContent = msg;
-    };
-    card.addEventListener("mouseenter", activate);
-    card.addEventListener("click", activate);
-    card.addEventListener("focus", activate);
-  });
+  const riskTabs = Array.from(document.querySelectorAll("[data-risk]"));
+  const riskCode = document.getElementById("risk-tier-code");
+  const riskTitle = document.getElementById("risk-panel-title");
+  const riskDesc = document.getElementById("risk-panel-desc");
+  const riskConfirm = document.getElementById("risk-confirm");
+  const riskVault = document.getElementById("risk-vault");
+  const riskGuard = document.getElementById("risk-guard");
 
-  /* ------------------------------------------------------------------------
-     Command Matrix Filter & Click-to-Copy
-     ------------------------------------------------------------------------ */
-  document.querySelectorAll(".filter-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const filter = chip.dataset.cmdFilter;
-      document.querySelectorAll(".filter-chip").forEach((c) => {
-        const active = c === chip;
-        c.classList.toggle("is-active", active);
-        c.setAttribute("aria-selected", String(active));
+  riskTabs.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-risk");
+      const item = RISK_POLICIES[key];
+      if (!item) return;
+      riskTabs.forEach((t) => {
+        const active = t === btn;
+        t.classList.toggle("is-active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
       });
-      document.querySelectorAll(".cmd-card").forEach((card) => {
-        card.hidden = filter !== "all" && card.dataset.cat !== filter;
-      });
+      if (riskCode) riskCode.textContent = item.code;
+      if (riskTitle) riskTitle.textContent = item.title;
+      if (riskDesc) riskDesc.textContent = item.desc;
+      if (riskConfirm) riskConfirm.textContent = item.confirm;
+      if (riskVault) riskVault.textContent = item.vault;
+      if (riskGuard) riskGuard.textContent = item.guard;
     });
   });
 
-  document.querySelectorAll(".cmd-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const cmd = card.dataset.copy;
-      if (cmd) copyText(cmd);
+  const copyGbnfBtn = document.getElementById("copy-gbnf");
+  const gbnfCodeEl = document.getElementById("gbnf-code");
+  if (copyGbnfBtn && gbnfCodeEl) {
+    copyGbnfBtn.addEventListener("click", () => copyText(gbnfCodeEl.textContent || "", "TSUGI_PLAN.GBNF"));
+  }
+
+  document.querySelectorAll("[data-copy-sha]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sha = btn.getAttribute("data-copy-sha") || "";
+      copyText(sha, "SHA-256 DIGEST");
     });
   });
 
   /* ------------------------------------------------------------------------
-     Scroll Reveal & Benchmark Counter Animation
+     Chapter 05 — Filterable CLI Command Grid
      ------------------------------------------------------------------------ */
-  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const revealEls = document.querySelectorAll("[data-reveal]");
+  const COMMANDS = [
+    { cmd: "tsugi", cat: "core", desc: "Launch interactive conversational Git REPL session (persisted session_turns in SQLite)." },
+    { cmd: "tsugi chat", cat: "core", desc: "Explicitly start the interactive Git co-pilot session with slash commands." },
+    { cmd: "tsugi fix [intent]", cat: "core", desc: "Diagnose and repair repository state (auto-detects when intent is omitted)." },
+    { cmd: "tsugi diagnose", cat: "core", desc: "Read-only dry-run state report and recommended plan with zero mutations." },
+    { cmd: "tsugi explain <cmd>", cat: "core", desc: "Explain any Git command or strategy in plain English (Tier-0 static + local SLM)." },
+    { cmd: "tsugi split [--dry-run]", cat: "hygiene", desc: "Partition dirty working tree changes into atomic Conventional Commits." },
+    { cmd: "tsugi pr-ready [--base]", cat: "hygiene", desc: "Audit branch for Conventional Commits, linear history, and added-line secrets." },
+    { cmd: "tsugi log [--limit 30] [--analyze]", cat: "hygiene", desc: "Inspect commit history with Conventional Commit and graph metrics." },
+    { cmd: "tsugi undo", cat: "safety", desc: "Atomically restore pre-fix HEAD, branches, index, and untracked files from SafetyVault." },
+    { cmd: "tsugi history [--limit 10]", cat: "safety", desc: "Inspect past Tsugi operations and snapshot IDs recorded in ledger.sqlite." },
+    { cmd: "tsugi recover [--limit 10]", cat: "safety", desc: "Search lost, deleted, or dangling commits via reflog and git fsck." },
+    { cmd: "tsugi guard install|uninstall|status", cat: "safety", desc: "Manage <15ms pre-operation safety hooks (.git/hooks or global core.hooksPath)." },
+    { cmd: "tsugi cleanup [--days 30]", cat: "safety", desc: "Prune expired SafetyVault snapshot refs older than N days." },
+    { cmd: "tsugi setup", cat: "config", desc: "Zero-touch setup: downloads llama-server (b4800) and SHA-256-verified GGUF weights." },
+    { cmd: "tsugi status", cat: "config", desc: "Check local binary, model checksum, daemon health, and hardware readiness." },
+    { cmd: "tsugi config show|set-escalation|clear-escalation|test", cat: "config", desc: "Inspect or configure hybrid escalation endpoints (env-var API keys only)." },
+    { cmd: "tsugi daemon status|stop", cat: "config", desc: "Inspect PID/port (8089) or stop the auto-managed idle-timeout llama-server daemon." },
+    { cmd: "tsugi init <powershell|bash|zsh|fish>", cat: "config", desc: "Emit shell integration hook that hints tsugi whenever a git command fails." },
+  ];
 
-  if (reducedMotion || !("IntersectionObserver" in window)) {
-    revealEls.forEach((el) => el.classList.add("is-visible"));
-  } else {
-    const io = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add("is-visible");
-            io.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.12 }
-    );
-    revealEls.forEach((el) => io.observe(el));
+  const cmdGrid = document.getElementById("cmd-grid");
+  const cmdFilterBtns = Array.from(document.querySelectorAll("[data-cmd-filter]"));
+
+  function renderCommands(filterKey) {
+    if (!cmdGrid) return;
+    const list = filterKey === "all" ? COMMANDS : COMMANDS.filter((c) => c.cat === filterKey);
+    cmdGrid.innerHTML = "";
+    list.forEach((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cmd-card";
+      btn.innerHTML = `<div class="cmd-card-head"><code>${item.cmd}</code><span class="cmd-cat">${item.cat}</span></div><p>${item.desc}</p>`;
+      btn.addEventListener("click", () => copyText(item.cmd, item.cmd));
+      cmdGrid.appendChild(btn);
+    });
   }
 
-  const counterEls = document.querySelectorAll("[data-count-to]");
-  if (!reducedMotion && "IntersectionObserver" in window) {
-    const cio = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (!entry.isIntersecting) return;
-          const el = entry.target;
-          const target = parseFloat(el.dataset.countTo || "0");
-          const suffix = el.dataset.suffix || "";
-          const start = performance.now();
-          const duration = 700;
-          function tick(now) {
-            const t = Math.min(1, (now - start) / duration);
-            const eased = 1 - Math.pow(1 - t, 3);
-            el.textContent = `${(target * eased).toFixed(1)}${suffix}`;
-            if (t < 1) requestAnimationFrame(tick);
-          }
-          requestAnimationFrame(tick);
-          cio.unobserve(el);
-        });
-      },
-      { threshold: 0.35 }
-    );
-    counterEls.forEach((el) => cio.observe(el));
-  }
-
-  /* ------------------------------------------------------------------------
-     Keyboard Shortcuts (G = Grid, C = Chaos, R = Repair, Esc = Reset)
-     ------------------------------------------------------------------------ */
-  document.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const tag = (e.target && e.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-
-    const k = e.key.toLowerCase();
-    if (k === "g") {
-      toggleGrid();
-    } else if (k === "c") {
-      const next = root.dataset.mode === "chaos" ? "guardrails" : "chaos";
-      setMode(next, true);
-    } else if (k === "r") {
-      setMode("guardrails", true);
-    } else if (k === "escape") {
-      setGrid(false);
-    }
+  cmdFilterBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.getAttribute("data-cmd-filter") || "all";
+      cmdFilterBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      renderCommands(key);
+    });
   });
+
+  renderCommands("all");
+  updateScrollChoreography();
 })();
