@@ -1,6 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect x="6" y="6" width="54" height="54" fill="#141210"/>
-  <rect x="2" y="2" width="54" height="54" fill="#f5f0e1" stroke="#141210" stroke-width="4"/>
-  <rect x="9" y="9" width="40" height="40" fill="#a22919"/>
-  <text x="29" y="42" text-anchor="middle" font-family="serif" font-size="33" font-weight="900" fill="#f5f0e1">次</text>
+  <rect width="64" height="64" rx="16" fill="#0b8ef7"/>
+  <path d="M16 42 C 20 20, 42 14, 48 18 C 44 40, 26 48, 16 42 Z" fill="#d94e2a"/>
+  <text x="32" y="42" text-anchor="middle" font-family="Georgia, serif" font-size="28" font-weight="700" fill="#fffdf7">次</text>
 </svg>
